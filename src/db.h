@@ -1,0 +1,46 @@
+#ifndef SP_DB_H
+#define SP_DB_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "config.h"
+#include "log.h"
+
+struct sp_db;
+
+int sp_db_open(struct sp_db **out, const struct sp_db_config *cfg,
+               struct sp_logger *log, char *err, size_t errcap);
+void sp_db_close(struct sp_db *db);
+
+/* All functions are best effort: they log and return -1 on failure, they
+ * never abort the pool. pool_id is validated as an SQL identifier. */
+int sp_db_record_share(struct sp_db *db, const char *pool_id, const char *coin,
+                       uint64_t height, double difficulty, double actual_difficulty,
+                       double network_difficulty, const char *miner,
+                       const char *worker, const char *useragent, const char *ip,
+                       const char *source, const char *hash);
+int sp_db_record_block(struct sp_db *db, const char *pool_id, const char *coin,
+                       uint64_t height, double network_difficulty, const char *miner,
+                       const char *status, double reward, const char *hash);
+int sp_db_upsert_miner(struct sp_db *db, const char *pool_id, const char *address);
+struct sp_db_block {
+    uint64_t height;
+    char hash[129];
+    char miner[257];
+    char status[33];
+    double reward;
+    int64_t created; /* unix epoch */
+};
+
+/* Read the most recent blocks of a pool (newest first). *total_out receives
+ * COUNT(*) OVER () when rows are returned. Returns the row count or -1. */
+int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
+                        struct sp_db_block *out, size_t cap, uint64_t *total_out);
+
+int sp_db_record_poolstats(struct sp_db *db, const char *pool_id,
+                           int connected_miners, double pool_hashrate,
+                           double shares_per_second, double network_difficulty,
+                           uint64_t block_height);
+
+#endif /* SP_DB_H */

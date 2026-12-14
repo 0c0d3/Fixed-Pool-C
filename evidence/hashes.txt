@@ -1,0 +1,12 @@
+34f47ea926d52a5df0d416cde8e60f26deb5c339ce2bd5442bbb5ca0e51a990b  build/spiral-pool
+77df1c89c7113a4cba02d73b7020b6f07839a663a855dfb66c1d820afd47355c  build/spiral-pool-asan
+0b06fafa06458bd7e881d8c2cbfd0bb21944277a880659943d0e71cfc3c4d285  build/spiral-pool-tsan
+0c5d9cdce9f0bebd9be9cdf3b17adeed0278734ce1c0d8760b7cb2cf3f3d3a9b  build/unit_tests
+b895da9985b4363c6919448007f49eb8e122c3f596b05b57b4c120084c4b68f1  build/db_test
+651ba42a3772cb931575cdd9c8b321ea16e7045560e26dde32063327a681aa33  build/bench
+381aeae5219182c9fbb5576441eda6e607f6f3e20398e0da69002187ae5753f6  build/sv2_client
+5f6f9e251d17e84a83a5217f7cd6629a1fe72be2993b7437ae8e6f67f8448349  build/sv2_pubkey
+
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+GNU Make 4.3
+OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)

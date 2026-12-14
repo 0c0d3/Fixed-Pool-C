@@ -1,0 +1,7 @@
+# hardening 2026-12-14T15:25:43Z
+build/spiral-pool: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=34f3676aa453d5dd5538b5075e715fa10f6f4bbb, for GNU/Linux 3.2.0, not stripped
+  Type:                              DYN (Position-Independent Executable file)
+  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10
+  GNU_RELRO      0x02a410 0x000000000002b410 0x000000000002b410 0x000bf0 0x000bf0 R   0x1
+ 0x000000000000001e (FLAGS)              BIND_NOW
+ 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE

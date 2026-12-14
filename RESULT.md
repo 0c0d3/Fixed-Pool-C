@@ -1,0 +1,300 @@
+# RESULT - spiral-pool-c
+
+Estado real del entregable, sin maquillaje. El criterio de este milestone es
+un pool Stratum V1 en C que compile sin warnings, pase tests y fuzz, y valide
+shares end-to-end; **no** es un port completo de Spiral Pool.
+
+## Auditoría de seguridad posterior
+
+La auditoría externa (`spiral-c-audit/REPORT.md`, 28 hallazgos + 8 INFO) está
+resuelta ID por ID en [FIXES.md](FIXES.md): 27 FIXED, 1 WONTFIX justificado
+(SPC-27) y los INFO accionables corregidos. TSan queda sin reports en el stress
+de sesiones y se agregaron tests de regresión (API, version rolling, BIP34,
+log injection, credenciales RPC al máximo, coinbase_text de 122 chars).
+
+## Evidencia (en `evidence/`)
+
+| Prueba | Resultado |
+|---|---|
+| `make` release (`-Wall -Wextra -Werror -O2 -flto`, PIE/RELRO/NOW, FORTIFY=3) | OK, sin warnings |
+| `make test` (unit + Stratum V1/V2 + mock RPC + multipuerto + TLS + API + DGB paralelo + DB) | OK |
+| `make fuzz` (100 000 iteraciones, ASan+UBSan, LeakSanitizer) | OK, 0 crashes, 0 leaks |
+| Cliente de test obteniendo share aceptada | OK (nonce minado, `result: true`) |
+| Rechazos: duplicada 22, baja dificultad 23, en2 inválido 20, job desconocido 21, JSON -32700, línea >16 KiB | OK |
+| Flujo GBT → job → share → `submitblock` contra nodo simulado | OK (header/coinbase/tx verificados) |
+| Multi-moneda/multi-puerto (XEC y DGB en dos puertos) | OK |
+| Stratum+TLS con certificado autofirmado | OK (TLS 1.3) |
+| DB libpq contra PostgreSQL efímero en /tmp | OK TCP + Unix socket |
+| `tests/db_compat_test.sh --local` (DDL Go + binario C + queries del panel) | PASS 14/14 (variantes V2 y V1) |
+| Stratum V2 C↔C (standard, extended, multi-moneda XEC/DGB) | OK, share aceptada |
+| TSan stress V1 y SV2 (conexiones, broadcast, unlink, handshake) | 0 races |
+| API: bind inválido, token, CORS, symlink | OK |
+| Benchmark de validación | ~146 k shares/s, ~6.8 µs/share |
+
+## Módulos
+
+| Módulo | Estado | Límites / notas |
+|---|---|---|
+| `config.c` (libyaml) | Implementado | Subconjunto del schema YAML de Spiral; claves desconocidas se ignoran para aceptar el config completo; anchors/aliases no soportados; extensiones `test_template`, `coinbase_script_hex`, `extranonce2_size`, `tls_verify`. El bloque `database` de Spiral se acepta tal cual: `sslMode`/`sslmode` (gana `sslMode`), `sslRootCert`, default SSL `require`, habilitación implícita con `host`+`user` (sin `enabled`), `maxConnections` hasta 1000 |
+| `log.c` | Implementado | Niveles debug/info/warn/error, texto o JSON, timestamp UTC a stderr (journald). Rotación de archivo delegada a journald/logrotate, no in-process |
+| `crypto.c` | Implementado | SHA256d con EVP, hex estricto, target compacto, merkle, header 80B, comparación target, conversión prevhash. Decodificación de direcciones: base58check con versiones por moneda (DGB incluido), bech32/bech32m y cashaddr (BCH/XEC), con vectores unitarios |
+| `rpc.c` | Implementado | JSON-RPC HTTP/HTTPS, Basic auth, timeouts, 3 reintentos de transporte. Solo `nodes[0]`: sin failover ni balanceo multi-nodo |
+| `job.c` | Implementado | GBT → coinb1/coinb2/merkle/version/nbits/ntime/prevhash; reemplazo por bloque nuevo; `submitblock` con bloque completo. Sin witness commitment (monedas segwit pueden rechazar el bloque); coinbase con scriptSig altura+tag+extranonce y salida desde script/address |
+| `stratum.c` | Implementado | V1 multi-puerto y multi-moneda, json-c strict, límite 16 KiB, rate limit 100 msg/s, baneo de IP, subscribe/authorize/notify/submit/set_difficulty/configure/suggest, `d=` en password, version rolling, TLS. Stratum V2 servido en `port_v2` (Noise NX, canales standard/extended, submit; ver sección SV2). Vardiff por sesión (EMA, límites min/max, `d=` manual tiene prioridad). Sin smart multi-port (una moneda por puerto) |
+| `sv2_encoding.c`, `sv2_noise.c`, `sv2_session.c` | Implementado | Framing binario SV2, handshake Noise NX (`#ifdef HAVE_SECP256K1`), canales standard/extended, jobs, shares con el mismo validador. Interop real con mineros SV2: **NO probada** (ver sección SV2) |
+| `share.c` | Implementado | Coinbase/merkle/header/SHA256d, target de share y de red, ntime en ventana +7200, deduplicación global del pool (ring de 4096 con extranonce1 en la clave) |
+| `db.c` (libpq) | Implementado | Pool simple de hasta 1000 conexiones con `sslmode`/`sslrootcert`, INSERT parametrizados en `shares_<pool>`, `blocks_<pool>`, `miners`, `poolstats` (mismo schema Go; detecta columna `coin` V1/V2). Solo escritura; sin migraciones ni batch |
+| `api.c` (libmicrohttpd) | Implementado | `/api/pools`, `/api/pools/<id>[/stats|/network|/connections|/miners|/blocks]`, `/health`, alias `/api/stats|/api/users|/api/blocks|/api/pool`, dashboard estático. Faltan endpoints admin/sentinel/multiport/portal/coins del Go |
+| `zmq.c` (libzmq) | Implementado, no probado en runtime | Suscriptor `hashblock` que dispara refresh del job. Compila y se enlaza; no hubo nodo/publicador ZMQ en el entorno |
+| `tls.c` (OpenSSL) | Implementado | Listener Stratum+SSL, TLS 1.2/1.3, cert/key del config; probado con certificado autofirmado |
+| `main.c` | Implementado | `-config`, `--check-config`, `--fuzz`, `--seed`, `--version`, señales, cierre ordenado |
+
+## Desviaciones inevitables / documentadas
+
+| Tema | Go (Spiral) | Este port C | Motivo |
+|---|---|---|---|
+| Librerías | encoding/json, pgx, net/http, go-zmq | json-c, libpq, libmicrohttpd, libzmq | Equivalentes en C |
+| Config | structs completos | subconjunto interpretado; el resto se ignora | Alcance de la sesión |
+| Extranonce1 | gestión de sesión del pool Go | 4 bytes, contador global | Wire-compatible |
+| Target de share | big.Float | long double | Precisión suficiente para M1 |
+| Vardiff | automático | implementado (EMA simple, factor 0.5-2.0, límites min/max; manual `d=` desactiva el ajuste) | Simplificado vs. el Go |
+| Multi-puerto | smart port (una moneda por conexión) | un puerto por moneda | Pendiente |
+| Failover de nodos | múltiples nodos con prioridad | `nodes[0]` | Pendiente |
+| Stratum V2 | soportado | implementado: Noise NX, canales standard/extended, submit (probado C↔C, TSan/fuzz OK); interop real con mineros SV2 NO probada | Pendiente group channels, Reconnect y Job Declaration/Template Distribution |
+| Deduplicación | global | por sesión (64) | Simplificación |
+| API | suite V2 completa | subconjunto con los mismos campos | Parcial |
+| DB | escritura+lectura+WAL+batching | escritura parametrizada | Parcial |
+
+## No logrado en este entregable
+
+- Smart multi-port routing y failover de nodos.
+- Witness commitment para monedas segwit (los bloques de monedas segwit pueden rechazarse; las shares sí se validan).
+- Interop real de Stratum V2 con mineros SV2/hardware (probado C↔C).
+- Paridad completa de endpoints API y lecturas desde DB.
+- Prueba contra un nodo XEC real y contra la DB de producción (no disponibles
+  en el entorno; la DB se probó en un cluster efímero).
+- Prueba en vivo de ZMQ.
+
+## Siguiente milestone
+
+1. Smart multi-port y failover de nodos fieles al Go.
+2. Failover multi-nodo + ZMQ en vivo.
+3. Paridad de endpoints API y lectura desde PostgreSQL.
+4. Group channels SV2 y TLS con rotación de certificados.
+5. Witness commitment y paridad con las monedas restantes de Spiral.
+
+## Tweaks de latencia (fase 2 de la auditoría)
+
+Medido con `make bench` (mismo binario release, LTO): **~148 000 shares/s,
+~6.7 µs por share validado**; SHA256d de 80 B: ~480 000 hashes/s (~2.1 µs).
+Un share hace 3 SHA256d (coinbase, merkle, header), así que el costo medido es
+consistente con el trabajo criptográfico y no hay overhead absurdo. No quedó un
+binario previo a la auditoría para medir el "antes": el número es el estado
+final, comparado contra el costo criptográfico teórico.
+
+| Tweak | Estado | Nota |
+|---|---|---|
+| TCP_NODELAY + SO_KEEPALIVE | Hecho | En cada conexión aceptada. |
+| writev/batch de notificaciones | Hecho (parcial) | `sendmsg` con iovec para el JSON + `\n` en sockets planos; TLS sigue con dos `SSL_write` bajo el lock de escritura. |
+| Sin malloc por share | Ya cumplido | La validación usa buffers de stack acotados; el snapshot del job es una copia fija (~9 KB). |
+| Insert de DB batch/asíncrono | No hecho | Cambia la semántica de durabilidad/orden; el INSERT sigue siendo síncrono en el hilo de sesión con pool de conexiones y timeout. Documentado como pendiente. |
+| epoll edge-triggered | No aplica | La arquitectura es thread-por-conexión con `poll` por sesión, no un event loop único. |
+| Midstate SHA256d precomputado | No hecho | Con justificación técnica: el merkle root (y con version rolling la versión) cambia en cada share, así que los primeros 64 bytes del header no se repiten entre shares. El midstate solo rinde al iterar nonces sobre un mismo header (lado minero), no en la validación de un share único del pool. |
+| `-flto` | Hecho | `-flto=auto` en release; sin warnings. |
+| Socket Unix de PostgreSQL | Hecho | `database.host` con path se pasa nativo a libpq; probado en `tests/db_test.sh` (TCP + Unix socket). |
+| Flags documentados | Hecho | Ver `evidence/hardening.txt` (PIE, RELRO, BIND_NOW, NX stack). |
+
+## Harness de validación contra nodos reales
+
+Agregado `tests/real_node_test.sh` / `real_node_all.sh` (+ `real_node_config.py`
+y `real_node_client.py`) para que el usuario los corra con sudo contra los
+nodos reales. Lee el config de producción solo-lectura, genera un config
+temporal 0600 por moneda (DB deshabilitada, ZMQ apagado, puertos de prueba),
+mina una share con `d=0.001` y valida altura contra `getblockchaininfo`.
+
+- Probado localmente contra un nodo JSON-RPC simulado para DGB, BTC, BCH y XEC
+  (`evidence/real-node-harness/local-all.log`): 4 PASS, sin fuga de wallet ni
+  credenciales.
+- NO probado acá contra nodos reales ni contra el config de producción
+  (root-only, sudo): esa corrida la hace el usuario con
+  `sudo bash tests/real_node_all.sh`.
+- Se agregó decodificación cashaddr (BCH/XEC) y versiones base58 por moneda
+  (DGB) en `job.c`, con vectores unitarios: sin eso BCH/XEC no podían arrancar.
+
+## Corrida real de nodos y diagnóstico DGB/BTC
+
+Corrida del usuario con sudo: BCH PASS, XEC PASS; DGB y BTC fallaban con
+`getblocktemplate` HTTP 500 en loop y el cliente terminaba en timeout 124.
+
+Causa raíz (según el pool Go, no adivinada): el C mandaba `getblocktemplate`
+sin parámetros. El Go manda por moneda:
+`[{"rules":["segwit","digidollar-oracle"]},"sha256d"]` para DGB (multi-algo),
+`[{"rules":["segwit"]}]` para BTC y `[{"rules":[]}]` para BCH/XEC. DGB y BTC
+rechazan la petición sin `rules`/algoritmo; BCH y XEC la aceptan.
+
+Fixes:
+- `sp_gbt_params_for_symbol()` en `job.c` replica los parámetros del Go.
+- `rpc.c` ahora muestra el `error.code/message` del cuerpo JSON-RPC incluso en
+  HTTP 500 (antes solo "HTTP status 500"), con user/password redactados.
+
+Verificado localmente contra un daemon simulado (`tests/rpc_error_test.py`):
+el mensaje del daemon aparece redactado y DGB/BTC envían los params correctos.
+La confirmación contra los nodos reales requiere que el usuario re-corra
+`sudo bash tests/real_node_all.sh` (no hay sudo en esta sesión).
+
+## Compatibilidad con el config de base de datos de Spiral
+
+Ajustes para poder apuntar el binario C al `config-prod.yaml` de Spiral sin editarlo (detalle en [docs/DB-COMPAT.md](docs/DB-COMPAT.md)):
+
+- `sslMode` (Go) y `sslmode` (C histórico) se aceptan; si están ambos gana `sslMode`. Default `require` como Go (antes `verify-full`); `disable` sigue funcionando para PostgreSQL local sin SSL.
+- `database.enabled` ya no es obligatorio: sin ese campo la DB se habilita si hay `host` y `user`; `enabled: false` sigue deshabilitando.
+- `maxConnections` acepta 1-1000 (antes 1-64).
+- `sslRootCert`/`sslrootcert` se pasan a libpq.
+- `batching` y `ha` se ignoran (el C no las implementa).
+
+Cubierto en `tests/unit.c` (claves, precedencia, default, auto-enable, tope 1000) y en `tests/db_compat_test.sh --local` (variante v2 con `sslMode` implícito y v1 con `sslmode` + `enabled: true` contra PostgreSQL efímero).
+
+Para crear/borrar la base aislada de la prueba, si el rol del pool no tiene `CREATEDB` el harness detecta el error y reintenta como superusuario local de PostgreSQL (`runuser -u postgres -- psql ... CREATE DATABASE ... OWNER <pool_user>`), sin cambiar roles ni privilegios. Si no hay acceso a postgres (sin sudo) informa el error exacto y no deja basura.
+
+Nota de schema: en producción `blocks.last_verified_tip` es `TEXT` (observado); una secuencia de migraciones nueva daría `VARCHAR(64)`. El C no escribe ni asume esa columna y el chequeo acepta ambos tipos.
+
+Corrida de producción del 2026-12-14: `PASS=8 FAIL=2`. El contrato de UI falló porque `patch-config` apuntó el pool C a la base de producción en vez de a la aislada; las filas del share aceptado y de `poolstats` fueron a producción. Fix: `patch-config --dbname` y guard `check-config-db` antes de arrancar el pool. Además el cliente ahora reintenta shares stale/duplicadas releyendo el job (DGB cambia de bloque cada ~15 s) y el `ui-check` polea filas/poolstats hasta 90 s y valida contra la suma real de dificultades. En fallo, `pool.log` y la salida del cliente quedan redactados en `evidence/db-compat/`. Detalle e identificación de las filas en `docs/DB-COMPAT.md` §5.2.
+
+## Stratum V2 (SV2)
+
+Implementado siguiendo la arquitectura del Go (`internal/stratum/v2`), con
+`#ifdef HAVE_SECP256K1` para el handshake. En este entorno libsecp256k1 0.2.0
+está instalado (con schnorrsig), así que el handshake Noise NX completo se
+compiló y se probó; la variante sin la librería también compila (stub).
+
+| Pieza | Estado | Límites |
+|---|---|---|
+| Framing binario (header 6B, U24, 1 MiB) | Implementado | Fuzz 100k con ASan/UBSan |
+| Encoders/decoders de mensajes | Implementado | Round-trip unitario + decoders endurecidos |
+| Noise NX (ChaChaPoly+SHA256) | Implementado | Dos mensajes como el Go (sin acto 3) |
+| ElligatorSwift | Implementado | OpenSSL BIGNUM; vectores BIP324 decode/ECDH OK |
+| Certificado SIGNATURE_NOISE_MESSAGE + BIP340 | Implementado | Verificación opcional en el cliente de test |
+| Canales standard y extended | Implementado | 10 canales/sesión, 32 jobs/canal |
+| Jobs NewMiningJob/NewExtendedMiningJob/SetNewPrevHash | Implementado | El job SV2 referencia el job actual; jobs viejos = stale |
+| SubmitShares Standard/Extended + Success/Error | Implementado | Mismo validador y accounting que V1 |
+| SetTarget / SetCustomTarget / UpdateChannel / CloseChannel | Implementado | |
+| Integración en `main`/pool (puerto `port_v2` por moneda) | Implementado | Multi-moneda probado con XEC y DGB |
+| Group channels, Reconnect, Job Declaration / Template Distribution | No implementado | Pendiente |
+| Interop real con mineros SV2/hardware | NO probado | Requiere hardware; el cliente de prueba es propio (C) |
+
+Verificación: `tests/sv2_test.py` (handshake C↔C, SetupConnection, canal
+standard y extended, job, share aceptada, multi-moneda), `tests/unit.c`
+(vectores de encoding, ElligatorSwift BIP324), `make fuzz` (decoders SV2) y
+`make tsan` (servidor SV2 bajo ThreadSanitizer, sin reports).
+
+Desviaciones inevitables: la aritmética de ElligatorSwift usa OpenSSL BIGNUM en
+vez de `secp256k1.FieldVal` (mismos resultados, verificados con vectores
+oficiales); el cliente de test no fija la authority key (pasa NULL, como la
+opción de test del Go); los jobs históricos no se conservan más allá del job
+actual del manager.
+
+## Cierre: witness, panel, cutover y V2 público
+
+| Prioridad | Estado | Detalle |
+|---|---|---|
+| P0 witness commitment | **HECHO** | `default_witness_commitment` se incluye como última salida del coinbase (solo DGB/BTC; BCH/XEC lo ignoran), y el bloque se serializa con witness (reserved value 32 ceros) al enviar. El txid/merkle siguen usando la serialización legacy. Tests: vector unitario del coinbase SegWit y bloque completo en el mock (última salida = commitment, reserved value cero, weight BIP141 = 4·base+36 < 4M). |
+| P2 cutover por moneda | **HECHO, sin ejecutar** | `tests/final_prod_cutover.sh --coin DGB|BTC|BCH|XEC` generaliza el cutover con tabla por moneda (V1/V2/TLS/API, panel, URL pública, paths propios `/etc/spiral-pool-c/<coin>.yaml`, `.../<coin>.pid`, `/var/log/spiral-c-<coin>-prod.log`). `final_prod_dgb.sh` queda como wrapper de `--coin DGB`; detecta "ya cortado" sin romper y, al verificar las otras monedas, acepta que estén deshabilitadas en el Go si su pool C las sirve (pidfile vivo); el health check acepta la forma del API Go y la del C. Mantiene backup, permisos `root:<grupo>` 640 verificados, deshabilitar solo esa moneda, health de las otras, stop del panel, reintentos de puertos, config C 0600 con DB/nodo reales, verificación de altura/sitio público y rollback automático con restauración del panel. Dry-run de las 4 monedas en `tests/final_prod_local_test.py`; no ejecutado contra producción. |
+| P1 paridad del panel | **PARCIAL** | El API del C agrega las ventanas del panel (`d1/d5/d15`, `n1/n5/n15`, `last_share`, `best_share`, `pool_diff`, `workers`) a `/api/pools/<id>/stats` y `/api/stats`, más `blocks` y `poolStats`. Las ventanas por worker individual no se exponen (el panel Python las saca de `shares_<pool>`); `/api/users` muestra sesiones vivas. Endpoints del dashboard fuera del API del C (nodos, sistema, DigiDollar) no se replican. |
+| P3 V2 público Braiins | **PREPARADO** | `tests/v2_public_braiins.sh` imprime el túnel `ssh -N -R 0.0.0.0:7435:127.0.0.1:6435`, el `permitlisten` del VPS y la URL `stratum2+tcp://dgbsolo.duckdns.org:7435/<authority-pubkey>`. Limitación del firmware Braiins documentada (no configura la authority key del pool; no verificable sin hardware). |
+| P4 vardiff simple | **HECHO** | `src/vardiff.c`: EMA de intervalos entre shares aceptadas, factor acotado 0.5-2.0, límites minDiff/maxDiff, warm-up por shares y por tiempo, retargetTime; `d=` manual (o SetCustomTarget en SV2) desactiva el ajuste. Aplicado a sesiones V1 y canales SV2 (`set_difficulty`/`SetTarget` solo al cambiar). Tests unitarios y de integración. |
+
+## Vardiff
+
+Implementado en `src/vardiff.c` (función pura y testeable) y enganchado en las
+sesiones V1 (`stratum.c`) y canales SV2 (`sv2_session.c`):
+
+- Estima el intervalo entre shares aceptadas con una EMA (alpha 0.3).
+- Ajusta `difficulty *= clamp(target/EMA, 0.5, 2.0)` y luego lo acota a
+  `[minDiff, maxDiff]` del config.
+- No ajusta antes de 4 shares ni antes de un período target de historia; como
+  mucho una vez por `retargetTime`.
+- Si la sesión tiene dificultad manual (`d=` en password, `suggest_difficulty`,
+  o `SetCustomTarget` en SV2), **nunca** se cambia.
+- Envía `mining.set_difficulty` (V1) o `SetTarget` + job nuevo (SV2) solo cuando
+  el valor cambió, y actualiza la dificultad de validación bajo lock. No hay
+  grace period para shares ya enviadas con la dificultad anterior (concepto
+  inexistente en este port); se documenta como límite.
+- Log: `vardiff session=<id> old=<d> new=<d> interval=<s>`.
+
+## Interop SV2 real (Braiins) - diagnóstico
+
+Síntoma reportado: el handshake Noise completa contra el pool C de producción y
+el minero Braiins reconecta en loop sin abrir canal.
+
+Instrumentación agregada en `sv2_session.c`: se loguea a Info cada mensaje
+recibido (`sv2 recv type=0x.. len=.. ext=..`), cada mensaje enviado
+(`sv2 send type=0x.. len=..`), los campos de SetupConnection (protocolo,
+versiones, flags, vendor, device) y el motivo de cierre. Con eso, la próxima
+corrida real identifica el último mensaje antes del corte.
+
+Comparación con el Go (`server.go`/`encoding.go`): el manejo de SetupConnection
+es idéntico (protocolo 0, versión 2, rechazo solo de REQUIRES_WORK_SELECTION,
+Success con flags 0). La diferencia real encontrada está en el handshake: el Go
+implementa una variante NX de DOS mensajes (acto 1 del minero, acto 2 del pool),
+mientras que NX estándar (SRI/Braiins) tiene un tercer acto con la clave estática
+del minero y `se`. Con un minero de 3 actos, el servidor viejo derivaba las
+claves tras el acto 2 y el primer frame posterior no descifraba -> loop.
+
+Fix: el servidor C ahora detecta el acto 3 (peek no bloqueante + descifrado de
+prueba; si no autentica, esos bytes se guardan para el frame reader y se sigue
+con el modo de 2 mensajes). El cliente de test puede enviar acto 3 con `--nx3`.
+Ambos modos se probaron C↔C: standard/extended, act2 y act3, share aceptada
+(`tests/sv2_interop_local_test.py`, evidencia `evidence/sv2-interop/local.log`).
+
+Token de autoridad para la URL: `base58check(0x0100 || x-only pubkey)`, el
+formato que espera SRI; `build/sv2_pubkey --token <authority.key>` lo imprime.
+
+Durante la depuración con un cliente Go de referencia (paquete v2 copiado a
+/tmp, sin tocar el proyecto Go) se encontraron DOS bugs reales del handshake C:
+faltaba el `MixHash(prologue vacío)` inicial y `Split()` usaba un HKDF
+encadenado en vez de los dos outputs de UNA sola llamada HKDF. Ambos
+corregidos. El cliente Go ahora completa handshake, SetupConnection, canal y
+share aceptada contra el servidor C (`evidence/sv2-interop/go-client.log`).
+El acto 3 de NX se soporta con estático de 64 B (ElligatorSwift) y de 32 B
+(x-only), auto-detectado.
+
+NO verificado acá: no hay minero Braiins ni acceso al log de producción, así que
+el mensaje exacto donde Braiins se cortaba no se pudo capturar. El pool C de
+producción NO se reinició (lo hace el usuario); con el binario nuevo, el log
+mostrará si Braiins abre canal (`sv2 recv type=0x10/0x13`) o el punto exacto de
+corte.
+
+## Contrato JSON del dashboard DGB
+
+`/api/stats`, `/api/users`, `/api/blocks` y `/api/pool` ahora devuelven los
+shapes y nombres de campo que consume `refresh()` de
+`/opt/dgbstratum/www/dashboard.html`. `/api/pools` mantiene el formato propio
+del C.
+
+| Endpoint | Campos |
+|---|---|
+| `/api/stats` | objeto plano: `node{blocks,synced,networkhashps,difficulty,subversion,connections}`, `pool{...}`, `block_height`, `height`, `synced`, `hashrate1m/5m/15m/1hr/6hr/1d/7d`, `runtime`, `lastupdate`, `timestamp`, `accepted`, `rejected`, `bestshare`, `pooldiff`, `diff`, `lastshare`, `SPS1m/5m/15m`, `networkhashps`, `networkdiff`, `version`, `connections`, `workers`, `users`, `blocksfound`, `confirmed`, `orphaned`, `pending`, `lastblock`, `blocks[]`, `found_blocks[]` |
+| `/api/users` | `pool{...}`, `workers[]` con `worker/workername/user/username`, `hashrate1m/5m/15m/1hr`, `shares`, `accepted`, `bestshare`, `lastshare`, `difficulty`; `blocks[]`, `found_blocks[]` |
+| `/api/blocks` | array con `height`, `block_height`, `hash`, `worker`, `miner`, `time`, `timestamp`, `status`, `confirmation`, `confirmations`, `coinbase` |
+| `/api/pool` | el objeto `pool` completo (runtime, lastupdate, block_height, hashrates, SPS, accepted, bestshare, pooldiff, version, connections, workers, blocksfound, confirmed, orphaned, pending, lastblock, blocks) |
+
+Valores: las ventanas d1/d5/d15 del ring de shares alimentan `hashrate1m/5m/15m`
+y `SPS1m/5m/15m`; las ventanas largas (1hr/6hr/1d/7d) reutilizan la estimación
+de 15m porque no se guardan en memoria.
+
+Datos reales del nodo (con cache de 7 s y fallback al valor previo o al job si
+el RPC falla): `node.networkhashps` y `node.difficulty` de `getmininginfo`,
+`node.subversion` y `node.connections` de `getnetworkinfo`, y `node.blocks`
+(cuando responde) que también alimenta `block_height`/`height`. En el nivel raíz
+se espejan `networkhashps`, `networkdiff`, `version` y `connections` porque el
+HTML prioriza el objeto plano sobre `node`.
+
+`runtime`/`uptime` es el tiempo real desde el arranque del proceso C. Las
+ventanas por worker (`bestshare`, `shares`) se agregan del mismo ring de shares
+(15 min) en `sp_pool_workers_get`. `blocks`, `blocksfound`, `confirmed`,
+`orphaned`, `pending` y `lastblock` se leen de `blocks_<pool>` cuando la DB está
+habilitada (con `COUNT(*) OVER ()` para el total) y caen al ring en memoria si
+no hay DB o la consulta falla.
+El contrato se valida en `tests/api_contract_test.py` (claves exactas extraídas
+del HTML, con una share real aceptada para que `workers[]` y `blocks[]` no estén
+vacíos).

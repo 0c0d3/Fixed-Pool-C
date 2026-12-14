@@ -1,0 +1,14 @@
+# Build artifacts (binaries, objects, dependency files with local paths)
+build/
+*.o
+*.d
+*.a
+*.so
+
+# Internal supervision report: not part of the publishable package
+SUPERVISOR.md
+
+# Local runtime files and SV2 Noise keys (never publish private keys)
+*.log
+*.pid
+config/sv2-keys/

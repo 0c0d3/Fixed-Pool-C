@@ -1,0 +1,139 @@
+CC      ?= gcc
+OPT     ?= -O2 -flto=auto
+WARN    := -Wall -Wextra -Werror
+STD     := -std=c11 -D_GNU_SOURCE
+INC     := -Isrc -I/usr/include/postgresql
+SECP_CFLAGS := $(shell pkg-config --cflags libsecp256k1 2>/dev/null)
+SECP_LIBS   := $(shell pkg-config --libs libsecp256k1 2>/dev/null)
+ifeq ($(SECP_LIBS),)
+ifneq ($(wildcard /usr/include/secp256k1.h),)
+SECP_LIBS := -lsecp256k1
+endif
+endif
+INC     += $(SECP_CFLAGS)
+DEFS    :=
+ifneq ($(SECP_LIBS),)
+DEFS    += -DHAVE_SECP256K1
+endif
+HARDEN  := -fPIE -fstack-protector-strong -fstack-clash-protection -D_FORTIFY_SOURCE=3
+LDFLAGS ?=
+LDFLAGS += -pie -Wl,-z,relro,-z,now
+LIBS    := -lssl -lcrypto -lyaml -ljson-c -lpq -lmicrohttpd -lzmq -lsodium $(SECP_LIBS) -lpthread -lm
+BUILD   := build
+SANBUILD:= build/san
+TSANBUILD := build/tsan
+SANFLAGS:= -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1
+TSANFLAGS:= -fsanitize=thread -fno-omit-frame-pointer -g -O1
+
+SRCS      := $(wildcard src/*.c)
+CORE_SRCS := $(filter-out src/main.c,$(SRCS))
+OBJS      := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
+CORE_OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRCS))
+SAN_OBJS  := $(patsubst src/%.c,$(SANBUILD)/%.o,$(SRCS))
+SAN_CORE_OBJS := $(filter-out $(SANBUILD)/main.o,$(SAN_OBJS))
+TSAN_OBJS := $(patsubst src/%.c,$(TSANBUILD)/%.o,$(SRCS))
+
+.PHONY: all test test-asan tsan fuzz bench clean
+
+all: $(BUILD)/spiral-pool
+
+$(BUILD)/spiral-pool: $(OBJS)
+	$(CC) $(OPT) $(HARDEN) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(BUILD)/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) -MMD -MP -c $< -o $@
+
+$(SANBUILD)/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) $(INC) -MMD -MP -c $< -o $@
+
+$(TSANBUILD)/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(STD) $(WARN) $(TSANFLAGS) $(DEFS) $(INC) -MMD -MP -c $< -o $@
+
+$(BUILD)/spiral-pool-asan: $(SAN_OBJS)
+	$(CC) $(SANFLAGS) -o $@ $^ $(LIBS)
+
+$(BUILD)/spiral-pool-tsan: $(TSAN_OBJS)
+	$(CC) $(TSANFLAGS) -o $@ $^ $(LIBS)
+
+$(BUILD)/unit_tests: tests/unit.c $(CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(BUILD)/db_test: tests/db_test.c $(CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(BUILD)/db_test-asan: tests/db_test.c $(SAN_CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) $(INC) -o $@ $^ $(LIBS)
+
+$(BUILD)/bench: tests/bench.c $(CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(BUILD)/sv2_client: tests/sv2_client.c $(BUILD)/crypto.o $(BUILD)/sv2_encoding.o $(BUILD)/sv2_noise.o
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(BUILD)/sv2_pubkey: tests/sv2_pubkey.c $(BUILD)/crypto.o $(BUILD)/sv2_noise.o
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey
+	./$(BUILD)/unit_tests
+	python3 tests/client_test.py ./$(BUILD)/spiral-pool
+	python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool
+	python3 tests/multiport_test.py ./$(BUILD)/spiral-pool
+	python3 tests/tls_test.py ./$(BUILD)/spiral-pool
+	python3 tests/api_test.py ./$(BUILD)/spiral-pool
+	python3 tests/api_contract_test.py ./$(BUILD)/spiral-pool
+	python3 tests/rpc_error_test.py ./$(BUILD)/spiral-pool
+	python3 tests/real_node_local_test.py ./$(BUILD)/spiral-pool
+	python3 tests/sv2_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client
+	python3 tests/sv2_interop_local_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client ./$(BUILD)/sv2_pubkey
+	python3 tests/dgb_parallel_local_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client ./$(BUILD)/sv2_pubkey
+	python3 tests/final_prod_local_test.py
+	sh tests/db_test.sh ./$(BUILD)/db_test
+
+test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/db_test-asan $(BUILD)/sv2_client
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/client_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/multiport_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/tls_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/api_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/api_contract_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/rpc_error_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/real_node_local_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/sv2_test.py ./$(BUILD)/spiral-pool-asan ./$(BUILD)/sv2_client
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/sv2_interop_local_test.py ./$(BUILD)/spiral-pool-asan ./$(BUILD)/sv2_client ./$(BUILD)/sv2_pubkey
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/dgb_parallel_local_test.py ./$(BUILD)/spiral-pool-asan ./$(BUILD)/sv2_client ./$(BUILD)/sv2_pubkey
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		sh tests/db_test.sh ./$(BUILD)/db_test-asan
+
+TSAN_RUN := $(if $(shell command -v setarch 2>/dev/null),setarch $(shell uname -m) -R,)
+
+tsan: $(BUILD)/spiral-pool-tsan $(BUILD)/sv2_client
+	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
+		python3 tests/tsan_stress.py ./$(BUILD)/spiral-pool-tsan
+	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
+		python3 tests/sv2_test.py ./$(BUILD)/spiral-pool-tsan ./$(BUILD)/sv2_client
+
+fuzz: $(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+		./$(BUILD)/spiral-pool-asan --fuzz 100000 --seed 1
+
+bench: $(BUILD)/bench
+	./$(BUILD)/bench
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(OBJS:.o=.d) $(SAN_OBJS:.o=.d) $(TSAN_OBJS:.o=.d)

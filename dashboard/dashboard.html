@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>spiral-pool-c</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem; background: #101418; color: #dde3ea; }
+    h1 { font-size: 1.4rem; }
+    table { border-collapse: collapse; margin-top: 1rem; }
+    th, td { border: 1px solid #2c353f; padding: .35rem .7rem; text-align: left; }
+    th { background: #1a2129; }
+    code { color: #8fd4a8; }
+  </style>
+</head>
+<body>
+  <h1>spiral-pool-c</h1>
+  <p>Minimal static dashboard. Data comes from <code>/api/pools</code>.
+  If the API requires a token, run
+  <code>localStorage.setItem('apiToken', '&lt;token&gt;')</code> in the browser
+  console and reload.</p>
+  <table id="pools"><thead><tr>
+    <th>Pool</th><th>Coin</th><th>Port</th><th>Miners</th><th>Accepted</th>
+    <th>Rejected</th><th>Blocks</th><th>Best diff</th>
+  </tr></thead><tbody></tbody></table>
+  <script>
+    async function load() {
+      const tbody = document.querySelector('#pools tbody');
+      const token = localStorage.getItem('apiToken') || '';
+      try {
+        const res = await fetch('/api/pools',
+          token ? {headers: {'X-API-Key': token}} : {});
+        const data = await res.json();
+        tbody.innerHTML = '';
+        for (const p of data.pools) {
+          const s = p.poolStats;
+          const tr = document.createElement('tr');
+          for (const v of [p.id, p.coin.type, p.ports.stratum, s.connectedMiners,
+                           s.acceptedShares, s.rejectedShares, s.blocksFound,
+                           s.bestShareDiff]) {
+            const td = document.createElement('td');
+            td.textContent = v;
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+      } catch (e) {
+        tbody.innerHTML = '<tr><td colspan="8">API unavailable</td></tr>';
+      }
+    }
+    load();
+    setInterval(load, 5000);
+  </script>
+</body>
+</html>

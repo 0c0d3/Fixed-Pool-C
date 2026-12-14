@@ -1,0 +1,46 @@
+# Self-contained test configuration: no node, no database, static job.
+# Run: ./build/spiral-pool -config config/test-static.yaml
+# Then point a miner at 127.0.0.1:3333 (or use tests/client_test.py).
+
+version: 1
+
+global:
+  log_level: debug
+  log_format: text
+  api_enabled: true
+  api_port: 8090
+  api_bind_address: 127.0.0.1
+  dashboard_dir: dashboard
+
+database:
+  enabled: false
+
+coins:
+  - symbol: XEC
+    pool_id: xec_test
+    enabled: true
+    address: ""
+    coinbase_text: "Spiral Pool"
+    stratum:
+      port: 3333
+      extranonce2_size: 8
+      difficulty:
+        initial: 0.000000001
+        allowMinerOverride: true
+      connection:
+        maxConnections: 64
+        timeout: 600s
+      banning:
+        enabled: false
+    # Test-only extension: a pre-split coinbase and merkle branch.
+    # See docs/DESIGN.md.
+    test_template:
+      job_id: job-0001
+      prevhash: "0000000000000000000000000000000000000000000000000000000000000001"
+      coinb1: "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff1c03ccbbaa0a53706972616c506f6f6c0c"
+      coinb2: "ffffffff01e8030000000000001976a914000000000000000000000000000000000000000088ac00000000"
+      merkle:
+        - "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+      version: "20000000"
+      nbits: "207fffff"
+      ntime: "65b00000"

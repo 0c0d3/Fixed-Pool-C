@@ -1,0 +1,92 @@
+# spiral-pool-c example configuration.
+#
+# This is the same YAML shape as Spiral Pool's config (global/database/coins),
+# restricted to the keys this C port understands. Unknown keys are ignored, so
+# a full Spiral config can be pointed at this binary: unsupported sections are
+# simply not acted upon (see RESULT.md for the exact list).
+#
+# Ports follow the Spiral layout: stratum 3333+ per coin, HTTP API 8090+.
+
+version: 1
+
+global:
+  log_level: info          # debug | info | warn | error
+  log_format: text         # text | json
+  api_enabled: true
+  api_port: 8090
+  api_bind_address: 127.0.0.1
+  dashboard_dir: dashboard
+  # Stratum V2 Noise keys (authority.key/static.key). Created 0600 if missing.
+  stratum_v2_key_dir: config/sv2-keys
+
+database:
+  enabled: false
+  host: localhost
+  port: 5432
+  user: spiralstratum
+  password: "CHANGE_ME"
+  database: spiralstratum
+  maxConnections: 4
+
+coins:
+  - symbol: XEC
+    pool_id: xec_mainnet
+    enabled: false
+    address: "ecash:qCHANGE_ME"
+    coinbase_text: "Spiral Pool"
+    stratum:
+      port: 3333
+      port_v2: 6333        # Stratum V2 (Noise NX) - optional
+      port_tls: 0
+      extranonce2_size: 8
+      difficulty:
+        initial: 0.001
+        allowMinerOverride: true
+        varDiff:
+          enabled: true
+          minDiff: 0.0001
+          maxDiff: 1000000
+          targetTime: 10
+          retargetTime: 60
+      connection:
+        maxConnections: 1000
+        timeout: 600s
+      banning:
+        enabled: true
+        banDuration: 600s
+        invalidSharesThreshold: 10
+      version_rolling:
+        enabled: true
+        mask: 536862720
+      job_rebroadcast: 30s
+    nodes:
+      - id: primary
+        host: 127.0.0.1
+        port: 8332
+        user: rpcuser
+        password: "CHANGE_ME"
+        priority: 0
+        weight: 1
+        zmq:
+          enabled: true
+          endpoint: "tcp://127.0.0.1:28332"
+
+  - symbol: DGB
+    pool_id: dgb_mainnet
+    enabled: false
+    address: "DCHANGE_ME"
+    coinbase_text: "Spiral Pool"
+    stratum:
+      port: 3334
+      difficulty:
+        initial: 5000
+      connection:
+        maxConnections: 1000
+        timeout: 600s
+      job_rebroadcast: 5s
+    nodes:
+      - id: primary
+        host: 127.0.0.1
+        port: 14022
+        user: rpcuser
+        password: "CHANGE_ME"

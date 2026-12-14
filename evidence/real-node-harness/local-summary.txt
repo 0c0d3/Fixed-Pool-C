@@ -1,0 +1,4 @@
+RESULT coin=DGB status=PASS reason=share_accepted_height_verified
+RESULT coin=BTC status=PASS reason=share_accepted_height_verified
+RESULT coin=BCH status=PASS reason=share_accepted_height_verified
+RESULT coin=XEC status=PASS reason=share_accepted_height_verified

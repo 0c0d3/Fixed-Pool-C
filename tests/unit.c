@@ -1,0 +1,827 @@
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "config.h"
+#include "crypto.h"
+#include "job.h"
+#include "log.h"
+#include "share.h"
+#include "sv2.h"
+#include "sv2_noise.h"
+#include "vardiff.h"
+
+static int failures;
+
+#define CHECK(cond)                                                                  \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
+            failures++;                                                              \
+        }                                                                            \
+    } while (0)
+
+static void expect_hex(const uint8_t *got, size_t n, const char *want)
+{
+    char buf[4096];
+
+    sp_hex_encode(got, n, buf);
+    if (strcmp(buf, want) != 0) {
+        fprintf(stderr, "FAIL hex:\n  got  %s\n  want %s\n", buf, want);
+        failures++;
+    }
+}
+
+static void test_sha256d(void)
+{
+    uint8_t out[32];
+
+    CHECK(sp_sha256d("", 0, out) == 0);
+    expect_hex(out, 32, "5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456");
+    CHECK(sp_sha256d("abc", 3, out) == 0);
+    expect_hex(out, 32, "4f8b42c22dd3729b519ba6f68d2da7cc5b2d606d05daed5ad5128cc03e6c6358");
+}
+
+static void test_hex(void)
+{
+    uint8_t buf[8];
+    size_t n = 0;
+    char out[17];
+
+    CHECK(sp_hex_decode("00ff10", 6, buf, sizeof(buf), &n) == 0);
+    CHECK(n == 3);
+    CHECK(buf[0] == 0x00 && buf[1] == 0xff && buf[2] == 0x10);
+    CHECK(sp_hex_decode("abc", 3, buf, sizeof(buf), &n) != 0);
+    CHECK(sp_hex_decode("zz", 2, buf, sizeof(buf), &n) != 0);
+    CHECK(sp_hex_decode("0011", 4, buf, 1, &n) != 0);
+    sp_hex_encode(buf, 2, out);
+    CHECK(strcmp(out, "00ff") == 0);
+}
+
+static void test_target(void)
+{
+    struct sp_target t;
+    uint8_t hash[32];
+
+    CHECK(sp_target_from_bits(0x1d00ffffu, &t) == 0);
+    expect_hex(t.be, 32,
+               "00000000ffff0000000000000000000000000000000000000000000000000000");
+    CHECK(sp_target_from_bits(0x207fffffu, &t) == 0);
+    expect_hex(t.be, 32,
+               "7fffff0000000000000000000000000000000000000000000000000000000000");
+    CHECK(sp_target_from_bits(0x05000001u, &t) == 0);
+    expect_hex(t.be, 32,
+               "0000000000000000000000000000000000000000000000000000000000010000");
+    CHECK(sp_target_from_bits(0x22000001u, &t) == 0);
+    expect_hex(t.be, 32,
+               "0100000000000000000000000000000000000000000000000000000000000000");
+    CHECK(sp_target_from_bits(0x00000000u, &t) != 0);
+    CHECK(sp_target_from_bits(0x1d800000u, &t) != 0);
+    CHECK(sp_target_from_bits(0x24000001u, &t) != 0);
+
+    CHECK(sp_target_from_bits(0x1d00ffffu, &t) == 0);
+    memset(hash, 0, sizeof(hash));
+    CHECK(sp_target_meets(hash, &t) == 1);
+    memset(hash, 0xff, sizeof(hash));
+    CHECK(sp_target_meets(hash, &t) == 0);
+    memset(hash, 0, sizeof(hash));
+    for (size_t i = 0; i < 32; i++) {
+        hash[i] = t.be[31 - i];
+    }
+    CHECK(sp_target_meets(hash, &t) == 1);
+}
+
+static void test_difficulty_target(void)
+{
+    struct sp_target d1, d2, d4, net;
+
+    CHECK(sp_difficulty_to_target(1.0, &d1) == 0);
+    CHECK(sp_target_from_bits(0x1d00ffffu, &net) == 0);
+    CHECK(memcmp(d1.be, net.be, 32) == 0);
+    CHECK(sp_difficulty_to_target(2.0, &d2) == 0);
+    CHECK(sp_difficulty_to_target(4.0, &d4) == 0);
+    CHECK(memcmp(d2.be, d1.be, 32) < 0);
+    CHECK(memcmp(d4.be, d2.be, 32) < 0);
+    CHECK(sp_difficulty_to_target(0.0, &d1) != 0);
+    CHECK(sp_difficulty_to_target(-1.0, &d1) != 0);
+}
+
+static const char *TEST_CB1 =
+    "01000000010000000000000000000000000000000000000000000000000000000000000000"
+    "ffffffff1c03ccbbaa0a53706972616c506f6f6c0c";
+static const char *TEST_CB2 =
+    "ffffffff01e8030000000000001976a9140000000000000000000000000000000000000000"
+    "88ac00000000";
+static const char *TEST_BRANCH =
+    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+
+static void test_coinbase_merkle_header(void)
+{
+    uint8_t cb1[1024], cb2[1024], en1[4], en2[8];
+    size_t cb1_len = 0, cb2_len = 0;
+    uint8_t coinbase[4096];
+    size_t cb_len = 0;
+    uint8_t cb_hash[32];
+    uint8_t branch[32];
+    uint8_t merkle[32];
+    uint8_t prev[32];
+    uint8_t header[80];
+    uint8_t hash[32];
+    struct sp_target t;
+
+    CHECK(sp_hex_decode(TEST_CB1, strlen(TEST_CB1), cb1, sizeof(cb1), &cb1_len) == 0);
+    CHECK(sp_hex_decode(TEST_CB2, strlen(TEST_CB2), cb2, sizeof(cb2), &cb2_len) == 0);
+    CHECK(sp_hex_decode("deadbeef", 8, en1, sizeof(en1), NULL) == 0);
+    CHECK(sp_hex_decode("0011223344556677", 16, en2, sizeof(en2), NULL) == 0);
+    CHECK(sp_build_coinbase(cb1, cb1_len, en1, sizeof(en1), en2, sizeof(en2), cb2,
+                            cb2_len, coinbase, sizeof(coinbase), &cb_len) == 0);
+    CHECK(cb_len == 58 + 4 + 8 + 43);
+    CHECK(sp_sha256d(coinbase, cb_len, cb_hash) == 0);
+    expect_hex(cb_hash, 32,
+               "b1e4f1e21204a308adc18f8d94d52522a5e9d8e3f4034ca9332b15688caef315");
+
+    CHECK(sp_hex_decode(TEST_BRANCH, 64, branch, sizeof(branch), NULL) == 0);
+    CHECK(sp_merkle_root(cb_hash, &branch, 1, merkle) == 0);
+    expect_hex(merkle, 32,
+               "b7e7c20ca26a4623c6a17546642d50ba0a9568225e580c10d1f15fbfc0d4c347");
+
+    CHECK(sp_hex_decode("0000000000000000000000000000000000000000000000000000000000000001",
+                        64, prev, sizeof(prev), NULL) == 0);
+    sp_build_header(0x20000000u, prev, merkle, 0x65b00000u, 0x207fffffu, 0x12345678u,
+                    header);
+    expect_hex(header, 80,
+               "000000200000000000000000000000000000000000000000000000000000000001000000"
+               "b7e7c20ca26a4623c6a17546642d50ba0a9568225e580c10d1f15fbfc0d4c347"
+               "0000b065ffff7f2078563412");
+    CHECK(sp_hash_header(header, hash) == 0);
+    expect_hex(hash, 32,
+               "42dd4050599d9e2f67057605fd7ce8cdb8425f87ef0068fe5bc32125e0302db7");
+    CHECK(sp_target_from_bits(0x207fffffu, &t) == 0);
+    CHECK(sp_target_meets(hash, &t) == 0);
+
+    sp_build_header(0x20000000u, prev, merkle, 0x65b00000u, 0x207fffffu, 0, header);
+    CHECK(sp_hash_header(header, hash) == 0);
+    expect_hex(hash, 32,
+               "fd49b70cb02cd323bb2224e5d0696f6083cea396684937f0b3e905e12e50367b");
+    CHECK(sp_target_meets(hash, &t) == 1);
+}
+
+static void test_script_num_push(void)
+{
+    uint8_t buf[8];
+
+    CHECK(sp_script_num_push(buf, sizeof(buf), 0) == 2);
+    CHECK(buf[0] == 0x01 && buf[1] == 0x00);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 1) == 2);
+    CHECK(buf[0] == 0x01 && buf[1] == 0x01);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 127) == 2);
+    CHECK(buf[0] == 0x01 && buf[1] == 0x7f);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 128) == 3);
+    CHECK(buf[0] == 0x02 && buf[1] == 0x80 && buf[2] == 0x00);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 255) == 3);
+    CHECK(buf[0] == 0x02 && buf[1] == 0xff && buf[2] == 0x00);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 256) == 3);
+    CHECK(buf[0] == 0x02 && buf[1] == 0x00 && buf[2] == 0x01);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 0x7fffff) == 4);
+    CHECK(buf[0] == 0x03 && buf[1] == 0xff && buf[2] == 0xff && buf[3] == 0x7f);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 0x800000) == 5);
+    CHECK(buf[0] == 0x04 && buf[1] == 0x00 && buf[2] == 0x00 && buf[3] == 0x80 &&
+          buf[4] == 0x00);
+    CHECK(sp_script_num_push(buf, 2, 0x800000) == (size_t)-1);
+}
+
+static void test_gbt_params(void)
+{
+    char buf[128];
+
+    CHECK(sp_gbt_params_for_symbol("DGB", buf, sizeof(buf)) == 0);
+    CHECK(strcmp(buf, "[{\"rules\":[\"segwit\",\"digidollar-oracle\"]},"
+                      "\"sha256d\"]") == 0);
+    CHECK(sp_gbt_params_for_symbol("BTC", buf, sizeof(buf)) == 0);
+    CHECK(strcmp(buf, "[{\"rules\":[\"segwit\"]}]") == 0);
+    CHECK(sp_gbt_params_for_symbol("BCH", buf, sizeof(buf)) == 0);
+    CHECK(strcmp(buf, "[{\"rules\":[]}]") == 0);
+    CHECK(sp_gbt_params_for_symbol("XEC", buf, sizeof(buf)) == 0);
+    CHECK(strcmp(buf, "[{\"rules\":[]}]") == 0);
+    CHECK(sp_gbt_params_for_symbol("DGB", buf, 8) != 0);
+}
+
+static void test_address_scripts(void)
+{
+    uint8_t script[64];
+    size_t len = 0;
+
+    CHECK(sp_address_to_script("D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z", "DGB", script,
+                               sizeof(script), &len) == 0);
+    CHECK(len == 25);
+    expect_hex(script, len,
+               "76a914000102030405060708090a0b0c0d0e0f1011121388ac");
+    CHECK(sp_address_to_script("D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z", "BTC", script,
+                               sizeof(script), &len) != 0);
+    CHECK(sp_address_to_script("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "BTC",
+                               script, sizeof(script), &len) == 0);
+    CHECK(len == 22);
+    expect_hex(script, len, "0014751e76e8199196d454941c45d1b3a323f1433bd6");
+    CHECK(sp_address_to_script("bitcoincash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvcnueldtz",
+                               "BCH", script, sizeof(script), &len) == 0);
+    CHECK(len == 25);
+    expect_hex(script, len,
+               "76a914000102030405060708090a0b0c0d0e0f1011121388ac");
+    CHECK(sp_address_to_script("ecash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhd4", "XEC",
+                               script, sizeof(script), &len) == 0);
+    CHECK(len == 25);
+    expect_hex(script, len,
+               "76a914000102030405060708090a0b0c0d0e0f1011121388ac");
+    CHECK(sp_address_to_script("qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhd4", "XEC",
+                               script, sizeof(script), &len) == 0);
+    CHECK(len == 25);
+    CHECK(sp_address_to_script("ecash:pqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvkm4ar5kg", "XEC",
+                               script, sizeof(script), &len) == 0);
+    CHECK(len == 23);
+    expect_hex(script, len, "a914000102030405060708090a0b0c0d0e0f1011121387");
+    CHECK(sp_address_to_script("ecash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhdq", "XEC",
+                               script, sizeof(script), &len) != 0);
+}
+
+static void test_ellswift(void)
+{
+    uint8_t enc[64];
+    uint8_t x[32];
+
+    if (!sp_sv2_ellswift_available()) {
+        printf("ellswift: skipped (libsecp256k1 not available)\n");
+        return;
+    }
+    /* BIP324 ellswift_decode vectors */
+    CHECK(sp_hex_decode("0000000000000000000000000000000000000000000000000000000000000000"
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                        128, enc, sizeof(enc), NULL) == 0);
+    CHECK(sp_sv2_ellswift_test_decode(enc, x) == 0);
+    expect_hex(x, 32,
+               "edd1fd3e327ce90cc7a3542614289aee9682003e9cf7dcc9cf2ca9743be5aa0c");
+    CHECK(sp_hex_decode("0000000000000000000000000000000000000000000000000000000000000000"
+                        "01d3475bf7655b0fb2d852921035b2ef607f49069b97454e6795251062741771",
+                        128, enc, sizeof(enc), NULL) == 0);
+    CHECK(sp_sv2_ellswift_test_decode(enc, x) == 0);
+    expect_hex(x, 32,
+               "b5da00b73cd6560520e7c364086e7cd23a34bf60d0e707be9fc34d4cd5fdfa2c");
+
+    /* encode is randomized but must round-trip to the same x */
+    CHECK(sp_sv2_ellswift_test_encode(x, enc) == 0);
+    {
+        uint8_t x2[32];
+        CHECK(sp_sv2_ellswift_test_decode(enc, x2) == 0);
+        CHECK(memcmp(x, x2, 32) == 0);
+    }
+
+    /* BIP324 v2_ecdh vectors */
+    {
+        uint8_t priv[32], ours[64], theirs[64], out[32];
+        CHECK(sp_hex_decode("61062ea5071d800bbfd59e2e8b53d47d194b095ae5a4df04936b49772ef0d4d7",
+                            64, priv, sizeof(priv), NULL) == 0);
+        CHECK(sp_hex_decode("ec0adff257bbfe500c188c80b4fdd640f6b45a482bbc15fc7cef5931deff0aa1"
+                            "86f6eb9bba7b85dc4dcc28b28722de1e3d9108b985e2967045668f66098e475b",
+                            128, ours, sizeof(ours), NULL) == 0);
+        CHECK(sp_hex_decode("a4a94dfce69b4a2a0a099313d10f9f7e7d649d60501c9e1d274c300e0d89aafa"
+                            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff8faf88d5",
+                            128, theirs, sizeof(theirs), NULL) == 0);
+        CHECK(sp_sv2_ellswift_test_ecdh(priv, ours, theirs, 1, out) == 0);
+        expect_hex(out, 32,
+                   "c6992a117f5edbea70c3f511d32d26b9798be4b81a62eaee1a5acaa8459a3592");
+    }
+}
+
+static void test_vardiff(void)
+{
+    struct sp_vardiff_state v;
+    struct sp_vardiff_result r;
+    const time_t t0 = 1000;
+
+    /* disabled: never changes */
+    sp_vardiff_init(&v, 0, 0.001, 100.0, 10, 5, 1.0);
+    for (int i = 0; i < 20; i++) {
+        CHECK(sp_vardiff_on_share(&v, t0 + i, 0, &r) == 0);
+    }
+    CHECK(v.last_diff == 1.0);
+
+    /* manual difficulty: never changes, even with fast shares */
+    sp_vardiff_init(&v, 1, 0.001, 100.0, 10, 5, 1.0);
+    for (int i = 0; i < 20; i++) {
+        CHECK(sp_vardiff_on_share(&v, t0 + i, 1, &r) == 0);
+    }
+    CHECK(v.last_diff == 1.0);
+    CHECK(r.changed == 0);
+
+    /* fast shares: rise after the warm-up, then clamp at maxDiff */
+    sp_vardiff_init(&v, 1, 0.001, 100.0, 10, 5, 1.0);
+    CHECK(sp_vardiff_on_share(&v, t0, 0, &r) == 0);
+    CHECK(sp_vardiff_on_share(&v, t0 + 1, 0, &r) == 0);
+    CHECK(sp_vardiff_on_share(&v, t0 + 2, 0, &r) == 0);
+    CHECK(sp_vardiff_on_share(&v, t0 + 3, 0, &r) == 0); /* warm-up not reached */
+    CHECK(v.last_diff == 1.0);
+    CHECK(sp_vardiff_on_share(&v, t0 + 10, 0, &r) == 1);
+    CHECK(r.changed == 1 && r.new_diff > 1.0);
+    CHECK(sp_vardiff_on_share(&v, t0 + 11, 0, &r) == 0); /* retarget gate */
+    for (int i = 12; i < 300; i++) {
+        (void)sp_vardiff_on_share(&v, t0 + i, 0, &r);
+    }
+    CHECK(v.last_diff == 100.0);
+
+    /* slow shares: fall to minDiff */
+    sp_vardiff_init(&v, 1, 0.5, 100.0, 10, 5, 10.0);
+    for (int i = 0; i < 300; i++) {
+        (void)sp_vardiff_on_share(&v, t0 + i * 100, 0, &r);
+    }
+    CHECK(v.last_diff == 0.5);
+
+    /* interval == target: hold */
+    sp_vardiff_init(&v, 1, 0.001, 100.0, 10, 5, 4.0);
+    for (int i = 0; i < 20; i++) {
+        (void)sp_vardiff_on_share(&v, t0 + i * 10, 0, &r);
+    }
+    CHECK(v.last_diff == 4.0);
+    CHECK(r.changed == 0);
+}
+
+static void test_coinbase_witness(void)
+{
+    static const char *legacy_hex =
+        "01000000010000000000000000000000000000000000000000000000000000000000000000"
+        "ffffffff1c03ccbbaa0a53706972616c506f6f6c0cdeadbeef0011223344556677ffffffff"
+        "01e8030000000000001976a914000000000000000000000000000000000000000088ac"
+        "00000000";
+    static const char *witness_hex =
+        "01000000000101000000000000000000000000000000000000000000000000000000000000"
+        "0000ffffffff1c03ccbbaa0a53706972616c506f6f6c0cdeadbeef0011223344556677ffff"
+        "ffff01e8030000000000001976a914000000000000000000000000000000000000000088ac"
+        "01200000000000000000000000000000000000000000000000000000000000000000000000"
+        "00";
+    uint8_t legacy[256];
+    uint8_t out[512];
+    size_t legacy_len = 0;
+    size_t out_len = 0;
+
+    CHECK(sp_hex_decode(legacy_hex, strlen(legacy_hex), legacy, sizeof(legacy),
+                        &legacy_len) == 0);
+    CHECK(sp_coinbase_to_witness(legacy, legacy_len, out, sizeof(out), &out_len) == 0);
+    CHECK(out_len == legacy_len + 36);
+    expect_hex(out, out_len, witness_hex);
+    CHECK(sp_coinbase_to_witness(legacy, legacy_len, out, legacy_len + 35,
+                                 &out_len) != 0);
+    CHECK(sp_coinbase_to_witness(legacy, 5, out, sizeof(out), &out_len) != 0);
+}
+
+static void test_authority_token(void)
+{
+    uint8_t pub[32];
+    uint8_t back[32];
+    char token[80];
+
+    for (size_t i = 0; i < 32; i++) {
+        pub[i] = (uint8_t)i;
+    }
+    CHECK(sp_sv2_authority_token(pub, token, sizeof(token)) == 0);
+    CHECK(sp_sv2_authority_from_token(token, back) == 0);
+    CHECK(memcmp(pub, back, 32) == 0);
+    CHECK(sp_sv2_authority_token(pub, token, 8) != 0);
+    CHECK(sp_sv2_authority_from_token("not-a-token", back) != 0);
+}
+
+static void test_sv2_encoding(void)
+{
+    uint8_t buf[8192];
+    size_t len = 0;
+
+    /* header: channel bit + 24-bit length */
+    {
+        uint8_t hdr[6];
+        uint16_t ext;
+        uint8_t type;
+        uint32_t mlen;
+        sp_sv2_encode_header(hdr, SP_SV2_CHANNEL_BIT, SP_SV2_MSG_SUBMIT_SHARES_STANDARD,
+                             0x023456);
+        CHECK(sp_sv2_decode_header(hdr, &ext, &type, &mlen) == 0);
+        CHECK(ext == SP_SV2_CHANNEL_BIT);
+        CHECK(type == SP_SV2_MSG_SUBMIT_SHARES_STANDARD);
+        CHECK(mlen == 0x023456);
+        CHECK(sp_sv2_is_channel_message(type) == 1);
+        CHECK(sp_sv2_is_channel_message(SP_SV2_MSG_SETUP_CONNECTION) == 0);
+    }
+    /* SetupConnection round-trip */
+    {
+        struct sp_sv2_setup_connection in;
+        struct sp_sv2_setup_connection out;
+        memset(&in, 0, sizeof(in));
+        in.protocol = 0;
+        in.min_version = 2;
+        in.max_version = 2;
+        in.flags = 7;
+        snprintf(in.endpoint, sizeof(in.endpoint), "127.0.0.1");
+        in.endpoint_port = 3333;
+        snprintf(in.vendor, sizeof(in.vendor), "vendor");
+        snprintf(in.hardware, sizeof(in.hardware), "hw");
+        snprintf(in.firmware, sizeof(in.firmware), "fw");
+        snprintf(in.device, sizeof(in.device), "dev");
+        CHECK(sp_sv2_encode_setup_connection(buf, sizeof(buf), &len, &in) == 0);
+        CHECK(sp_sv2_decode_setup_connection(buf + 6, len - 6, &out) == 0);
+        CHECK(out.protocol == 0 && out.min_version == 2 && out.max_version == 2);
+        CHECK(out.flags == 7 && out.endpoint_port == 3333);
+        CHECK(strcmp(out.endpoint, "127.0.0.1") == 0);
+        CHECK(strcmp(out.vendor, "vendor") == 0 && strcmp(out.device, "dev") == 0);
+        CHECK(sp_sv2_decode_setup_connection(buf + 6, len - 7, &out) != 0);
+    }
+    /* NewMiningJob with and without min_ntime */
+    {
+        struct sp_sv2_new_job in;
+        struct sp_sv2_new_job out;
+        memset(&in, 0, sizeof(in));
+        in.channel_id = 3;
+        in.job_id = 9;
+        in.has_min_ntime = 1;
+        in.min_ntime = 0x65b00000;
+        in.version = 0x20000000;
+        for (int i = 0; i < 32; i++) {
+            in.merkle_root[i] = (uint8_t)i;
+        }
+        CHECK(sp_sv2_encode_new_job(buf, sizeof(buf), &len, &in) == 0);
+        CHECK(sp_sv2_decode_new_job(buf + 6, len - 6, &out) == 0);
+        CHECK(out.channel_id == 3 && out.job_id == 9 && out.has_min_ntime == 1);
+        CHECK(out.min_ntime == 0x65b00000 && out.version == 0x20000000);
+        CHECK(memcmp(out.merkle_root, in.merkle_root, 32) == 0);
+        in.has_min_ntime = 0;
+        CHECK(sp_sv2_encode_new_job(buf, sizeof(buf), &len, &in) == 0);
+        CHECK(sp_sv2_decode_new_job(buf + 6, len - 6, &out) == 0);
+        CHECK(out.has_min_ntime == 0);
+    }
+    /* NewExtendedMiningJob round-trip */
+    {
+        struct sp_sv2_new_extended_job in;
+        struct sp_sv2_new_extended_job out;
+        memset(&in, 0, sizeof(in));
+        in.channel_id = 1;
+        in.job_id = 2;
+        in.has_min_ntime = 1;
+        in.min_ntime = 123;
+        in.version = 0x20000000;
+        in.version_rolling_allowed = 1;
+        in.merkle_count = 2;
+        memset(in.merkle_path[0], 0xaa, 32);
+        memset(in.merkle_path[1], 0xbb, 32);
+        in.coinbase_prefix_len = 10;
+        memset(in.coinbase_prefix, 0x11, 10);
+        in.coinbase_suffix_len = 7;
+        memset(in.coinbase_suffix, 0x22, 7);
+        CHECK(sp_sv2_encode_new_extended_job(buf, sizeof(buf), &len, &in) == 0);
+        CHECK(sp_sv2_decode_new_extended_job(buf + 6, len - 6, &out) == 0);
+        CHECK(out.merkle_count == 2 && out.coinbase_prefix_len == 10);
+        CHECK(out.coinbase_suffix_len == 7 && out.version_rolling_allowed == 1);
+        CHECK(memcmp(out.merkle_path[1], in.merkle_path[1], 32) == 0);
+    }
+    /* SubmitSharesExtended round-trip */
+    {
+        struct sp_sv2_submit_extended in;
+        struct sp_sv2_submit_extended out;
+        memset(&in, 0, sizeof(in));
+        in.base.channel_id = 4;
+        in.base.sequence_num = 5;
+        in.base.job_id = 6;
+        in.base.nonce = 7;
+        in.base.ntime = 8;
+        in.base.version = 9;
+        in.extranonce_len = 8;
+        memset(in.extranonce, 0x33, 8);
+        CHECK(sp_sv2_encode_submit_extended(buf, sizeof(buf), &len, &in) == 0);
+        CHECK(sp_sv2_decode_submit_extended(buf + 6, len - 6, &out) == 0);
+        CHECK(out.base.nonce == 7 && out.extranonce_len == 8);
+        CHECK(memcmp(out.extranonce, in.extranonce, 8) == 0);
+    }
+    /* SetNewPrevHash round-trip */
+    {
+        struct sp_sv2_set_new_prev_hash in;
+        struct sp_sv2_set_new_prev_hash out;
+        memset(&in, 0, sizeof(in));
+        in.channel_id = 1;
+        in.job_id = 2;
+        memset(in.prev_hash, 0xcc, 32);
+        in.min_ntime = 3;
+        in.nbits = 0x207fffff;
+        CHECK(sp_sv2_encode_set_new_prev_hash(buf, sizeof(buf), &len, &in) == 0);
+        CHECK(sp_sv2_decode_set_new_prev_hash(buf + 6, len - 6, &out) == 0);
+        CHECK(out.nbits == 0x207fffff && out.min_ntime == 3);
+        CHECK(memcmp(out.prev_hash, in.prev_hash, 32) == 0);
+    }
+    /* B0_32 bound: 33-byte prefix must fail to encode */
+    {
+        uint8_t target[32] = {0};
+        uint8_t prefix[33] = {0};
+        CHECK(sp_sv2_encode_open_standard_success(buf, sizeof(buf), &len, 1, 2,
+                                                  target, prefix, sizeof(prefix),
+                                                  0) != 0);
+    }
+}
+
+static void test_log_sanitize(void)
+{
+    char buf[64];
+
+    snprintf(buf, sizeof(buf), "worker\033[31mevil\nline");
+    sp_log_sanitize(buf);
+    CHECK(strchr(buf, '\033') == NULL);
+    CHECK(strchr(buf, '\n') == NULL);
+    CHECK(strstr(buf, "worker") != NULL);
+}
+
+static void test_prevhash(void)
+{
+    uint8_t display[32], stratum[32], header[32];
+
+    memset(display, 0, sizeof(display));
+    display[31] = 1;
+    sp_prevhash_display_to_stratum(display, stratum);
+    CHECK(stratum[3] == 1 && stratum[0] == 0 && stratum[31] == 0);
+    sp_prevhash_stratum_to_header(stratum, header);
+    CHECK(header[0] == 1);
+    for (int i = 0; i < 32; i++) {
+        if (i != 0) {
+            CHECK(header[i] == 0);
+        }
+    }
+}
+
+static int write_temp(const char *content, char *path, size_t pathcap)
+{
+    int fd;
+    FILE *f;
+
+    snprintf(path, pathcap, "/tmp/opencode/sp-unit-XXXXXX");
+    fd = mkstemp(path);
+    if (fd < 0) {
+        return -1;
+    }
+    f = fdopen(fd, "w");
+    if (f == NULL) {
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+    if (fputs(content, f) < 0) {
+        fclose(f);
+        unlink(path);
+        return -1;
+    }
+    if (fclose(f) != 0) {
+        unlink(path);
+        return -1;
+    }
+    return 0;
+}
+
+static const char *CONFIG_OK =
+    "version: 1\n"
+    "global:\n"
+    "  log_level: debug\n"
+    "  api_enabled: false\n"
+    "database:\n"
+    "  enabled: false\n"
+    "coins:\n"
+    "  - symbol: XEC\n"
+    "    pool_id: xec_test\n"
+    "    enabled: true\n"
+    "    coinbase_text: \"Spiral Pool\"\n"
+    "    stratum:\n"
+    "      port: 3333\n"
+    "      extranonce2_size: 8\n"
+    "      difficulty:\n"
+    "        initial: 0.000000001\n"
+    "        allowMinerOverride: true\n"
+    "      connection:\n"
+    "        maxConnections: 8\n"
+    "    test_template:\n"
+    "      job_id: job-0001\n"
+    "      prevhash: \"0000000000000000000000000000000000000000000000000000000000000001\"\n"
+    "      coinb1: \"" "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff1c03ccbbaa0a53706972616c506f6f6c0c" "\"\n"
+    "      coinb2: \"" "ffffffff01e8030000000000001976a914000000000000000000000000000000000000000088ac00000000" "\"\n"
+    "      merkle:\n"
+    "        - \"" "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "\"\n"
+    "      version: \"20000000\"\n"
+    "      nbits: \"207fffff\"\n"
+    "      ntime: \"65b00000\"\n";
+
+static void test_config(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    char path[128];
+    char err[512];
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    CHECK(write_temp(CONFIG_OK, path, sizeof(path)) == 0);
+    CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+    CHECK(cfg->coin_count == 1);
+    CHECK(cfg->coins[0].stratum_port == 3333);
+    CHECK(cfg->coins[0].extranonce2_size == 8);
+    CHECK(cfg->coins[0].test_template.enabled == 1);
+    CHECK(cfg->coins[0].test_template.nbits == 0x207fffffu);
+    CHECK(cfg->coins[0].test_template.merkle_count == 1);
+    CHECK(cfg->global.log_level == SP_LOG_DEBUG);
+    unlink(path);
+
+    {
+        char bad[8192];
+        snprintf(bad, sizeof(bad), "%s", CONFIG_OK);
+        char *p = strstr(bad, "nbits: \"207fffff\"");
+        CHECK(p != NULL);
+        if (p != NULL) {
+            memcpy(p, "nbits: \"zzzzzzzz\"", strlen("nbits: \"zzzzzzzz\""));
+        }
+        CHECK(write_temp(bad, path, sizeof(path)) == 0);
+        CHECK(sp_config_load(cfg, path, err, sizeof(err)) != 0);
+        unlink(path);
+    }
+
+    free(cfg);
+}
+
+static int write_config_with_db(const char *db_block, char *path, size_t pathcap)
+{
+    static const char *anchor = "  enabled: false\n";
+    const char *pos = strstr(CONFIG_OK, anchor);
+    char buf[8192];
+    int n;
+
+    if (pos == NULL) {
+        return -1;
+    }
+    n = snprintf(buf, sizeof(buf), "%.*s%s%s", (int)(pos - CONFIG_OK), CONFIG_OK,
+                 db_block, pos + strlen(anchor));
+    if (n < 0 || (size_t)n >= sizeof(buf)) {
+        return -1;
+    }
+    return write_temp(buf, path, pathcap);
+}
+
+static void test_config_db_compat(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    char path[128];
+    char err[512];
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+
+    /* Spiral production shape: no `enabled` key, camelCase SSL keys,
+     * maxConnections up to 1000. The database must be enabled implicitly. */
+    CHECK(write_config_with_db(
+              "  host: 127.0.0.1\n"
+              "  port: 5432\n"
+              "  user: spiralstratum\n"
+              "  password: secret\n"
+              "  database: spiralstratum\n"
+              "  maxConnections: 1000\n"
+              "  sslMode: verify-full\n"
+              "  sslRootCert: /etc/ssl/root.crt\n",
+              path, sizeof(path)) == 0);
+    CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+    CHECK(cfg->db.enabled == 1);
+    CHECK(strcmp(cfg->db.sslmode, "verify-full") == 0);
+    CHECK(strcmp(cfg->db.sslrootcert, "/etc/ssl/root.crt") == 0);
+    CHECK(cfg->db.max_connections == 1000);
+    unlink(path);
+
+    /* Go default when no SSL key is present: require. */
+    CHECK(write_config_with_db("  host: 127.0.0.1\n  user: u\n  password: p\n"
+                               "  database: d\n", path, sizeof(path)) == 0);
+    CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+    CHECK(cfg->db.enabled == 1);
+    CHECK(strcmp(cfg->db.sslmode, "require") == 0);
+    unlink(path);
+
+    /* Legacy lowercase key still works; explicit enabled:false wins. */
+    CHECK(write_config_with_db("  enabled: false\n  host: 127.0.0.1\n"
+                               "  user: u\n  database: d\n"
+                               "  sslmode: disable\n", path, sizeof(path)) == 0);
+    CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+    CHECK(cfg->db.enabled == 0);
+    CHECK(strcmp(cfg->db.sslmode, "disable") == 0);
+    unlink(path);
+
+    /* Precedence: sslMode (Go spelling) wins over sslmode. */
+    CHECK(write_config_with_db("  host: h\n  user: u\n  database: d\n"
+                               "  sslmode: disable\n  sslMode: require\n",
+                               path, sizeof(path)) == 0);
+    CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+    CHECK(strcmp(cfg->db.sslmode, "require") == 0);
+    unlink(path);
+
+    /* The new ceiling is enforced. */
+    CHECK(write_config_with_db("  host: h\n  user: u\n  database: d\n"
+                               "  maxConnections: 1001\n",
+                               path, sizeof(path)) == 0);
+    CHECK(sp_config_load(cfg, path, err, sizeof(err)) != 0);
+    unlink(path);
+
+    free(cfg);
+}
+
+static void test_share_validation(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    struct sp_job_manager jm;
+    struct sp_job job;
+    struct sp_target share_target;
+    struct sp_share_result r;
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    sp_config_test_defaults(cfg);
+    CHECK(sp_job_manager_init(&jm, &cfg->coins[0], NULL) == 0);
+    CHECK(sp_job_manager_load_static(&jm) == 0);
+    CHECK(sp_job_manager_snapshot(&jm, &job) == 0);
+    CHECK(sp_difficulty_to_target(cfg->coins[0].initial_difficulty, &share_target) == 0);
+
+    CHECK(sp_share_validate(&job, &share_target, (const uint8_t *)"\xde\xad\xbe\xef", 4,
+                            job.id, "0011223344556677", "65b00000", "00000000", NULL,
+                            8, 0, 0, &r) == 0);
+    CHECK(r.is_block == 1);
+    CHECK(r.error_code == 0);
+    CHECK(sp_share_validate(&job, &share_target, (const uint8_t *)"\xde\xad\xbe\xef", 4,
+                            job.id, "0011223344556677", "65b00000", "12345678", NULL,
+                            8, 0, 0, &r) == 23);
+    CHECK(strcmp(r.reason, "Low difficulty share") == 0);
+    CHECK(sp_share_validate(&job, &share_target, (const uint8_t *)"\xde\xad\xbe\xef", 4,
+                            job.id, "0011", "65b00000", "00000000", NULL, 8, 0, 0,
+                            &r) == 20);
+    CHECK(sp_share_validate(&job, &share_target, (const uint8_t *)"\xde\xad\xbe\xef", 4,
+                            "no-such-job", "0011223344556677", "65b00000", "00000000",
+                            NULL, 8, 0, 0, &r) == 21);
+    CHECK(sp_share_validate(&job, &share_target, (const uint8_t *)"\xde\xad\xbe\xef", 4,
+                            job.id, "0011223344556677", "65b00000", "00000000",
+                            "00002000", 8, 0, 0x1fffe000u, &r) == 20);
+    CHECK(sp_share_validate(&job, &share_target, (const uint8_t *)"\xde\xad\xbe\xef", 4,
+                            job.id, "0011223344556677", "65b00000", "00000000",
+                            "40000000", 8, 1, 0x1fffe000u, &r) == 20);
+
+    {
+        struct sp_job j2 = job;
+        j2.ntime = 0xffffff00u;
+        CHECK(sp_share_validate(&j2, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", "00000100", "00000000",
+                                NULL, 8, 0, 0, &r) == 20);
+        CHECK(sp_share_validate(&j2, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", "ffffffff", "00000000",
+                                NULL, 8, 0, 0, &r) != 20);
+        CHECK(sp_share_validate(&j2, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", "ffffff10", "00000000",
+                                NULL, 8, 0, 0, &r) != 20);
+    }
+
+    {
+        struct sp_dup_set dups;
+        sp_dup_init(&dups);
+        CHECK(sp_share_validate(&job, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, job.id, "0011223344556677", "65b00000", "00000000",
+                                NULL, 8, 0, 0, &r) == 0);
+        CHECK(sp_dup_check_and_add(&dups, job.id, &r) == 0);
+        CHECK(sp_dup_check_and_add(&dups, job.id, &r) == 1);
+    }
+
+    sp_job_manager_destroy(&jm);
+    free(cfg);
+}
+
+int main(void)
+{
+    test_sha256d();
+    test_hex();
+    test_target();
+    test_difficulty_target();
+    test_coinbase_merkle_header();
+    test_prevhash();
+    test_script_num_push();
+    test_gbt_params();
+    test_address_scripts();
+    test_coinbase_witness();
+    test_vardiff();
+    test_ellswift();
+    test_authority_token();
+    test_sv2_encoding();
+    test_log_sanitize();
+    test_config();
+    test_config_db_compat();
+    test_share_validation();
+
+    if (failures != 0) {
+        fprintf(stderr, "unit tests: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("unit tests: all passed\n");
+    return 0;
+}

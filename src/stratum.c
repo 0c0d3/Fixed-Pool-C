@@ -1,0 +1,2177 @@
+#include "stratum.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <json-c/json.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <openssl/crypto.h>
+
+#include "db.h"
+#include "tls.h"
+#include "vardiff.h"
+
+struct sp_session {
+    int fd;
+    int tls;
+    void *tls_session; /* owned by the session thread */
+    atomic_int tls_ready;
+    struct sp_pool *pool;
+    pthread_mutex_t write_lock;
+
+    atomic_int subscribed;
+    atomic_int authorized;
+    int version_rolling; /* session thread only */
+    uint32_t version_mask; /* session thread only */
+    uint64_t id;
+    char en1_hex[SP_EN1_SIZE * 2 + 1];
+    uint8_t en1[SP_EN1_SIZE];
+    size_t en2_size; /* session thread only after subscribe */
+    char worker[SP_MAX_WORKER]; /* protected by pool->sessions_lock */
+    char useragent[256]; /* protected by pool->sessions_lock */
+    char ip[64]; /* immutable after creation */
+    double difficulty; /* protected by pool->sessions_lock */
+    double prev_difficulty; /* session thread only: value before the last change */
+    time_t difficulty_changed; /* session thread only: when it changed */
+    int difficulty_overridden; /* session thread only */
+    struct sp_vardiff_state vardiff; /* session thread only */
+    time_t connected_at; /* immutable */
+    atomic_llong last_activity; /* monotonic seconds */
+    atomic_ullong accepted;
+    atomic_ullong rejected;
+    int invalid_count; /* session thread only */
+    time_t rate_window; /* session thread only */
+    unsigned rate_count; /* session thread only */
+
+    char line[SP_MAX_LINE + 1];
+    size_t line_len;
+    time_t line_started; /* monotonic, for slowloris protection */
+    atomic_int closing;
+
+    int refs; /* protected by pool->sessions_lock */
+    int unlinked; /* protected by pool->sessions_lock */
+    struct sp_session *next;
+};
+
+struct listen_ctx {
+    struct sp_pool *pool;
+    int fd;
+    int kind; /* 0 = V1 TCP, 1 = V1 TLS, 2 = Stratum V2 */
+};
+
+#define SP_LISTEN_V1 0
+#define SP_LISTEN_TLS 1
+#define SP_LISTEN_SV2 2
+
+/* Process-wide so extranonce1 is unique across coins/ports. */
+static uint64_t g_session_counter;
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static int set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+
+    if (flags < 0) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static time_t mono_now(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+static void session_set_timeouts(int fd, int recv_s, int send_s)
+{
+    struct timeval tv;
+
+    tv.tv_sec = recv_s;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    tv.tv_sec = send_s;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static void peer_ip(int fd, char *out, size_t cap)
+{
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    void *addr = NULL;
+
+    out[0] = '\0';
+    if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0) {
+        snprintf(out, cap, "unknown");
+        return;
+    }
+    if (ss.ss_family == AF_INET) {
+        addr = &((struct sockaddr_in *)&ss)->sin_addr;
+    } else if (ss.ss_family == AF_INET6) {
+        addr = &((struct sockaddr_in6 *)&ss)->sin6_addr;
+    }
+    if (addr == NULL || inet_ntop(ss.ss_family, addr, out, (socklen_t)cap) == NULL) {
+        snprintf(out, cap, "unknown");
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Session I/O                                                         */
+/* ------------------------------------------------------------------ */
+
+static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
+                             const char *b, size_t blen)
+{
+    if (s->fd < 0) {
+        return 0; /* fuzz / mock: discard */
+    }
+    pthread_mutex_lock(&s->write_lock);
+    if (s->tls) {
+        const char *parts[2] = {a, b};
+        size_t lens[2] = {alen, blen};
+
+        for (int p = 0; p < 2; p++) {
+            size_t done = 0;
+            while (done < lens[p]) {
+                ssize_t n = sp_tls_write(s->tls_session, parts[p] + done,
+                                         lens[p] - done);
+                if (n == -2) {
+                    struct pollfd pfd = {.fd = s->fd, .events = POLLOUT};
+                    if (poll(&pfd, 1, 5000) <= 0) {
+                        atomic_store(&s->closing, 1);
+                        pthread_mutex_unlock(&s->write_lock);
+                        return -1;
+                    }
+                    continue;
+                }
+                if (n <= 0) {
+                    atomic_store(&s->closing, 1);
+                    pthread_mutex_unlock(&s->write_lock);
+                    return -1;
+                }
+                done += (size_t)n;
+            }
+        }
+    } else {
+        struct iovec iov[2] = {
+            {.iov_base = (void *)a, .iov_len = alen},
+            {.iov_base = (void *)b, .iov_len = blen},
+        };
+        struct msghdr mh;
+        size_t total = alen + blen;
+        size_t done = 0;
+
+        memset(&mh, 0, sizeof(mh));
+        mh.msg_iov = iov;
+        mh.msg_iovlen = 2;
+        while (done < total) {
+            ssize_t n = sendmsg(s->fd, &mh, MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    struct pollfd pfd = {.fd = s->fd, .events = POLLOUT};
+                    if (poll(&pfd, 1, 5000) <= 0) {
+                        atomic_store(&s->closing, 1);
+                        pthread_mutex_unlock(&s->write_lock);
+                        return -1;
+                    }
+                    continue;
+                }
+                atomic_store(&s->closing, 1);
+                pthread_mutex_unlock(&s->write_lock);
+                return -1;
+            }
+            if (n == 0) {
+                atomic_store(&s->closing, 1);
+                pthread_mutex_unlock(&s->write_lock);
+                return -1;
+            }
+            done += (size_t)n;
+            {
+                size_t adv = (size_t)n;
+                for (int k = 0; k < 2 && adv > 0; k++) {
+                    if (adv >= iov[k].iov_len) {
+                        adv -= iov[k].iov_len;
+                        iov[k].iov_len = 0;
+                    } else {
+                        iov[k].iov_base = (char *)iov[k].iov_base + adv;
+                        iov[k].iov_len -= adv;
+                        adv = 0;
+                    }
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&s->write_lock);
+    return 0;
+}
+
+static void session_send_json(struct sp_session *s, json_object *obj)
+{
+    const char *str;
+    size_t len;
+
+    if (s == NULL || obj == NULL) {
+        return;
+    }
+    str = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
+    if (str == NULL) {
+        return;
+    }
+    len = strlen(str);
+    if (len > 65536) {
+        atomic_store(&s->closing, 1);
+        return;
+    }
+    (void)session_raw_write(s, str, len, "\n", 1);
+}
+
+static void send_response(struct sp_session *s, json_object *id, json_object *result,
+                          json_object *error)
+{
+    json_object *resp = json_object_new_object();
+
+    if (resp == NULL) {
+        return;
+    }
+    json_object_object_add(resp, "id",
+                           id != NULL ? json_object_get(id) : json_object_new_null());
+    json_object_object_add(resp, "result",
+                           result != NULL ? json_object_get(result)
+                                          : json_object_new_null());
+    json_object_object_add(resp, "error",
+                           error != NULL ? json_object_get(error)
+                                         : json_object_new_null());
+    session_send_json(s, resp);
+    json_object_put(resp);
+}
+
+static void send_error(struct sp_session *s, json_object *id, int code,
+                       const char *message)
+{
+    json_object *err = json_object_new_array();
+
+    if (err == NULL) {
+        return;
+    }
+    json_object_array_add(err, json_object_new_int(code));
+    json_object_array_add(err, json_object_new_string(message));
+    json_object_array_add(err, json_object_new_null());
+    send_response(s, id, NULL, err);
+    json_object_put(err);
+}
+
+static void send_result_bool(struct sp_session *s, json_object *id, int value)
+{
+    json_object *b = json_object_new_boolean(value);
+
+    send_response(s, id, b, NULL);
+    json_object_put(b);
+}
+
+static void send_notify(struct sp_session *s, const struct sp_job *j, int clean)
+{
+    json_object *msg = json_object_new_object();
+    json_object *params = json_object_new_array();
+    json_object *branches = json_object_new_array();
+    char hexbuf[9];
+
+    if (msg == NULL || params == NULL || branches == NULL) {
+        json_object_put(msg);
+        json_object_put(params);
+        json_object_put(branches);
+        return;
+    }
+    json_object_object_add(msg, "id", json_object_new_null());
+    json_object_object_add(msg, "method", json_object_new_string("mining.notify"));
+    json_object_array_add(params, json_object_new_string(j->id));
+    json_object_array_add(params, json_object_new_string(j->prevhash_hex));
+    json_object_array_add(params, json_object_new_string(j->coinb1_hex));
+    json_object_array_add(params, json_object_new_string(j->coinb2_hex));
+    for (size_t i = 0; i < j->merkle_count; i++) {
+        json_object_array_add(branches, json_object_new_string(j->merkle_hex[i]));
+    }
+    json_object_array_add(params, branches);
+    snprintf(hexbuf, sizeof(hexbuf), "%08x", j->version);
+    json_object_array_add(params, json_object_new_string(hexbuf));
+    snprintf(hexbuf, sizeof(hexbuf), "%08x", j->nbits);
+    json_object_array_add(params, json_object_new_string(hexbuf));
+    snprintf(hexbuf, sizeof(hexbuf), "%08x", j->ntime);
+    json_object_array_add(params, json_object_new_string(hexbuf));
+    json_object_array_add(params, json_object_new_boolean(clean ? 1 : 0));
+    json_object_object_add(msg, "params", params);
+    session_send_json(s, msg);
+    json_object_put(msg);
+}
+
+/* Shares found with the previous (lower) difficulty right after a change are
+   accepted during this window: miners keep hashing in-flight work. */
+#define SP_DIFF_GRACE_SEC 60
+
+static void note_difficulty_change(struct sp_session *s, double old_diff, double new_diff)
+{
+    if (old_diff > 0 && new_diff != old_diff) {
+        s->prev_difficulty = old_diff;
+        s->difficulty_changed = time(NULL);
+    }
+}
+
+static void send_set_difficulty(struct sp_session *s, double diff)
+{
+    json_object *msg = json_object_new_object();
+    json_object *params = json_object_new_array();
+
+    if (msg == NULL || params == NULL) {
+        json_object_put(msg);
+        json_object_put(params);
+        return;
+    }
+    json_object_object_add(msg, "id", json_object_new_null());
+    json_object_object_add(msg, "method",
+                           json_object_new_string("mining.set_difficulty"));
+    json_object_array_add(params, json_object_new_double(diff));
+    json_object_object_add(msg, "params", params);
+    session_send_json(s, msg);
+    json_object_put(msg);
+}
+
+/* ------------------------------------------------------------------ */
+/* Pool helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+void sp_pool_stat_inc(struct sp_pool *pool, int which)
+{
+    pthread_mutex_lock(&pool->stats_lock);
+    switch (which) {
+    case 0:
+        pool->accepted++;
+        break;
+    case 1:
+        pool->rejected++;
+        break;
+    case 2:
+        pool->stale++;
+        break;
+    case 3:
+        pool->low_difficulty++;
+        break;
+    case 4:
+        pool->invalid++;
+        break;
+    case 5:
+        pool->duplicates++;
+        break;
+    default:
+        break;
+    }
+    pthread_mutex_unlock(&pool->stats_lock);
+}
+
+static int pool_is_banned(struct sp_pool *pool, const char *ip)
+{
+    int banned = 0;
+    time_t now = time(NULL);
+
+    pthread_mutex_lock(&pool->sessions_lock);
+    for (size_t i = 0; i < pool->ban_count; i++) {
+        if (pool->bans[i].until > now && strcmp(pool->bans[i].ip, ip) == 0) {
+            banned = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pool->sessions_lock);
+    return banned;
+}
+
+static void pool_ban(struct sp_pool *pool, const char *ip, int seconds)
+{
+    time_t now = time(NULL);
+    size_t slot = pool->ban_count % SP_MAX_BANS;
+
+    pthread_mutex_lock(&pool->sessions_lock);
+    snprintf(pool->bans[slot].ip, sizeof(pool->bans[slot].ip), "%s", ip);
+    pool->bans[slot].until = now + seconds;
+    if (pool->ban_count < SP_MAX_BANS) {
+        pool->ban_count++;
+    }
+    pthread_mutex_unlock(&pool->sessions_lock);
+}
+
+static void session_free(struct sp_session *s);
+
+/* Caller holds sessions_lock. Returns 1 when the session must be freed. */
+static int session_drop_ref_locked(struct sp_pool *pool, struct sp_session *s)
+{
+    s->refs--;
+    if (s->refs == 0) {
+        pool->live_sessions--;
+        pthread_cond_broadcast(&pool->shutdown_cond);
+        return 1;
+    }
+    return 0;
+}
+
+/* Session thread exit: unlink from the pool and drop the owner reference. */
+static void session_unlink_and_release(struct sp_pool *pool, struct sp_session *s)
+{
+    int free_it;
+    struct sp_session **pp = &pool->sessions;
+
+    pthread_mutex_lock(&pool->sessions_lock);
+    while (*pp != NULL && *pp != s) {
+        pp = &(*pp)->next;
+    }
+    if (*pp == s) {
+        *pp = s->next;
+        pool->session_count--;
+    }
+    s->unlinked = 1;
+    free_it = session_drop_ref_locked(pool, s);
+    pthread_mutex_unlock(&pool->sessions_lock);
+    if (free_it) {
+        session_free(s);
+    }
+}
+
+/* Drop a temporary reference taken by the broadcaster. */
+static void session_put_ref(struct sp_pool *pool, struct sp_session *s)
+{
+    int free_it;
+
+    pthread_mutex_lock(&pool->sessions_lock);
+    free_it = session_drop_ref_locked(pool, s);
+    pthread_mutex_unlock(&pool->sessions_lock);
+    if (free_it) {
+        session_free(s);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Protocol handling                                                   */
+/* ------------------------------------------------------------------ */
+
+static int password_difficulty(struct sp_session *s, const char *password, double *out)
+{
+    const char *p = password;
+    int found = 0;
+
+    if (password == NULL || !s->pool->coin->allow_miner_override) {
+        return 0;
+    }
+    /* Same grammar as the Go pool: "d=1024", "x;d=1024" or "x,d=1024",
+     * accepted range [0.001, 1e9]. */
+    while (p != NULL && *p != '\0') {
+        const char *seg = p;
+        const char *end = strpbrk(p, ";,");
+        size_t len = end != NULL ? (size_t)(end - p) : strlen(p);
+
+        while (len > 0 && isspace((unsigned char)seg[0])) {
+            seg++;
+            len--;
+        }
+        while (len > 0 && isspace((unsigned char)seg[len - 1])) {
+            len--;
+        }
+        if (len > 2 && seg[0] == 'd') {
+            const char *q = seg + 1;
+            while (q < seg + len && isspace((unsigned char)*q)) {
+                q++;
+            }
+            if (q < seg + len && *q == '=') {
+                char tmp[64];
+                size_t n;
+                q++;
+                while (q < seg + len && isspace((unsigned char)*q)) {
+                    q++;
+                }
+                n = (size_t)(seg + len - q);
+                if (n > 0 && n < sizeof(tmp)) {
+                    char *ep = NULL;
+                    double d;
+                    memcpy(tmp, q, n);
+                    tmp[n] = '\0';
+                    errno = 0;
+                    d = strtod(tmp, &ep);
+                    if (errno == 0 && ep != tmp && *ep == '\0' && d >= 0.001 &&
+                        d <= 1e9) {
+                        *out = d;
+                        found = 1;
+                    }
+                }
+            }
+        }
+        if (end == NULL) {
+            break;
+        }
+        p = end + 1;
+    }
+    return found;
+}
+
+static void handle_subscribe(struct sp_session *s, json_object *id, json_object *params)
+{
+    json_object *result = json_object_new_array();
+    json_object *methods = json_object_new_array();
+    json_object *entry1 = json_object_new_array();
+    json_object *entry2 = json_object_new_array();
+    char subid[32];
+    char en1_hex[SP_EN1_SIZE * 2 + 1];
+    size_t en2_size;
+    double difficulty;
+    const char *ua = NULL;
+
+    if (result == NULL || methods == NULL || entry1 == NULL || entry2 == NULL) {
+        goto oom;
+    }
+    if (params != NULL && json_object_array_length(params) > 0) {
+        json_object *v = json_object_array_get_idx(params, 0);
+        if (v != NULL && json_object_is_type(v, json_type_string)) {
+            ua = json_object_get_string(v);
+        }
+    }
+    pthread_mutex_lock(&s->pool->sessions_lock);
+    if (!atomic_load(&s->subscribed)) {
+        uint32_t v = (uint32_t)(s->id & 0xffffffffu);
+        s->en1[0] = (uint8_t)(v >> 24);
+        s->en1[1] = (uint8_t)(v >> 16);
+        s->en1[2] = (uint8_t)(v >> 8);
+        s->en1[3] = (uint8_t)v;
+        sp_hex_encode(s->en1, sizeof(s->en1), s->en1_hex);
+        s->en2_size = (size_t)s->pool->coin->extranonce2_size;
+        atomic_store(&s->subscribed, 1);
+    }
+    snprintf(en1_hex, sizeof(en1_hex), "%s", s->en1_hex);
+    en2_size = s->en2_size;
+    difficulty = s->difficulty;
+    if (ua != NULL) {
+        snprintf(s->useragent, sizeof(s->useragent), "%s", ua);
+    }
+    pthread_mutex_unlock(&s->pool->sessions_lock);
+
+    snprintf(subid, sizeof(subid), "%016llx", (unsigned long long)s->id);
+    json_object_array_add(entry1, json_object_new_string("mining.set_difficulty"));
+    json_object_array_add(entry1, json_object_new_string(subid));
+    json_object_array_add(entry2, json_object_new_string("mining.notify"));
+    json_object_array_add(entry2, json_object_new_string(subid));
+    json_object_array_add(methods, entry1);
+    json_object_array_add(methods, entry2);
+    json_object_array_add(result, methods);
+    json_object_array_add(result, json_object_new_string(en1_hex));
+    json_object_array_add(result, json_object_new_int((int)en2_size));
+    send_response(s, id, result, NULL);
+    json_object_put(result);
+    send_set_difficulty(s, difficulty);
+    {
+        struct sp_job j;
+        if (sp_job_manager_snapshot(&s->pool->job, &j) == 0) {
+            send_notify(s, &j, 1);
+        }
+    }
+    return;
+
+oom:
+    json_object_put(result);
+    json_object_put(methods);
+    json_object_put(entry1);
+    json_object_put(entry2);
+    send_error(s, id, 20, "Internal error");
+}
+
+static void handle_authorize(struct sp_session *s, json_object *id, json_object *params)
+{
+    json_object *worker;
+    const char *name;
+    char wname[SP_MAX_WORKER];
+    double override_diff = 0;
+    int have_override = 0;
+    double difficulty;
+    int overridden;
+
+    if (params == NULL || json_object_array_length(params) < 1) {
+        send_error(s, id, -32602, "Invalid params");
+        return;
+    }
+    worker = json_object_array_get_idx(params, 0);
+    if (worker == NULL || !json_object_is_type(worker, json_type_string)) {
+        send_error(s, id, -32602, "Invalid params");
+        return;
+    }
+    name = json_object_get_string(worker);
+    if (name[0] == '\0' || strlen(name) >= sizeof(wname)) {
+        send_result_bool(s, id, 0);
+        return;
+    }
+    snprintf(wname, sizeof(wname), "%s", name);
+    if (json_object_array_length(params) >= 2) {
+        json_object *pw = json_object_array_get_idx(params, 1);
+        if (pw != NULL && json_object_is_type(pw, json_type_string)) {
+            have_override = password_difficulty(s, json_object_get_string(pw),
+                                              &override_diff);
+        }
+    }
+    pthread_mutex_lock(&s->pool->sessions_lock);
+    snprintf(s->worker, sizeof(s->worker), "%s", wname);
+    atomic_store(&s->authorized, 1);
+    if (have_override) {
+        note_difficulty_change(s, s->difficulty, override_diff);
+        s->difficulty = override_diff;
+        s->difficulty_overridden = 1;
+    }
+    difficulty = s->difficulty;
+    overridden = s->difficulty_overridden;
+    pthread_mutex_unlock(&s->pool->sessions_lock);
+
+    send_result_bool(s, id, 1);
+    if (overridden) {
+        send_set_difficulty(s, difficulty);
+    }
+}
+
+void sp_pool_note_share_sample(struct sp_pool *pool, const char *worker,
+                               double difficulty, double actual_difficulty)
+{
+    pthread_mutex_lock(&pool->stats_lock);
+    {
+        struct sp_share_sample *sample =
+            &pool->share_samples[pool->share_sample_next];
+        sample->when = time(NULL);
+        sample->difficulty = difficulty;
+        sample->actual_difficulty = actual_difficulty;
+        snprintf(sample->worker, sizeof(sample->worker), "%s",
+                 worker != NULL ? worker : "");
+        pool->share_sample_next = (pool->share_sample_next + 1) % SP_SHARE_SAMPLES;
+        if (pool->share_sample_count < SP_SHARE_SAMPLES) {
+            pool->share_sample_count++;
+        }
+    }
+    pthread_mutex_unlock(&pool->stats_lock);
+}
+
+void sp_pool_node_info(struct sp_pool *pool, struct sp_node_info *out)
+{
+    struct sp_node_info cached;
+    int fresh;
+
+    if (pool == NULL || out == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&pool->node_info_lock);
+    cached = pool->node_info;
+    fresh = cached.valid && time(NULL) - cached.fetched < 7;
+    pthread_mutex_unlock(&pool->node_info_lock);
+    if (fresh || !pool->rpc_ok) {
+        *out = cached;
+        return;
+    }
+
+    {
+        struct sp_node_info ni = cached; /* keep the previous value on failure */
+        char err[256];
+        struct json_object *res = sp_rpc_call(&pool->rpc, "getmininginfo", "[]", err,
+                                              sizeof(err));
+        if (res != NULL) {
+            struct json_object *v = NULL;
+            if (json_object_object_get_ex(res, "networkhashps", &v)) {
+                ni.networkhashps = json_object_get_double(v);
+            }
+            if (json_object_object_get_ex(res, "difficulty", &v)) {
+                ni.difficulty = json_object_get_double(v);
+            }
+            if (json_object_object_get_ex(res, "blocks", &v)) {
+                ni.blocks = (uint64_t)json_object_get_int64(v);
+            }
+            json_object_put(res);
+        }
+        res = sp_rpc_call(&pool->rpc, "getnetworkinfo", "[]", err, sizeof(err));
+        if (res != NULL) {
+            struct json_object *v = NULL;
+            if (json_object_object_get_ex(res, "subversion", &v) &&
+                json_object_get_string(v) != NULL) {
+                snprintf(ni.subversion, sizeof(ni.subversion), "%s",
+                         json_object_get_string(v));
+            }
+            if (json_object_object_get_ex(res, "connections", &v)) {
+                ni.connections = json_object_get_int(v);
+            }
+            json_object_put(res);
+        }
+        ni.valid = 1;
+        ni.fetched = time(NULL);
+        pthread_mutex_lock(&pool->node_info_lock);
+        pool->node_info = ni;
+        pthread_mutex_unlock(&pool->node_info_lock);
+        *out = ni;
+    }
+}
+
+void sp_pool_note_best(struct sp_pool *pool, double difficulty,
+                      const uint8_t hash[SP_SHA256_LEN])
+{
+    pthread_mutex_lock(&pool->stats_lock);
+    if (difficulty > pool->best_difficulty) {
+        pool->best_difficulty = difficulty;
+        memcpy(pool->best_hash, hash, SP_SHA256_LEN);
+    }
+    pthread_mutex_unlock(&pool->stats_lock);
+}
+
+void sp_pool_note_block(struct sp_pool *pool, uint64_t height, const char *hash_hex,
+                       const char *miner, double difficulty, int submitted)
+{
+    pthread_mutex_lock(&pool->stats_lock);
+    {
+        struct sp_block_record *b = &pool->blocks[pool->block_next];
+        memset(b, 0, sizeof(*b));
+        b->height = height;
+        snprintf(b->hash, sizeof(b->hash), "%s", hash_hex);
+        snprintf(b->miner, sizeof(b->miner), "%s", miner);
+        b->difficulty = difficulty;
+        b->found = time(NULL);
+        b->submitted = submitted;
+        pool->block_next = (pool->block_next + 1) % SP_BLOCK_HISTORY;
+        if (pool->block_count < SP_BLOCK_HISTORY) {
+            pool->block_count++;
+        }
+        pool->blocks_found++;
+    }
+    pthread_mutex_unlock(&pool->stats_lock);
+}
+
+static void record_block(struct sp_pool *pool, const struct sp_job *j,
+                         const struct sp_share_result *r, int submitted,
+                         const char *worker)
+{
+    char hash_hex[65];
+    struct sp_target t;
+
+    sp_hash_to_target(r->hash, &t);
+    sp_hex_encode(t.be, SP_SHA256_LEN, hash_hex);
+    sp_pool_note_block(pool, j->height, hash_hex, worker, j->network_difficulty,
+                       submitted);
+}
+
+static void handle_submit(struct sp_session *s, json_object *id, json_object *params)
+{
+    struct sp_job j;
+    struct sp_share_result r;
+    struct sp_target share_target;
+    const char *worker;
+    const char *job_id;
+    const char *en2;
+    const char *ntime;
+    const char *nonce;
+    const char *vbits = NULL;
+    char my_worker[SP_MAX_WORKER];
+    char my_useragent[256];
+    double my_difficulty;
+    size_t my_en2_size;
+    uint8_t my_en1[SP_EN1_SIZE];
+    int my_version_rolling;
+    uint32_t my_mask;
+    int authorized;
+    int subscribed;
+    int rc;
+
+    pthread_mutex_lock(&s->pool->sessions_lock);
+    snprintf(my_worker, sizeof(my_worker), "%s", s->worker);
+    snprintf(my_useragent, sizeof(my_useragent), "%s", s->useragent);
+    my_difficulty = s->difficulty;
+    if (s->prev_difficulty > 0 && s->prev_difficulty < my_difficulty &&
+        s->difficulty_changed > 0 &&
+        time(NULL) - s->difficulty_changed <= SP_DIFF_GRACE_SEC) {
+        my_difficulty = s->prev_difficulty; /* grace: in-flight shares */
+    }
+    my_en2_size = s->en2_size;
+    memcpy(my_en1, s->en1, sizeof(my_en1));
+    my_version_rolling = s->version_rolling;
+    my_mask = s->version_mask;
+    authorized = atomic_load(&s->authorized);
+    subscribed = atomic_load(&s->subscribed);
+    pthread_mutex_unlock(&s->pool->sessions_lock);
+
+    if (!subscribed || !authorized) {
+        send_error(s, id, 24, "Unauthorized worker");
+        sp_pool_stat_inc(s->pool, 1);
+        return;
+    }
+    if (params == NULL || json_object_array_length(params) < 5 ||
+        json_object_array_length(params) > 6) {
+        send_error(s, id, -32602, "Invalid params");
+        return;
+    }
+    for (size_t i = 0; i < json_object_array_length(params); i++) {
+        json_object *v = json_object_array_get_idx(params, i);
+        if (v == NULL || !json_object_is_type(v, json_type_string)) {
+            send_error(s, id, -32602, "Invalid params");
+            return;
+        }
+    }
+    worker = json_object_get_string(json_object_array_get_idx(params, 0));
+    job_id = json_object_get_string(json_object_array_get_idx(params, 1));
+    en2 = json_object_get_string(json_object_array_get_idx(params, 2));
+    ntime = json_object_get_string(json_object_array_get_idx(params, 3));
+    nonce = json_object_get_string(json_object_array_get_idx(params, 4));
+    if (json_object_array_length(params) == 6) {
+        vbits = json_object_get_string(json_object_array_get_idx(params, 5));
+    }
+
+    if (strcmp(worker, my_worker) != 0) {
+        __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
+        sp_pool_stat_inc(s->pool, 1);
+        send_error(s, id, 24, "Unauthorized worker");
+        return;
+    }
+    if (sp_job_manager_snapshot(&s->pool->job, &j) != 0) {
+        send_error(s, id, 21, "Job not found");
+        sp_pool_stat_inc(s->pool, 2);
+        return;
+    }
+    if (sp_difficulty_to_target(my_difficulty, &share_target) != 0) {
+        send_error(s, id, 20, "Invalid difficulty");
+        return;
+    }
+    rc = sp_share_validate(&j, &share_target, my_en1, sizeof(my_en1), job_id, en2,
+                           ntime, nonce, vbits, my_en2_size,
+                           my_version_rolling && s->pool->coin->version_rolling,
+                           (my_version_rolling && s->pool->coin->version_rolling)
+                               ? my_mask
+                               : 0,
+                           &r);
+    if (rc != 0) {
+        __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
+        SP_LOGW(s->pool->log,
+                "share rejected coin=%s worker=%s job=%s rc=%d reason=%s diff=%.9g",
+                s->pool->coin->symbol, my_worker, job_id, rc, r.reason, my_difficulty);
+        if (rc == 21) {
+            sp_pool_stat_inc(s->pool, 2);
+        } else if (rc == 23) {
+            sp_pool_stat_inc(s->pool, 3);
+        } else {
+            sp_pool_stat_inc(s->pool, 4);
+        }
+        s->invalid_count++;
+        if (s->pool->coin->banning_enabled &&
+            s->invalid_count >= s->pool->coin->invalid_shares_threshold) {
+            pool_ban(s->pool, s->ip, s->pool->coin->ban_duration_s);
+            atomic_store(&s->closing, 1);
+        }
+        send_error(s, id, rc, r.reason);
+        return;
+    }
+    {
+        int dup;
+        pthread_mutex_lock(&s->pool->dups_lock);
+        dup = sp_dup_check_and_add_ex(&s->pool->dups, my_en1, sizeof(my_en1), job_id,
+                                      &r);
+        pthread_mutex_unlock(&s->pool->dups_lock);
+        if (dup) {
+            __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
+            sp_pool_stat_inc(s->pool, 5);
+            SP_LOGW(s->pool->log, "share duplicate coin=%s worker=%s job=%s (acked, not credited)",
+                    s->pool->coin->symbol, my_worker, job_id);
+            /* Same as the Go pool: acknowledge duplicates so miners that retry
+               on error stop resubmitting, but never credit them twice. */
+            send_result_bool(s, id, 1);
+            return;
+        }
+    }
+
+    __atomic_add_fetch(&s->accepted, 1, __ATOMIC_RELAXED);
+    send_result_bool(s, id, 1);
+    sp_pool_stat_inc(s->pool, 0);
+    SP_LOGI(s->pool->log,
+            "share accepted coin=%s worker=%s height=%llu job=%s diff=%.9g actual=%.9g",
+            s->pool->coin->symbol, my_worker, (unsigned long long)j.height, j.id,
+            my_difficulty, r.actual_difficulty);
+    sp_pool_note_best(s->pool, r.actual_difficulty, r.hash);
+    sp_pool_note_share_sample(s->pool, my_worker, my_difficulty,
+                              r.actual_difficulty);
+    if (!s->difficulty_overridden) {
+        struct sp_vardiff_result vr;
+        if (sp_vardiff_on_share(&s->vardiff, time(NULL), 0, &vr) == 1 && vr.changed) {
+            pthread_mutex_lock(&s->pool->sessions_lock);
+            note_difficulty_change(s, s->difficulty, vr.new_diff);
+            s->difficulty = vr.new_diff;
+            pthread_mutex_unlock(&s->pool->sessions_lock);
+            send_set_difficulty(s, vr.new_diff);
+            SP_LOGI(s->pool->log,
+                    "vardiff session=%llu old=%.9g new=%.9g interval=%.2fs",
+                    (unsigned long long)s->id, vr.old_diff, vr.new_diff, vr.interval);
+        }
+    }
+
+    {
+        char hash_hex[65];
+        struct sp_target t;
+        sp_hash_to_target(r.hash, &t);
+        sp_hex_encode(t.be, SP_SHA256_LEN, hash_hex);
+        if (s->pool->db != NULL) {
+            sp_db_record_share(s->pool->db, s->pool->coin->pool_id,
+                               s->pool->coin->symbol, j.height, my_difficulty,
+                               r.actual_difficulty, j.network_difficulty, my_worker,
+                               my_worker, my_useragent, s->ip, "stratum", hash_hex);
+        }
+        if (r.is_block) {
+            int submitted = 0;
+            if (s->pool->rpc_ok && !s->pool->test_mode) {
+                char err[256];
+                if (sp_job_submit_block(&s->pool->job, &j, &s->pool->rpc, my_en1,
+                                        sizeof(my_en1), r.en2, r.en2_len, r.ntime,
+                                        r.nonce, r.version, err, sizeof(err)) == 0) {
+                    submitted = 1;
+                    SP_LOGI(s->pool->log,
+                            "block submitted coin=%s height=%llu worker=%s",
+                            s->pool->coin->symbol, (unsigned long long)j.height,
+                            my_worker);
+                } else {
+                    SP_LOGW(s->pool->log, "block submit failed coin=%s: %s",
+                            s->pool->coin->symbol, err);
+                }
+            }
+            record_block(s->pool, &j, &r, submitted, my_worker);
+            if (s->pool->db != NULL) {
+                sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
+                                   s->pool->coin->symbol, j.height,
+                                   j.network_difficulty, my_worker,
+                                   submitted ? "submitted" : "pending", 0.0,
+                                   hash_hex);
+            }
+        }
+    }
+}
+
+static void handle_configure(struct sp_session *s, json_object *id, json_object *params)
+{
+    json_object *result = json_object_new_object();
+    int wants_vr = 0;
+    uint32_t requested = 0;
+    int have_request = 0;
+
+    if (result == NULL) {
+        return;
+    }
+    if (params != NULL && json_object_array_length(params) >= 1) {
+        json_object *exts = json_object_array_get_idx(params, 0);
+        if (exts != NULL && json_object_is_type(exts, json_type_array)) {
+            for (size_t i = 0; i < json_object_array_length(exts); i++) {
+                json_object *e = json_object_array_get_idx(exts, i);
+                if (e != NULL && json_object_is_type(e, json_type_string) &&
+                    strcmp(json_object_get_string(e), "version-rolling") == 0) {
+                    wants_vr = 1;
+                }
+            }
+        }
+    }
+    if (params != NULL && json_object_array_length(params) >= 2) {
+        json_object *opts = json_object_array_get_idx(params, 1);
+        json_object *mask = NULL;
+        if (opts != NULL && json_object_is_type(opts, json_type_object) &&
+            json_object_object_get_ex(opts, "version-rolling.mask", &mask) &&
+            json_object_is_type(mask, json_type_string)) {
+            const char *ms = json_object_get_string(mask);
+            char *endp = NULL;
+            unsigned long v;
+            errno = 0;
+            v = strtoul(ms, &endp, 16);
+            if (errno == 0 && endp != ms && *endp == '\0' && v <= 0xffffffffUL) {
+                requested = (uint32_t)v;
+                have_request = 1;
+            }
+        }
+    }
+    if (wants_vr && s->pool->coin->version_rolling) {
+        char mask[9];
+        uint32_t effective = s->pool->coin->version_mask;
+        if (have_request) {
+            effective &= requested;
+        }
+        if (effective == 0) {
+            effective = s->pool->coin->version_mask;
+        }
+        s->version_rolling = 1;
+        s->version_mask = effective;
+        snprintf(mask, sizeof(mask), "%08x", effective);
+        json_object_object_add(result, "version-rolling",
+                               json_object_new_boolean(1));
+        json_object_object_add(result, "version-rolling.mask",
+                               json_object_new_string(mask));
+        json_object_object_add(result, "version-rolling.min-bit-count",
+                               json_object_new_int(2));
+    } else {
+        json_object_object_add(result, "version-rolling",
+                               json_object_new_boolean(0));
+    }
+    send_response(s, id, result, NULL);
+    json_object_put(result);
+}
+
+static void handle_suggest_difficulty(struct sp_session *s, json_object *id,
+                                      json_object *params)
+{
+    if (params != NULL && json_object_array_length(params) >= 1 &&
+        s->pool->coin->allow_miner_override) {
+        json_object *v = json_object_array_get_idx(params, 0);
+        if (v != NULL && json_object_is_type(v, json_type_double)) {
+            double d = json_object_get_double(v);
+            if (d >= s->pool->coin->vardiff_min && d <= s->pool->coin->vardiff_max) {
+                pthread_mutex_lock(&s->pool->sessions_lock);
+                note_difficulty_change(s, s->difficulty, d);
+                s->difficulty = d;
+                s->difficulty_overridden = 1;
+                pthread_mutex_unlock(&s->pool->sessions_lock);
+                send_set_difficulty(s, d);
+            }
+        }
+    }
+    send_result_bool(s, id, 1);
+}
+
+static void session_handle_message(struct sp_session *s, json_object *req, const char *raw,
+                                   size_t raw_len)
+{
+    json_object *id = NULL;
+    json_object *method = NULL;
+    json_object *params = NULL;
+    const char *m;
+
+    (void)raw;
+    (void)raw_len;
+
+    if (!json_object_is_type(req, json_type_object)) {
+        send_error(s, NULL, -32600, "Invalid request");
+        s->invalid_count++;
+        return;
+    }
+    (void)json_object_object_get_ex(req, "id", &id);
+    if (!json_object_object_get_ex(req, "method", &method) ||
+        !json_object_is_type(method, json_type_string)) {
+        send_error(s, id, -32600, "Invalid request");
+        s->invalid_count++;
+        return;
+    }
+    (void)json_object_object_get_ex(req, "params", &params);
+    if (params != NULL && !json_object_is_type(params, json_type_array) &&
+        !json_object_is_type(params, json_type_object)) {
+        send_error(s, id, -32602, "Invalid params");
+        return;
+    }
+    m = json_object_get_string(method);
+
+    if (strcmp(m, "mining.subscribe") == 0) {
+        handle_subscribe(s, id, params);
+    } else if (strcmp(m, "mining.authorize") == 0) {
+        handle_authorize(s, id, params);
+    } else if (strcmp(m, "mining.submit") == 0) {
+        handle_submit(s, id, params);
+    } else if (strcmp(m, "mining.configure") == 0) {
+        handle_configure(s, id, params);
+    } else if (strcmp(m, "mining.suggest_difficulty") == 0) {
+        handle_suggest_difficulty(s, id, params);
+    } else if (strcmp(m, "mining.extranonce.subscribe") == 0) {
+        send_result_bool(s, id, 1);
+    } else if (strcmp(m, "mining.get_transactions") == 0) {
+        json_object *empty = json_object_new_array();
+        send_response(s, id, empty, NULL);
+        json_object_put(empty);
+    } else {
+        send_error(s, id, -32601, "Method not found");
+    }
+}
+
+static void session_handle_line(struct sp_session *s, const char *line, size_t len)
+{
+    json_tokener *tok;
+    json_object *req = NULL;
+    enum json_tokener_error jerr;
+    size_t end = 0;
+
+    /* rate limit: at most 100 messages per second per session */
+    {
+        time_t now = time(NULL);
+        if (now != s->rate_window) {
+            s->rate_window = now;
+            s->rate_count = 0;
+        }
+        if (++s->rate_count > 100) {
+            send_error(s, NULL, 20, "Rate limit exceeded");
+            atomic_store(&s->closing, 1);
+            return;
+        }
+    }
+
+    tok = json_tokener_new();
+    if (tok == NULL) {
+        return;
+    }
+    json_tokener_set_flags(tok, JSON_TOKENER_STRICT);
+    req = json_tokener_parse_ex(tok, line, (int)len);
+    jerr = json_tokener_get_error(tok);
+    end = json_tokener_get_parse_end(tok);
+    if (jerr != json_tokener_success || req == NULL) {
+        send_error(s, NULL, -32700, "Parse error");
+        s->invalid_count++;
+        if (s->pool->coin->banning_enabled &&
+            s->invalid_count >= s->pool->coin->invalid_shares_threshold) {
+            pool_ban(s->pool, s->ip, s->pool->coin->ban_duration_s);
+            atomic_store(&s->closing, 1);
+        }
+    } else {
+        int trailing_ok = 1;
+        for (size_t i = end; i < len; i++) {
+            if (!isspace((unsigned char)line[i])) {
+                trailing_ok = 0;
+                break;
+            }
+        }
+        if (!trailing_ok) {
+            send_error(s, NULL, -32700, "Parse error");
+            s->invalid_count++;
+        } else {
+            session_handle_message(s, req, line, len);
+        }
+        json_object_put(req);
+    }
+    json_tokener_free(tok);
+}
+
+static void session_feed(struct sp_session *s, const char *data, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        char c = data[i];
+        if (atomic_load(&s->closing) && s->line_len == 0) {
+            /* keep draining until the peer closes; nothing to parse */
+            continue;
+        }
+        if (c == '\n') {
+            size_t n = s->line_len;
+            if (n > 0 && s->line[n - 1] == '\r') {
+                n--;
+            }
+            s->line[n] = '\0';
+            session_handle_line(s, s->line, n);
+            s->line_len = 0;
+            continue;
+        }
+        if (s->line_len == 0) {
+            s->line_started = mono_now();
+        }
+        if (s->line_len >= SP_MAX_LINE) {
+            send_error(s, NULL, -32600, "Line too long");
+            atomic_store(&s->closing, 1);
+            s->line_len = 0;
+            continue;
+        }
+        s->line[s->line_len++] = c;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Session thread                                                      */
+/* ------------------------------------------------------------------ */
+
+static void session_free(struct sp_session *s)
+{
+    if (s == NULL) {
+        return;
+    }
+    if (s->tls && s->tls_session != NULL) {
+        sp_tls_session_close(s->tls_session);
+    }
+    if (s->fd >= 0) {
+        close(s->fd);
+    }
+    pthread_mutex_destroy(&s->write_lock);
+    free(s);
+}
+
+static void session_mark_activity(struct sp_session *s)
+{
+    __atomic_store_n(&s->last_activity, (long long)mono_now(), __ATOMIC_RELAXED);
+}
+
+static long long session_last_activity(struct sp_session *s)
+{
+    return __atomic_load_n(&s->last_activity, __ATOMIC_RELAXED);
+}
+
+static void *session_thread(void *arg)
+{
+    struct sp_session *s = arg;
+    struct sp_pool *pool = s->pool;
+    char buf[4096];
+    char err[256];
+    int tls_ok = !s->tls;
+
+    session_mark_activity(s);
+    if (s->tls) {
+        void *tls_session = NULL;
+        /* Handshake gets its own short timeout (tls.c also enforces a deadline). */
+        session_set_timeouts(s->fd, 10, 10);
+        if (sp_tls_accept(pool->tls_ctx, s->fd, &tls_session, err, sizeof(err)) != 0) {
+            SP_LOGW(pool->log, "TLS handshake failed from %s: %s", s->ip, err);
+            atomic_store(&s->closing, 1);
+        } else {
+            s->tls_session = tls_session;
+            tls_ok = 1;
+            atomic_store_explicit(&s->tls_ready, 1, memory_order_release);
+        }
+        session_set_timeouts(s->fd, 60, 10);
+    }
+
+    while (tls_ok && !atomic_load(&s->closing) &&
+           !__atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
+        struct pollfd pfd = {.fd = s->fd, .events = POLLIN};
+        ssize_t n;
+
+        if (poll(&pfd, 1, 5000) < 0 && errno != EINTR) {
+            break;
+        }
+        if (atomic_load(&s->closing) ||
+            __atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
+            break;
+        }
+        /* Idle and slowloris deadlines (monotonic clock). */
+        {
+            time_t now = mono_now();
+            if (pool->coin->conn_timeout_s > 0 &&
+                now - (time_t)session_last_activity(s) >= pool->coin->conn_timeout_s) {
+                break;
+            }
+            if (s->line_len > 0 && now - s->line_started > 30) {
+                SP_LOGW(pool->log, "dropping slow client ip=%s (partial line >30s)",
+                        s->ip);
+                break;
+            }
+        }
+        if ((pfd.revents & POLLIN) == 0) {
+            continue;
+        }
+        if (s->tls) {
+            n = sp_tls_read(s->tls_session, buf, sizeof(buf), err, sizeof(err));
+        } else {
+            n = recv(s->fd, buf, sizeof(buf), 0);
+        }
+        if (n > 0) {
+            session_mark_activity(s);
+            session_feed(s, buf, (size_t)n);
+            continue;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (n == -2) {
+            continue; /* TLS would block; poll again */
+        }
+        if (!s->tls && errno == EINTR) {
+            continue;
+        }
+        if (!s->tls && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        }
+        break;
+    }
+
+    session_unlink_and_release(pool, s);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Listener                                                            */
+/* ------------------------------------------------------------------ */
+
+static int create_listener(const char *host, uint16_t port, char *err, size_t errcap)
+{
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    struct addrinfo *ai;
+    char portstr[8];
+    int fd = -1;
+    int rc;
+    int one = 1;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    snprintf(portstr, sizeof(portstr), "%u", (unsigned)port);
+    rc = getaddrinfo(host[0] != '\0' ? host : NULL, portstr, &hints, &res);
+    if (rc != 0) {
+        snprintf(err, errcap, "resolve listen address: %.60s", gai_strerror(rc));
+        return -1;
+    }
+    for (ai = res; ai != NULL; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 128) == 0) {
+            break;
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        snprintf(err, errcap, "cannot listen on %s:%u", host, (unsigned)port);
+        return -1;
+    }
+    if (set_nonblock(fd) != 0) {
+        close(fd);
+        snprintf(err, errcap, "cannot set listener nonblocking");
+        return -1;
+    }
+    return fd;
+}
+
+static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s)
+{
+    int rc = -1;
+    size_t same_ip = 0;
+
+    pthread_mutex_lock(&pool->sessions_lock);
+    if (pool->session_count < (size_t)pool->coin->max_connections) {
+        for (struct sp_session *it = pool->sessions; it != NULL; it = it->next) {
+            if (strcmp(it->ip, s->ip) == 0) {
+                same_ip++;
+            }
+        }
+        if (same_ip < (size_t)pool->coin->max_connections_per_ip) {
+            s->refs = 1;
+            s->unlinked = 0;
+            s->next = pool->sessions;
+            pool->sessions = s;
+            pool->session_count++;
+            pool->live_sessions++;
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&pool->sessions_lock);
+    return rc;
+}
+
+static void *sv2_session_thread(void *arg)
+{
+    struct sp_session *s = arg;
+
+    (void)sp_sv2_session_run(s->fd, s->pool);
+    session_unlink_and_release(s->pool, s);
+    return NULL;
+}
+
+static void *listen_thread(void *arg)
+{
+    struct listen_ctx *ctx = arg;
+    struct sp_pool *pool = ctx->pool;
+    int lfd = ctx->fd;
+    int kind = ctx->kind;
+    int tls = kind == SP_LISTEN_TLS;
+
+    free(ctx);
+    while (!__atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
+        struct pollfd pfd = {.fd = lfd, .events = POLLIN};
+        int pr = poll(&pfd, 1, 500);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pr == 0) {
+            continue;
+        }
+        for (;;) {
+            struct sockaddr_storage ss;
+            socklen_t slen = sizeof(ss);
+            int fd = accept4(lfd, (struct sockaddr *)&ss, &slen,
+                             SOCK_CLOEXEC);
+            struct sp_session *s;
+            char ip[64];
+            int one = 1;
+
+            if (fd < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+            peer_ip(fd, ip, sizeof(ip));
+            if (pool_is_banned(pool, ip)) {
+                close(fd);
+                continue;
+            }
+            s = calloc(1, sizeof(*s));
+            if (s == NULL) {
+                close(fd);
+                continue;
+            }
+            s->fd = fd;
+            s->tls = tls;
+            s->pool = pool;
+            s->connected_at = time(NULL);
+            s->difficulty = pool->coin->initial_difficulty;
+            s->version_mask = pool->coin->version_mask;
+            s->en2_size = (size_t)pool->coin->extranonce2_size;
+            sp_vardiff_init(&s->vardiff, pool->coin->vardiff_enabled,
+                            pool->coin->vardiff_min, pool->coin->vardiff_max,
+                            pool->coin->vardiff_target_time,
+                            pool->coin->vardiff_retarget_time,
+                            pool->coin->initial_difficulty);
+            s->id = __atomic_add_fetch(&g_session_counter, 1, __ATOMIC_RELAXED);
+            snprintf(s->ip, sizeof(s->ip), "%s", ip);
+            session_mark_activity(s);
+            if (pthread_mutex_init(&s->write_lock, NULL) != 0) {
+                session_free(s);
+                continue;
+            }
+            session_set_timeouts(fd, 60, 10);
+            if (pool_try_add_session(pool, s) != 0) {
+                session_free(s);
+                continue;
+            }
+            {
+                pthread_attr_t attr;
+                pthread_t tid;
+                int created;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                created = pthread_create(&tid, &attr,
+                                         kind == SP_LISTEN_SV2 ? sv2_session_thread
+                                                               : session_thread,
+                                         s);
+                pthread_attr_destroy(&attr);
+                if (created != 0) {
+                    session_unlink_and_release(pool, s);
+                    continue;
+                }
+            }
+            {
+                size_t cnt;
+                pthread_mutex_lock(&pool->sessions_lock);
+                cnt = pool->session_count;
+                pthread_mutex_unlock(&pool->sessions_lock);
+                SP_LOGI(pool->log, "connection coin=%s ip=%s tls=%d sessions=%zu",
+                        pool->coin->symbol, ip, tls, cnt);
+            }
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pool lifecycle                                                      */
+/* ------------------------------------------------------------------ */
+
+int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *coin,
+                 struct sp_logger *log, struct sp_db *db, char *err, size_t errcap)
+{
+    if (pool == NULL || cfg == NULL || coin == NULL || log == NULL) {
+        return -1;
+    }
+    memset(pool, 0, sizeof(*pool));
+    pool->cfg = cfg;
+    pool->coin = coin;
+    pool->log = log;
+    pool->db = db;
+    pool->listen_fd = -1;
+    pool->tls_listen_fd = -1;
+    pool->sv2_listen_fd = -1;
+    pool->started = time(NULL);
+    if (pthread_mutex_init(&pool->sessions_lock, NULL) != 0) {
+        return -1;
+    }
+    if (pthread_mutex_init(&pool->stats_lock, NULL) != 0) {
+        goto fail_sessions;
+    }
+    if (pthread_mutex_init(&pool->shutdown_lock, NULL) != 0) {
+        goto fail_stats;
+    }
+    if (pthread_cond_init(&pool->shutdown_cond, NULL) != 0) {
+        goto fail_shutdown_lock;
+    }
+    if (pthread_mutex_init(&pool->dups_lock, NULL) != 0) {
+        goto fail_cond;
+    }
+    if (pthread_mutex_init(&pool->node_info_lock, NULL) != 0) {
+        goto fail_dups;
+    }
+    sp_dup_init(&pool->dups);
+    if (sp_job_manager_init(&pool->job, coin, log) != 0) {
+        snprintf(err, errcap, "job manager init failed");
+        goto fail_node_info;
+    }
+    if (coin->test_template.enabled) {
+        pool->test_mode = 1;
+        if (sp_job_manager_load_static(&pool->job) != 0) {
+            snprintf(err, errcap, "invalid test template");
+            sp_job_manager_destroy(&pool->job);
+            goto fail_dups;
+        }
+    } else if (coin->node_count == 0) {
+        SP_LOGW(log, "no nodes configured for %s; running without RPC", coin->symbol);
+    } else if (sp_rpc_init(&pool->rpc, &coin->nodes[0], log, err, errcap) == 0) {
+        pool->rpc_ok = 1;
+        {
+            struct json_object *info =
+                sp_rpc_call(&pool->rpc, "getblockchaininfo", "[]", err, errcap);
+            if (info != NULL) {
+                struct json_object *blocks = NULL;
+                struct json_object *chain = NULL;
+                (void)json_object_object_get_ex(info, "blocks", &blocks);
+                (void)json_object_object_get_ex(info, "chain", &chain);
+                SP_LOGI(log, "node ready coin=%s chain=%s blocks=%lld", coin->symbol,
+                        chain != NULL ? json_object_get_string(chain) : "?",
+                        blocks != NULL ? (long long)json_object_get_int64(blocks) : -1LL);
+                json_object_put(info);
+            } else {
+                SP_LOGW(log, "getblockchaininfo failed coin=%s: %s", coin->symbol, err);
+            }
+        }
+        if (sp_job_manager_refresh(&pool->job, &pool->rpc, err, errcap) != 0) {
+            SP_LOGW(log, "initial getblocktemplate failed for %s: %s", coin->symbol, err);
+            /* Keep running: API still useful, stratum waits for a job. */
+        }
+    } else {
+        SP_LOGW(log, "RPC init failed for %s: %s", coin->symbol, err);
+    }
+    if (coin->stratum_v2_port != 0) {
+        if (sp_sv2_keys_load(cfg->global.stratum_v2_key_dir, &pool->sv2_keys, log,
+                             err, errcap) != 0) {
+            SP_LOGW(log, "Stratum V2 disabled for %s: %s", coin->symbol, err);
+        } else {
+            pool->sv2_keys_ok = 1;
+        }
+    }
+    return 0;
+
+fail_node_info:
+    pthread_mutex_destroy(&pool->node_info_lock);
+fail_dups:
+    pthread_mutex_destroy(&pool->dups_lock);
+fail_cond:
+    pthread_cond_destroy(&pool->shutdown_cond);
+fail_shutdown_lock:
+    pthread_mutex_destroy(&pool->shutdown_lock);
+fail_stats:
+    pthread_mutex_destroy(&pool->stats_lock);
+fail_sessions:
+    pthread_mutex_destroy(&pool->sessions_lock);
+    return -1;
+}
+
+static int pool_start_listener(struct sp_pool *pool, uint16_t port, int kind,
+                               int *fd_out, pthread_t *thread_out, int bit,
+                               const char *what, char *err, size_t errcap)
+{
+    struct listen_ctx *ctx;
+    int fd = create_listener("0.0.0.0", port, err, errcap);
+
+    if (fd < 0) {
+        return -1;
+    }
+    ctx = calloc(1, sizeof(*ctx));
+    if (ctx == NULL) {
+        close(fd);
+        snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    ctx->pool = pool;
+    ctx->fd = fd;
+    ctx->kind = kind;
+    if (pthread_create(thread_out, NULL, listen_thread, ctx) != 0) {
+        free(ctx);
+        close(fd);
+        snprintf(err, errcap, "cannot start listener thread");
+        return -1;
+    }
+    *fd_out = fd;
+    pool->threads_started |= bit;
+    SP_LOGI(pool->log, "%s listening coin=%s port=%u", what, pool->coin->symbol,
+            (unsigned)port);
+    return 0;
+}
+
+int sp_pool_start(struct sp_pool *pool, char *err, size_t errcap)
+{
+    if (pool->coin->stratum_port != 0) {
+        if (pool_start_listener(pool, pool->coin->stratum_port, SP_LISTEN_V1,
+                                &pool->listen_fd, &pool->listen_thread, 1,
+                                "stratum", err, errcap) != 0) {
+            return -1;
+        }
+    }
+    if (pool->coin->stratum_tls_port != 0) {
+        if (sp_tls_init(&pool->tls_ctx, &pool->coin->tls, pool->log, err, errcap) != 0) {
+            return -1;
+        }
+        if (pool_start_listener(pool, pool->coin->stratum_tls_port, SP_LISTEN_TLS,
+                                &pool->tls_listen_fd, &pool->tls_thread, 2,
+                                "stratum+ssl", err, errcap) != 0) {
+            return -1;
+        }
+    }
+    if (pool->coin->stratum_v2_port != 0) {
+        if (!pool->sv2_keys_ok) {
+            snprintf(err, errcap,
+                     "Stratum V2 port configured but key dir/keys are not available");
+            return -1;
+        }
+        if (pool_start_listener(pool, pool->coin->stratum_v2_port, SP_LISTEN_SV2,
+                                &pool->sv2_listen_fd, &pool->sv2_thread, 4,
+                                "stratum-v2", err, errcap) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int sp_pool_stop(struct sp_pool *pool)
+{
+    int drained;
+
+    if (pool == NULL) {
+        return 1;
+    }
+    __atomic_store_n(&pool->shutdown, 1, __ATOMIC_RELAXED);
+
+    /* Wake poll()/accept() without closing the fd under the listener thread. */
+    if (pool->listen_fd >= 0) {
+        shutdown(pool->listen_fd, SHUT_RDWR);
+    }
+    if (pool->tls_listen_fd >= 0) {
+        shutdown(pool->tls_listen_fd, SHUT_RDWR);
+    }
+    if (pool->sv2_listen_fd >= 0) {
+        shutdown(pool->sv2_listen_fd, SHUT_RDWR);
+    }
+    if (pool->threads_started & 1) {
+        pthread_join(pool->listen_thread, NULL);
+        pool->threads_started &= ~1;
+    }
+    if (pool->threads_started & 2) {
+        pthread_join(pool->tls_thread, NULL);
+        pool->threads_started &= ~2;
+    }
+    if (pool->threads_started & 4) {
+        pthread_join(pool->sv2_thread, NULL);
+        pool->threads_started &= ~4;
+    }
+    if (pool->listen_fd >= 0) {
+        close(pool->listen_fd);
+        pool->listen_fd = -1;
+    }
+    if (pool->tls_listen_fd >= 0) {
+        close(pool->tls_listen_fd);
+        pool->tls_listen_fd = -1;
+    }
+    if (pool->sv2_listen_fd >= 0) {
+        close(pool->sv2_listen_fd);
+        pool->sv2_listen_fd = -1;
+    }
+
+    /* Wake blocked session threads and wait for every reference to drop. */
+    pthread_mutex_lock(&pool->sessions_lock);
+    for (struct sp_session *s = pool->sessions; s != NULL; s = s->next) {
+        shutdown(s->fd, SHUT_RDWR);
+    }
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 120; /* bounded by RPC/DB timeouts */
+        while (pool->live_sessions > 0) {
+            if (pthread_cond_timedwait(&pool->shutdown_cond, &pool->sessions_lock, &ts) !=
+                0) {
+                break;
+            }
+        }
+        drained = pool->live_sessions == 0;
+    }
+    pthread_mutex_unlock(&pool->sessions_lock);
+    if (!drained) {
+        SP_LOGE(pool->log, "shutdown: %zu session(s) still live after 120s",
+                pool->live_sessions);
+    }
+    return drained;
+}
+
+void sp_pool_destroy(struct sp_pool *pool)
+{
+    int busy;
+
+    if (pool == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&pool->sessions_lock);
+    busy = pool->live_sessions > 0;
+    pthread_mutex_unlock(&pool->sessions_lock);
+    if (busy) {
+        /* Session threads outlived the shutdown grace period: leak the
+         * synchronisation objects on purpose instead of destroying them
+         * under a live thread (the process is about to exit). */
+        if (pool->log != NULL) {
+            SP_LOGW(pool->log, "pool destroy with %zu live session(s); leaking sync objects",
+                    pool->live_sessions);
+        }
+        return;
+    }
+    if (pool->tls_ctx != NULL) {
+        sp_tls_destroy(pool->tls_ctx);
+        pool->tls_ctx = NULL;
+    }
+    OPENSSL_cleanse(pool->rpc.password, sizeof(pool->rpc.password));
+    sp_job_manager_destroy(&pool->job);
+    pthread_mutex_destroy(&pool->dups_lock);
+    pthread_mutex_destroy(&pool->node_info_lock);
+    pthread_cond_destroy(&pool->shutdown_cond);
+    pthread_mutex_destroy(&pool->shutdown_lock);
+    pthread_mutex_destroy(&pool->stats_lock);
+    pthread_mutex_destroy(&pool->sessions_lock);
+}
+
+int sp_pool_refresh_job(struct sp_pool *pool)
+{
+    char err[256];
+    int rc;
+
+    if (pool == NULL) {
+        return -1;
+    }
+    if (pool->test_mode) {
+        sp_pool_broadcast_job(pool, 1);
+        return 0;
+    }
+    if (!pool->rpc_ok) {
+        return -1;
+    }
+    rc = sp_job_manager_refresh(&pool->job, &pool->rpc, err, sizeof(err));
+    if (rc < 0) {
+        SP_LOGW(pool->log, "job refresh failed coin=%s: %s", pool->coin->symbol, err);
+        return -1;
+    }
+    sp_pool_broadcast_job(pool, 1);
+    return 0;
+}
+
+void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
+{
+    struct sp_job j;
+    struct sp_session **snap = NULL;
+    size_t n = 0;
+    size_t cap;
+
+    if (pool == NULL || sp_job_manager_snapshot(&pool->job, &j) != 0) {
+        return;
+    }
+    pthread_mutex_lock(&pool->sessions_lock);
+    cap = pool->session_count;
+    if (cap > 0) {
+        snap = malloc(cap * sizeof(*snap));
+    }
+    if (cap > 0 && snap == NULL) {
+        pthread_mutex_unlock(&pool->sessions_lock);
+        return;
+    }
+    for (struct sp_session *s = pool->sessions; s != NULL && n < cap; s = s->next) {
+        if (!atomic_load(&s->subscribed) || atomic_load(&s->closing)) {
+            continue;
+        }
+        if (s->tls && !atomic_load_explicit(&s->tls_ready, memory_order_acquire)) {
+            continue; /* handshake still in progress */
+        }
+        s->refs++;
+        snap[n++] = s;
+    }
+    pthread_mutex_unlock(&pool->sessions_lock);
+
+    for (size_t i = 0; i < n; i++) {
+        send_notify(snap[i], &j, clean);
+        session_put_ref(pool, snap[i]);
+    }
+    free(snap);
+}
+
+void sp_pool_stats_get(struct sp_pool *pool, struct sp_pool_stats *out)
+{
+    struct sp_job j;
+
+    if (pool == NULL || out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&pool->stats_lock);
+    out->accepted = pool->accepted;
+    out->rejected = pool->rejected;
+    out->stale = pool->stale;
+    out->low_difficulty = pool->low_difficulty;
+    out->invalid = pool->invalid;
+    out->duplicates = pool->duplicates;
+    out->blocks_found = pool->blocks_found;
+    out->best_difficulty = pool->best_difficulty;
+    out->started = pool->started;
+    {
+        time_t now = time(NULL);
+        for (size_t i = 0; i < pool->share_sample_count; i++) {
+            const struct sp_share_sample *smp = &pool->share_samples[i];
+            time_t age = now - smp->when;
+            if (age < 0) {
+                age = 0;
+            }
+            if (age <= 60) {
+                out->d1 += smp->difficulty;
+                out->n1++;
+            }
+            if (age <= 300) {
+                out->d5 += smp->difficulty;
+                out->n5++;
+            }
+            if (age <= 900) {
+                out->d15 += smp->difficulty;
+                out->n15++;
+                if (smp->actual_difficulty > out->best_share) {
+                    out->best_share = smp->actual_difficulty;
+                }
+                if (smp->difficulty > out->pool_diff) {
+                    out->pool_diff = smp->difficulty;
+                }
+            }
+            if (smp->when > out->last_share) {
+                out->last_share = smp->when;
+            }
+        }
+    }
+    pthread_mutex_unlock(&pool->stats_lock);
+    pthread_mutex_lock(&pool->sessions_lock);
+    out->connections = pool->session_count;
+    pthread_mutex_unlock(&pool->sessions_lock);
+    if (sp_job_manager_snapshot(&pool->job, &j) == 0) {
+        out->height = j.height;
+        out->network_difficulty = j.network_difficulty;
+        snprintf(out->last_job_id, sizeof(out->last_job_id), "%s", j.id);
+    }
+}
+
+struct sp_worker_window {
+    char worker[SP_MAX_WORKER];
+    double best_share;
+    double sum_difficulty;
+    uint64_t shares_15m;
+    time_t first_when;
+    time_t last_when;
+};
+
+size_t sp_pool_workers_get(struct sp_pool *pool, struct sp_worker_stat *out, size_t cap)
+{
+    size_t n = 0;
+    struct sp_worker_window windows[256];
+    size_t nwin = 0;
+
+    if (pool == NULL || out == NULL) {
+        return 0;
+    }
+    /* Aggregate the share ring first (stats_lock released before sessions_lock
+     * to keep a single lock order). */
+    pthread_mutex_lock(&pool->stats_lock);
+    {
+        time_t now = time(NULL);
+        for (size_t i = 0; i < pool->share_sample_count; i++) {
+            const struct sp_share_sample *smp = &pool->share_samples[i];
+            size_t k;
+            if (now - smp->when > 900) {
+                continue;
+            }
+            for (k = 0; k < nwin; k++) {
+                if (strcmp(windows[k].worker, smp->worker) == 0) {
+                    break;
+                }
+            }
+            if (k == nwin) {
+                if (nwin >= sizeof(windows) / sizeof(windows[0])) {
+                    continue;
+                }
+                memset(&windows[nwin], 0, sizeof(windows[nwin]));
+                snprintf(windows[nwin].worker, sizeof(windows[nwin].worker), "%s",
+                         smp->worker);
+                nwin++;
+            }
+            windows[k].shares_15m++;
+            windows[k].sum_difficulty += smp->difficulty;
+            if (smp->actual_difficulty > windows[k].best_share) {
+                windows[k].best_share = smp->actual_difficulty;
+            }
+            if (windows[k].first_when == 0 || smp->when < windows[k].first_when) {
+                windows[k].first_when = smp->when;
+            }
+            if (smp->when > windows[k].last_when) {
+                windows[k].last_when = smp->when;
+            }
+        }
+    }
+    pthread_mutex_unlock(&pool->stats_lock);
+
+    pthread_mutex_lock(&pool->sessions_lock);
+    for (struct sp_session *s = pool->sessions; s != NULL && n < cap; s = s->next) {
+        if (!atomic_load(&s->authorized)) {
+            continue;
+        }
+        struct sp_worker_stat *w = &out[n++];
+        memset(w, 0, sizeof(*w));
+        w->session_id = s->id;
+        snprintf(w->worker, sizeof(w->worker), "%s", s->worker);
+        snprintf(w->useragent, sizeof(w->useragent), "%s", s->useragent);
+        snprintf(w->ip, sizeof(w->ip), "%s", s->ip);
+        w->difficulty = s->difficulty;
+        w->accepted = __atomic_load_n(&s->accepted, __ATOMIC_RELAXED);
+        w->rejected = __atomic_load_n(&s->rejected, __ATOMIC_RELAXED);
+        for (size_t k = 0; k < nwin; k++) {
+            if (strcmp(windows[k].worker, s->worker) == 0) {
+                w->best_share = windows[k].best_share;
+                w->shares_15m = windows[k].shares_15m;
+                break;
+            }
+        }
+        w->connected_at = s->connected_at;
+        w->last_activity = time(NULL) -
+                           (time_t)(mono_now() - (time_t)session_last_activity(s));
+    }
+    pthread_mutex_unlock(&pool->sessions_lock);
+
+    /* Recent workers that already disconnected (or SV2 channels, which are not
+       in pool->sessions) still appear for the 15-minute window. */
+    for (size_t k = 0; k < nwin && n < cap; k++) {
+        int seen = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (strcmp(out[i].worker, windows[k].worker) == 0) {
+                seen = 1;
+                break;
+            }
+        }
+        if (seen) {
+            continue;
+        }
+        struct sp_worker_stat *w = &out[n++];
+        memset(w, 0, sizeof(*w));
+        snprintf(w->worker, sizeof(w->worker), "%s", windows[k].worker);
+        w->shares_15m = windows[k].shares_15m;
+        w->accepted = windows[k].shares_15m;
+        w->best_share = windows[k].best_share;
+        w->difficulty = windows[k].shares_15m > 0
+                             ? windows[k].sum_difficulty / (double)windows[k].shares_15m
+                             : 0;
+        {
+            /* keep the hashrate estimate bounded: use the active span, between
+               60 s and the 15-minute window */
+            time_t span = windows[k].last_when - windows[k].first_when;
+            if (span < 60) span = 60;
+            if (span > 900) span = 900;
+            w->connected_at = windows[k].last_when - span;
+        }
+        w->last_activity = windows[k].last_when;
+    }
+    return n;
+}
+
+size_t sp_pool_blocks_get(struct sp_pool *pool, struct sp_block_record *out, size_t cap)
+{
+    size_t n = 0;
+
+    if (pool == NULL || out == NULL) {
+        return 0;
+    }
+    pthread_mutex_lock(&pool->stats_lock);
+    n = pool->block_count < cap ? pool->block_count : cap;
+    for (size_t i = 0; i < n; i++) {
+        size_t idx = (pool->block_next + SP_BLOCK_HISTORY - 1 - i) % SP_BLOCK_HISTORY;
+        out[i] = pool->blocks[idx];
+    }
+    pthread_mutex_unlock(&pool->stats_lock);
+    return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* Fuzz harness                                                        */
+/* ------------------------------------------------------------------ */
+
+static uint64_t xorshift64(uint64_t *state)
+{
+    uint64_t x = *state;
+
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static void fuzz_reset_session(struct sp_session *s)
+{
+    s->line_len = 0;
+    atomic_store(&s->closing, 0);
+    atomic_store(&s->subscribed, 0);
+    atomic_store(&s->authorized, 0);
+    s->version_rolling = 0;
+    s->worker[0] = '\0';
+    s->invalid_count = 0;
+    s->rate_count = 0;
+}
+
+int sp_stratum_fuzz(struct sp_pool *pool, unsigned iterations, uint64_t seed)
+{
+    static const char *corpus[] = {
+        "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"fuzz/1.0\"]}",
+        "{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"worker.1\",\"x\"]}",
+        "{\"id\":3,\"method\":\"mining.submit\",\"params\":[\"worker.1\",\"job\","
+        "\"0000000000000000\",\"65b00000\",\"00000000\"]}",
+        "{\"id\":4,\"method\":\"mining.configure\",\"params\":[[\"version-rolling\"],"
+        "{\"version-rolling.mask\":\"1fffe000\"}]}",
+        "{\"id\":5,\"method\":\"mining.suggest_difficulty\",\"params\":[0.001]}",
+        "{\"id\":6,\"method\":\"mining.extranonce.subscribe\",\"params\":[]}",
+        "{\"id\":7,\"method\":\"mining.submit\",\"params\":[\"w\",\"j\",\"aa\",\"bb\",\"cc\","
+        "\"dd\"]}",
+        "[]",
+        "{}",
+        "null",
+        "{\"id\":\"x\",\"method\":123}",
+        "{\"id\":1,\"method\":\"mining.configure\",\"params\":[[\"version-rolling\"],"
+        "{\"version-rolling.mask\":\"ffffffff\"}]}",
+        "{\"id\":2,\"method\":\"mining.submit\",\"params\":[\"w\",\"j\","
+        "\"0011223344556677\",\"65b00000\",\"00000000\",\"1fffe000\"]}",
+        "{\"id\":3,\"method\":\"mining.authorize\",\"params\":[\"\",\"d=0\"]}",
+        "{\"id\":4,\"method\":\"mining.authorize\",\"params\":[\"w\","
+        "\"d=999999999999999999999999999\"]}",
+        "{\"id\":\"a\\u0000b\",\"method\":\"mining.subscribe\"}",
+        "{\"id\":5,\"method\":\"mining.subscribe\",\"params\":[\"\\ud83d\\ude00\"]}",
+        "{\"id\":6,\"method\":\"mining.submit\",\"params\":[]}",
+        "{\"id\":7,\"method\":\"mining.submit\",\"params\":[1,2,3,4,5]}",
+        "{\"id\":\"\\\"\",\"method\":\"mining.get_transactions\"}",
+        "{\"id\":8,\"method\":\"mining.extranonce.subscribe\",\"params\":{}}",
+        "{\"id\":9,\"method\":\"unknown.method\",\"params\":[[]]}",
+        "{\"id\":1e309,\"method\":\"mining.subscribe\"}",
+    };
+    struct sp_session *s;
+    uint64_t rng = seed != 0 ? seed : 0x9e3779b97f4a7c15ULL;
+
+    if (pool == NULL) {
+        return -1;
+    }
+    s = calloc(1, sizeof(*s));
+    if (s == NULL) {
+        return -1;
+    }
+    s->fd = -1;
+    s->pool = pool;
+    s->id = 1;
+    s->difficulty = pool->coin->initial_difficulty;
+    s->en2_size = (size_t)pool->coin->extranonce2_size;
+    memcpy(s->en1, "\xde\xad\xbe\xef", 4);
+    snprintf(s->en1_hex, sizeof(s->en1_hex), "deadbeef");
+    snprintf(s->worker, sizeof(s->worker), "worker.1");
+    snprintf(s->ip, sizeof(s->ip), "127.0.0.1");
+    atomic_store(&s->authorized, 1);
+    atomic_store(&s->subscribed, 1);
+    s->rate_window = time(NULL);
+    s->version_mask = pool->coin->version_mask;
+    session_mark_activity(s);
+    if (pthread_mutex_init(&s->write_lock, NULL) != 0) {
+        free(s);
+        return -1;
+    }
+
+    for (unsigned it = 0; it < iterations; it++) {
+        char buf[SP_MAX_LINE + 96];
+        size_t len = 0;
+        uint64_t r = xorshift64(&rng);
+        unsigned mode = (unsigned)(r % 100);
+
+        if (mode < 30) {
+            len = (size_t)(xorshift64(&rng) % 256);
+            for (size_t i = 0; i < len; i++) {
+                buf[i] = (char)(xorshift64(&rng) & 0xff);
+            }
+        } else if (mode < 60) {
+            const char *base = corpus[xorshift64(&rng) % (sizeof(corpus) / sizeof(corpus[0]))];
+            len = strlen(base);
+            if (len >= sizeof(buf)) {
+                len = sizeof(buf) - 1;
+            }
+            memcpy(buf, base, len);
+            unsigned muts = (unsigned)(xorshift64(&rng) % 8);
+            for (unsigned m = 0; m < muts && len > 0; m++) {
+                size_t pos = (size_t)(xorshift64(&rng) % len);
+                unsigned op = (unsigned)(xorshift64(&rng) % 3);
+                if (op == 0) {
+                    buf[pos] = (char)(xorshift64(&rng) & 0xff);
+                } else if (op == 1 && len < sizeof(buf) - 1) {
+                    memmove(buf + pos + 1, buf + pos, len - pos);
+                    buf[pos] = (char)(xorshift64(&rng) & 0xff);
+                    len++;
+                } else if (len > 1) {
+                    memmove(buf + pos, buf + pos + 1, len - pos - 1);
+                    len--;
+                }
+            }
+        } else if (mode < 80) {
+            len = (size_t)(xorshift64(&rng) % 512);
+            for (size_t i = 0; i < len; i++) {
+                static const char alphabet[] =
+                    "{}[]\",:0123456789abcdefABCDEF \\t\\r\\n-+.eE";
+                buf[i] = alphabet[xorshift64(&rng) % (sizeof(alphabet) - 1)];
+            }
+        } else if (mode < 90) {
+            len = SP_MAX_LINE + (size_t)(xorshift64(&rng) % 64);
+            if (len > sizeof(buf) - 1) {
+                len = sizeof(buf) - 1;
+            }
+            for (size_t i = 0; i < len; i++) {
+                buf[i] = (char)('a' + (xorshift64(&rng) % 26));
+            }
+        } else {
+            int n = snprintf(buf, sizeof(buf),
+                             "{\"id\":%llu,\"method\":\"mining.submit\",\"params\":"
+                             "[\"worker.1\",\"%s\",\"%016llx\",\"%08llx\",\"%08llx\"]}",
+                             (unsigned long long)(xorshift64(&rng) & 0xffff),
+                             pool->job.has_job ? pool->job.current.id : "job",
+                             (unsigned long long)(xorshift64(&rng) & 0xffffffffffffffffULL),
+                             (unsigned long long)(pool->job.has_job
+                                                      ? pool->job.current.ntime
+                                                      : 0),
+                             (unsigned long long)(xorshift64(&rng) & 0xffffffff));
+            len = n > 0 ? (size_t)n : 0;
+        }
+        if (mode < 90 && len < sizeof(buf) - 1) {
+            buf[len++] = '\n';
+        }
+        session_feed(s, buf, len);
+        if (atomic_load(&s->closing)) {
+            fuzz_reset_session(s);
+        }
+    }
+    pthread_mutex_destroy(&s->write_lock);
+    free(s);
+    return 0;
+}
