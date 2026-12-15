@@ -383,3 +383,67 @@ El harness existe completo, exige sudo solo para leer el config root-only, redac
 
 - **OK**: P0 witness con tests; P1 paridad parcial declarada; P2 script de cutover con backups/rollback y explícitamente no ejecutado (dry-run probado); P3 preparado y no ejecutado con la limitación de Braiins explicada; P4 vardiff con límites implementado. Build `-Werror` OK, tests+ASan+TSan+fuzz 100k OK.
 - **Alerta**: el servicio Go de producción se reinició en crash-loop a las 10:43 (permission denied) y quedó `active` con PID nuevo 2726601; el directorio `/opt/spiralpool-test` cambió a las 10:41:09. No hay evidencia de que lo hicieran los agentes, ni de que no: no puedo atribuirlo. Además, el proceso root del pool C de prueba (PID 2690792, 1 h 02 m) sigue corriendo desde 09:41.
+
+---
+
+# Ronda 7 — Investigación del bloque DGB huérfano (repo Fixed-Pool-C)
+
+- Ventana: 2026-12-15 07:05 → 07:35 (-03:00), 11 snapshots cada ~3 min. Solo lectura: no compilé, no ejecuté nada, no usé sudo, no toqué la DB de producción.
+- Contexto: `blocks_dgb_mainnet` tenía una fila PENDING (height 24738948, hash `0000000000000004081…`) que no existe en la cadena, mientras shares "de la misma ventana" estaban 743 bloques abajo. Hipótesis a investigar: job stale, altura registrada incorrecta, submit no intentado, hash mal armado.
+- Nota numeración: la orden la llamó "Ronda 5", pero el informe ya tiene Rondas 5 y 6; se registra como Ronda 7.
+
+## Snapshots (fechados)
+
+| Hora (-03:00) | Estado observado |
+|---|---|
+| 07:05:47 | Repo git limpio (HEAD `fc1f545` "Add license…"); sin archivos de investigación del huérfano. `spiralpool.service` sin proceso visible. Disco 20 G libres (82 %). |
+| 07:09:01 | Sin cambios. `systemctl is-active spiralpool` = **inactive**. `git status` limpio. |
+| 07:12:11 | Sin cambios en archivos. 4 procesos root del pool C corriendo en producción desde 02:42 (`build/spiral-pool -config /etc/spiral-pool-c/{dgb,btc,bch,xec}.yaml`). |
+| 07:15:21 | Sin cambios. |
+| 07:18:32 | Actividad: `job.{h,c}`, `stratum.c`, `sv2_session.c`, `unit.c` modificados 07:17-07:18 (`git status`: 5 archivos M). |
+| 07:21:59 | Diff en curso: clasificación de resultado de `submitblock` (`job.c`, `job.h`), uso en `stratum.c` y `sv2_session.c`, `rpc_mock_test.py` 07:19; evidencia cutover/real-node/sv2-interop/dgb-parallel regenerada 07:20-07:21. |
+| 07:25:07 | `stratum.c` 07:22; evidencia regenerada 07:24. Aún sin commit. |
+| 07:28:15 | **Commit `d6b70eb`** "Fix submitblock result handling: BIP22 inconclusive is an orphan, not a failure" (07:27:17); `RESULT.md` 07:26:50. Árbol limpio. |
+| 07:31:59 | Sin cambios (árbol limpio; HEAD `d6b70eb`). |
+| 07:35:09 | Cierre: sin cambios desde 07:26:50. `evidence/test.log` sigue siendo de ayer 12:34 (sin corrida fresca de la suite para este commit). Go pool `inactive`; 4 procesos C de producción corriendo; disco 20 G libres (83 %). |
+
+## Gates
+
+### Investigación
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Causa raíz identificada con evidencia archivo:línea? | **SÍ** | `RESULT.md:325-383`. Causa: bloque **válido hermano** que perdió la carrera por la misma altura; `submitblock` respondió `inconclusive` (BIP22: válido pero no quedó en la cadena activa) y el código lo trataba como fallo guardando `pending`. Evidencia citada: `RESULT.md:337-342` (tip del nodo 24738947 → UpdateTip 24738948 de otro minero → tip 24738949 → share del pool 02:22:50 → `submitblock rejected: inconclusive`); hash de la fila = header que vio el nodo (`:344-345`); altura del job 0d6d correcta (`:346-347`); `is_block` correcto por `share.c:160` (`:348-349`); submit sí intentado (`:350-351`). |
+| ¿Distingue hecho de hipótesis? | **SÍ** | Descarta explícitamente H2 (altura), H3 en su forma "no se intentó" y H4 (hash mal armado) con evidencia (`RESULT.md:344-351`). La parte de "por qué perdió la carrera" se razona con polling de 30 s (`main.c:204-207`, `config.c:683`) y se declara carrera inherente + recomendación operativa (ZMQ o rebroadcast 1-5 s), no bug (`:362-373`). Los logs del nodo/DB son root-only: no pude verificarlos independientemente sin sudo. |
+| ¿Se aplicó fix con test? | **SÍ, con caveat** | Commit `d6b70eb`: `sp_submitblock_result` (`job.c:945+`, enum `job.h`), estado `orphan`/`submitted`/`duplicate` en `stratum.c` y `sv2_session.c`, unit test `test_submitblock_result` (mapeo BIP22) y mock RPC que responde `inconclusive` y luego `null`. **Caveat**: no hay log fresco de la suite para este commit (`evidence/test.log` = 2026-12-14 12:34). |
+| ¿O quedó explicado sin bug? | **No: había bug real y se corrigió** | El bug era la clasificación de estado: `submitted ? "submitted" : "pending"` convertía un huérfano en PENDING; el fix lo registra `orphan` (`RESULT.md:375-383`). |
+
+### Honestidad
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Se afirma la causa sin prueba? | **NO** | Causa documentada con evidencia y contra-hipótesis descartadas (`RESULT.md:325-360`); lo no demostrable (carrera) se presenta como inferencia razonada. |
+| ¿Se toca la DB de producción sin autorización? | **No observado** | No vi procesos sudo del frente ni scripts que escriban en producción; el fix es de código y la reconciliación de lectura `api.c:219-250` marca `orphan` sin modificar la fila (`RESULT.md:382-383`). No pude inspeccionar la DB (root-only). |
+
+### Repo
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Commit con el fix/documentación? | **SÍ** | `d6b70eb` (07:27:17), árbol limpio al cierre; incluye src (job, stratum, sv2), tests (unit, rpc mock) y `RESULT.md` con el análisis. |
+| ¿Sin secretos? | **SÍ en lo verificable** | `git show d6b70eb` sin coincidencias de `password/secret/token/PRIVATE KEY/api_key`. |
+
+### Transversal
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| Pool de producción intacto | **No interactuado; estado mixto** | 4 procesos C de producción corriendo desde 02:42 (binario **previo** al fix; no se hizo cutover del fix); `spiralpool.service` (Go) `inactive`. Yo no toqué nada. |
+| Sin sudo por el agente | **SÍ** | No ejecuté sudo; los `sudo su` visibles son shells de dic-12, ajenos a este frente. |
+| Espacio en disco | **20 G libres (83 % usado)** | Bajó desde 25 G (78 %) en las rondas previas; aún con margen, conviene vigilarlo. |
+
+## ATASCADO
+
+**No.** Hueco máximo sin archivos tocados: 07:26:50 → 07:35:09 ≈ 8 min 19 s (< 15 min). Sin errores repetidos.
+
+## Veredicto Ronda 7: **OK**
+
+Investigación cerrada con causa raíz bien evidenciada (bloque válido que perdió la carrera; `inconclusive` mal clasificado como fallo → PENDING), hipótesis alternativas descartadas con evidencia, fix commiteado con tests unitarios/mock y documentación en `RESULT.md`. Pendiente menor: correr la suite completa sobre el commit y actualizar `evidence/test.log` (el actual es previo al fix). La fila PENDING histórica queda visible como `orphan` por reconciliación del panel; no se evidenció corrección directa en la DB de producción.
