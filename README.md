@@ -225,3 +225,14 @@ evidence/   logs de build/test/fuzz y hashes de binarios
 Ver [docs/DESIGN.md](docs/DESIGN.md) para el detalle, [RESULT.md](RESULT.md)
 para el estado honesto por módulo y desviaciones, y [FIXES.md](FIXES.md) para
 la auditoría de seguridad ID por ID.
+
+## License
+
+The C implementation is licensed under **CC BY-NC 4.0** - Creative Commons
+Attribution-NonCommercial 4.0 International
+(https://creativecommons.org/licenses/by-nc/4.0/): non-commercial use with
+attribution.
+
+The **architecture is inspired by Spiral Pool** (the Go mining-pool engine),
+which remains under its original BSD 3-Clause terms. See [LICENSE.md](LICENSE.md)
+for the full text and third-party notices.
