@@ -18,7 +18,6 @@
 #include <unistd.h>
 
 #define RPC_MAX_HEADER 16384
-#define RPC_MAX_REQUEST (64u * 1024u)
 
 static int tcp_connect(const char *host, uint16_t port, int timeout_ms, char *err,
                        size_t errcap)
@@ -437,7 +436,8 @@ static struct json_object *rpc_call_once(struct sp_rpc_client *c, const char *me
                                          const char *params_json, char *err,
                                          size_t errcap)
 {
-    char body[RPC_MAX_REQUEST];
+    char *body = NULL;
+    size_t body_cap;
     char *req = NULL;
     size_t req_len = 0;
     char *resp = NULL;
@@ -451,15 +451,27 @@ static struct json_object *rpc_call_once(struct sp_rpc_client *c, const char *me
     memset(&io, 0, sizeof(io));
     io.fd = -1;
 
-    n = snprintf(body, sizeof(body),
+    /* Heap-sized: submitblock params carry a whole block in hex (several MB),
+     * which a fixed 64 KiB buffer truncated, making large blocks unsubmitable. */
+    n = snprintf(NULL, 0,
                  "{\"jsonrpc\":\"1.0\",\"id\":\"spiral-c\",\"method\":\"%s\",\"params\":%s}",
                  method, params_json != NULL ? params_json : "[]");
-    if (n < 0 || (size_t)n >= sizeof(body)) {
+    if (n < 0) {
         snprintf(err, errcap, "RPC request too large");
         return NULL;
     }
+    body_cap = (size_t)n + 1;
+    body = malloc(body_cap);
+    if (body == NULL) {
+        snprintf(err, errcap, "out of memory");
+        return NULL;
+    }
+    snprintf(body, body_cap,
+             "{\"jsonrpc\":\"1.0\",\"id\":\"spiral-c\",\"method\":\"%s\",\"params\":%s}",
+             method, params_json != NULL ? params_json : "[]");
 
     req = http_request(c, body, &req_len, err, errcap);
+    free(body);
     if (req == NULL) {
         return NULL;
     }
@@ -568,8 +580,10 @@ struct json_object *sp_rpc_call(struct sp_rpc_client *c, const char *method,
         if (last_err[0] == '\0') {
             return NULL; /* result:null */
         }
-        /* Don't retry JSON-RPC level errors, only transport errors. */
-        if (strncmp(last_err, "RPC error", 9) == 0 ||
+        /* Don't retry JSON-RPC level errors, only transport errors. The
+         * message is formatted as "HTTP <code>: RPC error ...", so search
+         * anywhere in the string, not just at the start. */
+        if (strstr(last_err, "RPC error") != NULL ||
             strcmp(last_err, "invalid JSON in RPC response") == 0) {
             snprintf(err, errcap, "%s", last_err);
             return NULL;

@@ -23,7 +23,9 @@ CONFIG = """\
 version: 1
 global:
   log_level: debug
-  api_enabled: false
+  api_enabled: true
+  api_port: {api_port}
+  api_bind_address: 127.0.0.1
   stratum_v2_key_dir: {keydir}
 database:
   enabled: false
@@ -86,6 +88,7 @@ def main():
     v1_port = free_port()
     v2_port = free_port()
     v2_port2 = free_port()
+    api_port = free_port()
     coin2 = f"""  - symbol: DGB
     pool_id: dgb_sv2
     enabled: true
@@ -110,7 +113,8 @@ def main():
 """
     with open(cfg_path, "w") as f:
         f.write(CONFIG.format(keydir=keydir, v1_port=v1_port, v2_port=v2_port,
-                              cb1=CB1, cb2=CB2, branch=BRANCH, coin2=coin2))
+                              api_port=api_port, cb1=CB1, cb2=CB2, branch=BRANCH,
+                              coin2=coin2))
     logf = open(log_path, "wb")
     proc = subprocess.Popen([server, "-config", cfg_path], stdout=logf, stderr=logf)
     try:
@@ -152,6 +156,21 @@ def main():
         print(out.strip())
         check(wrong.returncode != 0 and "not signed by the authority key" in out,
               "SV2 client rejects a wrong authority pubkey")
+
+        # Every accepted SV2 share must land in the stats ring exactly once.
+        # The regression recorded it twice: once under the bare worker name and
+        # once under the full identity, doubling the dashboard hashrate.
+        import urllib.request
+        with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/api/users",
+                                    timeout=5) as resp:
+            users = json.loads(resp.read())
+        entries = users.get("workers", [])
+        bare = [w for w in entries if w.get("worker") == "rig"]
+        full = [w for w in entries if str(w.get("worker", "")).endswith(".rig")]
+        check(all(w.get("shares", 0) == 0 for w in bare),
+              "no SV2 share is attributed to the bare worker name")
+        check(any(w.get("shares", 0) > 0 for w in full),
+              "SV2 shares are attributed to the full worker identity")
     finally:
         proc.terminate()
         try:

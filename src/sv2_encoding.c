@@ -900,13 +900,16 @@ int sp_sv2_fuzz(unsigned iterations, uint64_t seed)
             }
         }
 
-        {
+        if (len >= SP_SV2_HEADER_SIZE) {
             uint16_t ext;
             uint8_t type;
             uint32_t msg_len;
             (void)sp_sv2_decode_header(buf, &ext, &type, &msg_len);
         }
         /* exercise the decoders with the whole buffer as payload */
+        if (len == 0) {
+            continue; /* buf[0] would be uninitialized */
+        }
         {
             struct sp_sv2_setup_connection sc;
             struct sp_sv2_open_channel oc;

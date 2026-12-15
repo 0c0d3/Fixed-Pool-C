@@ -690,11 +690,6 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
     ch->accepted++;
     ch->last_seq = seq;
     sp_pool_stat_inc(s->pool, 0);
-    /* Feed the same stats ring as V1 so the dashboard sees SV2 workers and
-       their hashrate windows. */
-    sp_pool_note_share_sample(s->pool,
-                              ch->worker[0] != '\0' ? ch->worker : ch->miner_address,
-                              ch->difficulty, r.actual_difficulty);
     if (!ch->manual_diff) {
         struct sp_vardiff_result vr;
         if (sp_vardiff_on_share(&ch->vardiff, time(NULL), 0, &vr) == 1 && vr.changed) {
@@ -882,11 +877,13 @@ static void handle_set_custom_target(struct sv2_session *s, const uint8_t *paylo
     if (ch == NULL) {
         return;
     }
-    ch->manual_diff = 1;
     if (!s->pool->coin->allow_miner_override) {
         SP_LOGI(s->pool->log, "sv2 SetCustomTarget ignored (allowMinerOverride=false)");
         return;
     }
+    /* Only an honored request pins the channel difficulty; an ignored one
+     * must not silently disable vardiff. */
+    ch->manual_diff = 1;
     {
         struct sp_target t;
         u256_le_to_target_be(m.max_target, &t);

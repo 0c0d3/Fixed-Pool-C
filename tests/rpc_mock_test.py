@@ -27,7 +27,10 @@ LONG_USER = "u" * 127
 LONG_PASS = "p" * 255
 
 PREV_DISPLAY = "0000000000000000000000000000000000000000000000000000000000000002"
-TX_DATA = "01000000"
+# Deliberately large template tx: the assembled block (and therefore the
+# submitblock JSON request) no longer fits in 64 KiB. Regression for large
+# blocks being impossible to submit.
+TX_DATA = "01000000" + "ab" * 40000
 VERSION = 0x20000000
 NBITS = 0x207fffff
 NTIME = 0x6553f100

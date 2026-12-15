@@ -142,6 +142,11 @@ def main():
           "daemon error code/message surfaced in the pool log")
     check("rpcuser" not in log_dgb and "secretpass" not in log_dgb,
           "RPC credentials are not echoed")
+    # A deterministic JSON-RPC error must not be retried like a transport
+    # error: one getblocktemplate attempt per refresh (before the fix it was
+    # retried 3 times).
+    check(len(params_dgb) < 3,
+          f"daemon JSON-RPC errors are not retried (GBT attempts: {len(params_dgb)})")
     check(bool(params_dgb) and bool(params_btc), "getblocktemplate params recorded")
     check(bool(params_dgb) and all(p == [{"rules": ["segwit", "digidollar-oracle"]},
                                         "sha256d"] for p in params_dgb),

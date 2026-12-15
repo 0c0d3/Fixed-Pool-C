@@ -392,9 +392,12 @@ static int pool_is_banned(struct sp_pool *pool, const char *ip)
 {
     int banned = 0;
     time_t now = time(NULL);
+    /* ban_count keeps growing so the insertion ring keeps rotating; only the
+     * first SP_MAX_BANS slots exist. */
+    size_t n = pool->ban_count < SP_MAX_BANS ? pool->ban_count : SP_MAX_BANS;
 
     pthread_mutex_lock(&pool->sessions_lock);
-    for (size_t i = 0; i < pool->ban_count; i++) {
+    for (size_t i = 0; i < n; i++) {
         if (pool->bans[i].until > now && strcmp(pool->bans[i].ip, ip) == 0) {
             banned = 1;
             break;
@@ -407,14 +410,14 @@ static int pool_is_banned(struct sp_pool *pool, const char *ip)
 static void pool_ban(struct sp_pool *pool, const char *ip, int seconds)
 {
     time_t now = time(NULL);
-    size_t slot = pool->ban_count % SP_MAX_BANS;
 
     pthread_mutex_lock(&pool->sessions_lock);
+    /* Use the running total for the slot: capping ban_count at SP_MAX_BANS
+     * made every later ban overwrite slot 0. */
+    size_t slot = pool->ban_count % SP_MAX_BANS;
     snprintf(pool->bans[slot].ip, sizeof(pool->bans[slot].ip), "%s", ip);
     pool->bans[slot].until = now + seconds;
-    if (pool->ban_count < SP_MAX_BANS) {
-        pool->ban_count++;
-    }
+    pool->ban_count++;
     pthread_mutex_unlock(&pool->sessions_lock);
 }
 
@@ -1065,7 +1068,10 @@ static void handle_suggest_difficulty(struct sp_session *s, json_object *id,
     if (params != NULL && json_object_array_length(params) >= 1 &&
         s->pool->coin->allow_miner_override) {
         json_object *v = json_object_array_get_idx(params, 0);
-        if (v != NULL && json_object_is_type(v, json_type_double)) {
+        /* Miners send the suggested difficulty as either a JSON int or a
+         * double (e.g. [1024] vs [1024.0]); accept both. */
+        if (v != NULL && (json_object_is_type(v, json_type_double) ||
+                          json_object_is_type(v, json_type_int))) {
             double d = json_object_get_double(v);
             if (d >= s->pool->coin->vardiff_min && d <= s->pool->coin->vardiff_max) {
                 pthread_mutex_lock(&s->pool->sessions_lock);
@@ -1480,7 +1486,11 @@ static void *listen_thread(void *arg)
             snprintf(s->ip, sizeof(s->ip), "%s", ip);
             session_mark_activity(s);
             if (pthread_mutex_init(&s->write_lock, NULL) != 0) {
-                session_free(s);
+                /* write_lock was never initialized: do not run session_free
+                 * (it would destroy an uninitialized mutex). No TLS session
+                 * exists yet either. */
+                close(fd);
+                free(s);
                 continue;
             }
             session_set_timeouts(fd, 60, 10);
@@ -1564,7 +1574,7 @@ int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *co
         if (sp_job_manager_load_static(&pool->job) != 0) {
             snprintf(err, errcap, "invalid test template");
             sp_job_manager_destroy(&pool->job);
-            goto fail_dups;
+            goto fail_node_info; /* node_info_lock was already initialized */
         }
     } else if (coin->node_count == 0) {
         SP_LOGW(log, "no nodes configured for %s; running without RPC", coin->symbol);
@@ -2197,7 +2207,9 @@ int sp_stratum_fuzz(struct sp_pool *pool, unsigned iterations, uint64_t seed)
                                                       ? pool->job.current.ntime
                                                       : 0),
                              (unsigned long long)(xorshift64(&rng) & 0xffffffff));
-            len = n > 0 ? (size_t)n : 0;
+            /* snprintf returns the would-be length: never feed a truncated
+             * (larger than buf) length into session_feed. */
+            len = (n > 0 && (size_t)n < sizeof(buf)) ? (size_t)n : 0;
         }
         if (mode < 90 && len < sizeof(buf) - 1) {
             buf[len++] = '\n';
