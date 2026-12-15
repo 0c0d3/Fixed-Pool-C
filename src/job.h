@@ -64,10 +64,24 @@ int sp_job_manager_refresh(struct sp_job_manager *jm, struct sp_rpc_client *rpc,
 /* Copy the current job under the read lock. Returns 0 if a job exists. */
 int sp_job_manager_snapshot(struct sp_job_manager *jm, struct sp_job *out);
 
+/* submitblock outcome. BIP22 only returns a string when the block did not
+ * become the new tip: "inconclusive" means the node could not connect it
+ * (typically a competing block won the same height) and "duplicate" means it
+ * already had the block. Neither is a transport or validation failure. */
+enum sp_submit_result {
+    SP_SUBMIT_ERROR = -1,       /* RPC/transport error or permanent rejection */
+    SP_SUBMIT_OK = 0,           /* node accepted it as the new tip */
+    SP_SUBMIT_INCONCLUSIVE = 1, /* valid block, but not the active chain */
+    SP_SUBMIT_DUPLICATE = 2     /* node already knew this block */
+};
+
+/* Map the submitblock JSON result (NULL = success/null) to sp_submit_result. */
+int sp_submitblock_result(const char *node_result);
+
 /* Rebuild the full block for an accepted share and submit it via submitblock.
  * validated must be the exact job snapshot used to validate the share and
- * version the final header version (version rolling). Returns 0 when the node
- * accepted, -1 on error (including a stale job). */
+ * version the final header version (version rolling). Returns an
+ * sp_submit_result (SP_SUBMIT_ERROR on a stale job or a real rejection). */
 int sp_job_submit_block(struct sp_job_manager *jm, const struct sp_job *validated,
                         struct sp_rpc_client *rpc, const uint8_t *en1, size_t en1_len,
                         const uint8_t *en2, size_t en2_len, uint32_t ntime,

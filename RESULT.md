@@ -315,7 +315,77 @@ vacíos).
   recientes se listan con hashrate estimado.
 - **Bloques**: reconciliación de pendientes/submitted contra `getblockhash` del nodo (si el hash no
   coincide se muestra `orphan`) y log `block found ... submitted=N` al encontrar un bloque.
+- **submitblock**: `inconclusive`/`duplicate` de BIP22 ya no se tratan como fallo de envío; el
+  bloque que pierde la carrera por la misma altura se registra `orphan` y se loguea `block orphaned`.
 - **API**: contrato del panel (`/api/stats`, `/api/users`, `/api/blocks`, `/api/pool`) idéntico al
   backend Python; `/api/pools` es propio.
 - Validado contra los 4 nodos reales (share aceptada y altura verificada) y contra la DB de
   producción en base aislada (`db_compat_test.sh`: PASS).
+
+## Bloque DGB huérfano (2026-12-15 02:22:50 -03): causa raíz
+
+**No fue un job de 743 bloques atrás ni un hash mal armado: fue un bloque válido que perdió la
+carrera por la misma altura.** El job era el actual (`height=24738948`, job `0d6d`); el nodo ya
+había aceptado otro bloque a esa altura 8 s antes, y `submitblock` respondió `inconclusive`
+(BIP22: bloque válido que no quedó en la cadena activa). El código anterior trataba `inconclusive`
+como fallo de envío y guardaba `pending`.
+
+### Evidencia
+
+| Hora (-03) | Fuente | Hecho |
+|---|---|---|
+| 02:22:08 | digibyted | tip=24738947 |
+| 02:22:42 | digibyted | `UpdateTip` height=24738948 hash=`000...040184...` (otro minero) |
+| 02:22:45 | digibyted | tip=24738949 |
+| 02:22:50 | spiral-pool | share DGB aceptada `height=24738948 job=0d6d actual=1.065e9` (≥ target de red) |
+| 02:22:50 | digibyted | `Saw new header hash=000000000000000408103288...` height=24738948 (el bloque del pool) |
+| 02:22:50 | spiral-pool | `block submit failed ... submitblock rejected: inconclusive` |
+
+- El hash de la fila coincide exactamente con el header que el nodo vio
+  (`...0408103288...`): no hay error de armado ni de hash (descarta H4).
+- La altura 24738948 es la del job `0d6d` y la del tip del nodo en ese momento; no es "la altura
+  del nodo al registrar" (descarta H2).
+- `is_block` fue correcto: `actual=1.065e9` supera el target de red (`share.c:160`). El bloque era
+  válido; el nodo lo indexó como side chain.
+- `submitblock` sí se intentó (`rpc_ok=1`, no test mode): la línea warn existe. Respondió
+  `inconclusive`, no hubo error de transporte (descarta H3 en su forma "no se intentó").
+
+### Por qué la ventana 23:20-23:26 no era la correcta
+
+La columna `created` de `blocks_dgb_mainnet` es un `TIMESTAMP` sin zona (`db_compat.py`). El epoch
+informado (1797301371) es el string naive interpretado como UTC; el epoch real del evento es
+1797312171 (3 h más). Los 743 bloques de diferencia son exactamente esas 3 h a 15 s/bloque. En la
+ventana 23:20-23:26 el job era `0x852..0x85a` con height 24738199..24738227 y ninguna share de esa
+ventana era bloque (la mejor `actual` fue ~1.3e7, muy por debajo del target de red). Ninguna línea
+de bloque aparece ahí simplemente porque el bloque ocurrió 3 h después.
+
+### ¿Por qué se perdió la carrera?
+
+El tip nuevo (24738948) llegó a las 02:22:42 y la share salió 8 s después. El pool sin ZMQ solo
+refresca por polling: `main.c:204-207` llama a `sp_pool_refresh_job` cuando
+`now - job.created >= job_rebroadcast_s` (default 30 s, `config.c:683`; el ejemplo usa 5 s para
+DGB). Los ids de job observados en el journal cambian cada ~2 bloques (mediana), consistente con
+30 s de polling, no con 5 s. Con el template anterior el minero seguía trabajando sobre el padre
+24738947; encontró un hermano del bloque ganador. Es una carrera inherente a la minería, no un bug
+de altura/prevhash: el job tenía el prevhash correcto del padre.
+
+Recomendación operativa (no requiere código): habilitar ZMQ `hashblock` para DGB o bajar
+`job_rebroadcast` a 1-5 s para achicar la ventana.
+
+### Fix aplicado
+
+`sp_job_submit_block` ahora distingue el resultado BIP22 (`job.c:948`, `job.h:71`):
+`SP_SUBMIT_OK`, `SP_SUBMIT_INCONCLUSIVE` (bloque válido, no es la cadena activa) y
+`SP_SUBMIT_DUPLICATE`; solo un rechazo real o un error RPC queda como `SP_SUBMIT_ERROR`. Los dos
+call sites (`stratum.c:950`, `sv2_session.c:750`) registran `orphan` para `inconclusive` (antes
+`pending`), `submitted` para OK/duplicate, y loguean `block orphaned` en vez de
+`block submit failed`. La reconciliación de `api.c:219-250` sigue marcando `orphan` al leer, pero
+ahora la DB no queda mintiendo.
+
+También se reemplazó un `snprintf` de copia entre buffers del mismo tamaño en `stratum.c` que
+disparaba `-Wformat-truncation` al compilar TSan a `-O1` (warning preexistente, ajeno a este
+incidente).
+
+Regresión: `tests/unit.c` (mapeo de resultados) y `tests/rpc_mock_test.py` (el primer
+`submitblock` del mock responde `inconclusive` y el segundo `null`; se verifican las dos líneas de
+log y los dos headers enviados). `make test`, `make test-asan`, `make tsan` y `make fuzz` pasan.

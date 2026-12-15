@@ -797,6 +797,21 @@ static void test_share_validation(void)
     free(cfg);
 }
 
+static void test_submitblock_result(void)
+{
+    /* BIP22: null means the block became the tip. The string results are
+     * not transport failures; "inconclusive" is a valid block that did not
+     * connect (competing block won the height) and "duplicate" is known. */
+    CHECK(sp_submitblock_result(NULL) == SP_SUBMIT_OK);
+    CHECK(sp_submitblock_result("") == SP_SUBMIT_OK);
+    CHECK(sp_submitblock_result("inconclusive") == SP_SUBMIT_INCONCLUSIVE);
+    CHECK(sp_submitblock_result("duplicate") == SP_SUBMIT_DUPLICATE);
+    CHECK(sp_submitblock_result("duplicate-inconclusive") == SP_SUBMIT_DUPLICATE);
+    CHECK(sp_submitblock_result("bad-txnmrklroot") == SP_SUBMIT_ERROR);
+    CHECK(sp_submitblock_result("high-hash") == SP_SUBMIT_ERROR);
+    CHECK(sp_submitblock_result("rejected") == SP_SUBMIT_ERROR);
+}
+
 int main(void)
 {
     test_sha256d();
@@ -817,6 +832,7 @@ int main(void)
     test_config();
     test_config_db_compat();
     test_share_validation();
+    test_submitblock_result();
 
     if (failures != 0) {
         fprintf(stderr, "unit tests: %d failure(s)\n", failures);

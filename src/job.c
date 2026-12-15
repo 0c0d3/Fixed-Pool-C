@@ -945,6 +945,21 @@ static size_t put_varint(uint8_t *out, uint64_t v)
     return 9;
 }
 
+int sp_submitblock_result(const char *node_result)
+{
+    if (node_result == NULL || node_result[0] == '\0') {
+        return SP_SUBMIT_OK;
+    }
+    if (strcmp(node_result, "inconclusive") == 0) {
+        return SP_SUBMIT_INCONCLUSIVE;
+    }
+    if (strcmp(node_result, "duplicate") == 0 ||
+        strcmp(node_result, "duplicate-inconclusive") == 0) {
+        return SP_SUBMIT_DUPLICATE;
+    }
+    return SP_SUBMIT_ERROR;
+}
+
 int sp_job_submit_block(struct sp_job_manager *jm, const struct sp_job *validated,
                         struct sp_rpc_client *rpc, const uint8_t *en1, size_t en1_len,
                         const uint8_t *en2, size_t en2_len, uint32_t ntime,
@@ -1053,15 +1068,30 @@ int sp_job_submit_block(struct sp_job_manager *jm, const struct sp_job *validate
     snprintf(params, hex_len + 8, "[\"%s\"]", block_hex);
 
     res = sp_rpc_call(rpc, "submitblock", params, err, errcap);
-    if (res == NULL && err[0] != '\0') {
+    if (res == NULL) {
+        /* result:null means the node accepted the block; a transport or
+         * JSON-RPC error leaves err set. */
+        if (err[0] != '\0') {
+            goto done;
+        }
+        rc = SP_SUBMIT_OK;
         goto done;
     }
-    if (res != NULL && json_object_is_type(res, json_type_string)) {
-        snprintf(err, errcap, "submitblock rejected: %s",
-                 json_object_get_string(res));
+    if (json_object_is_type(res, json_type_string)) {
+        const char *node_result = json_object_get_string(res);
+        rc = sp_submitblock_result(node_result);
+        if (rc == SP_SUBMIT_INCONCLUSIVE) {
+            snprintf(err, errcap,
+                     "submitblock inconclusive (valid block, not best chain)");
+        } else if (rc == SP_SUBMIT_DUPLICATE) {
+            snprintf(err, errcap, "submitblock duplicate (block already known)");
+        } else {
+            snprintf(err, errcap, "submitblock rejected: %s", node_result);
+            rc = SP_SUBMIT_ERROR;
+        }
         goto done;
     }
-    rc = 0;
+    rc = SP_SUBMIT_OK;
 
 done:
     if (res != NULL) {

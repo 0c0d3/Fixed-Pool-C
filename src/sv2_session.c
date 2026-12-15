@@ -743,25 +743,48 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
                                "sv2", "stratum-v2", hash_hex);
         }
         if (r.is_block) {
-            int submitted = 0;
+            int submit_rc = SP_SUBMIT_ERROR;
+            const char *status = "pending";
             if (s->pool->rpc_ok && !s->pool->test_mode) {
                 char err[256];
-                if (sp_job_submit_block(&s->pool->job, &j, &s->pool->rpc, ch->prefix,
-                                        SP_SV2_EN1_SIZE, en2, en2_len, r.ntime,
-                                        r.nonce, r.version, err, sizeof(err)) == 0) {
-                    submitted = 1;
+                submit_rc = sp_job_submit_block(&s->pool->job, &j, &s->pool->rpc,
+                                                ch->prefix, SP_SV2_EN1_SIZE, en2,
+                                                en2_len, r.ntime, r.nonce, r.version,
+                                                err, sizeof(err));
+                if (submit_rc == SP_SUBMIT_OK) {
+                    SP_LOGI(s->pool->log,
+                            "sv2 block submitted coin=%s height=%llu worker=%s",
+                            s->pool->coin->symbol, (unsigned long long)j.height,
+                            ch->worker);
+                } else if (submit_rc == SP_SUBMIT_DUPLICATE) {
+                    SP_LOGI(s->pool->log,
+                            "sv2 block already known coin=%s height=%llu worker=%s",
+                            s->pool->coin->symbol, (unsigned long long)j.height,
+                            ch->worker);
+                } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
+                    SP_LOGW(s->pool->log,
+                            "sv2 block orphaned coin=%s height=%llu hash=%s worker=%s: %s",
+                            s->pool->coin->symbol, (unsigned long long)j.height,
+                            hash_hex, ch->worker, err);
                 } else {
                     SP_LOGW(s->pool->log, "sv2 block submit failed coin=%s: %s",
                             s->pool->coin->symbol, err);
                 }
             }
+            if (submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE) {
+                status = "submitted";
+            } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
+                status = "orphan";
+            }
             sp_pool_note_block(s->pool, j.height, hash_hex, ch->miner_address,
-                               j.network_difficulty, submitted);
+                               j.network_difficulty,
+                               submit_rc == SP_SUBMIT_OK ||
+                                   submit_rc == SP_SUBMIT_DUPLICATE);
             if (s->pool->db != NULL) {
                 sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
                                    s->pool->coin->symbol, j.height,
-                                   j.network_difficulty, ch->miner_address,
-                                   submitted ? "submitted" : "pending", 0.0, hash_hex);
+                                   j.network_difficulty, ch->miner_address, status,
+                                   0.0, hash_hex);
             }
         }
     }

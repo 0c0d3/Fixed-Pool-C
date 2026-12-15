@@ -99,7 +99,9 @@ class MockNode(BaseHTTPRequestHandler):
             }
         elif method == "submitblock":
             submitted_blocks.append(req["params"][0])
-            result = None
+            # First block: a competing block already won this height, so the
+            # node answers BIP22 "inconclusive". Second: accepted (null).
+            result = "inconclusive" if len(submitted_blocks) == 1 else None
         elif method == "getblockchaininfo":
             result = {"blocks": HEIGHT, "chain": "test"}
         elif method == "getmininginfo":
@@ -294,15 +296,22 @@ def main():
 
         version_bits = 0x00002000
         version_val = ((int(version, 16) & ~mask) | (version_bits & mask))
-        nonce = None
-        for n in range(1000000):
-            header = (struct.pack("<I", version_val) + prev + merkle +
-                      struct.pack("<I", int(ntime, 16)) +
-                      struct.pack("<I", int(nbits, 16)) + struct.pack("<I", n))
-            if int.from_bytes(sha256d(header), "little") <= net_target:
-                nonce = n
-                header_hex = header.hex()
-                break
+
+        def mine_block(en2_hex):
+            cb = (bytes.fromhex(coinb1) + bytes.fromhex(en1) +
+                  bytes.fromhex(en2_hex) + bytes.fromhex(coinb2))
+            mk = sha256d(cb)
+            for b in branches:
+                mk = sha256d(mk + bytes.fromhex(b))
+            for n in range(1000000):
+                hdr = (struct.pack("<I", version_val) + prev + mk +
+                       struct.pack("<I", int(ntime, 16)) +
+                       struct.pack("<I", int(nbits, 16)) + struct.pack("<I", n))
+                if int.from_bytes(sha256d(hdr), "little") <= net_target:
+                    return n, hdr.hex(), cb
+            return None, None, cb
+
+        nonce, header_hex, _ = mine_block(EN2)
         check(nonce is not None, "mined a block-level share")
         if nonce is None:
             return 1
@@ -314,7 +323,7 @@ def main():
         check(res.get("result") is True, "share accepted")
 
         deadline = time.time() + 10
-        while not submitted_blocks and time.time() < deadline:
+        while len(submitted_blocks) < 1 and time.time() < deadline:
             time.sleep(0.1)
         check(len(submitted_blocks) == 1, "submitblock called once")
         if submitted_blocks:
@@ -353,6 +362,26 @@ def main():
             check(weight < 4_000_000, "coinbase weight below the block limit")
         check("getblocktemplate" in rpc_calls, "getblocktemplate called")
 
+        # A second block-level share with different extranonce2: the mock
+        # answers the first submitblock with "inconclusive" (a competing
+        # block won the height) and the second with null (accepted).
+        EN2B = "0011223344556678"
+        nonce2, header_hex2, _ = mine_block(EN2B)
+        check(nonce2 is not None, "mined a second block-level share")
+        if nonce2 is not None:
+            c.send({"id": 4, "method": "mining.submit",
+                    "params": ["rpc.rig", job_id, EN2B, ntime, f"{nonce2:08x}",
+                               f"{version_bits:08x}"]})
+            res = c.read_until(lambda m: m.get("id") == 4)
+            check(res.get("result") is True, "second share accepted")
+            deadline = time.time() + 10
+            while len(submitted_blocks) < 2 and time.time() < deadline:
+                time.sleep(0.1)
+            check(len(submitted_blocks) == 2, "submitblock called twice")
+            if len(submitted_blocks) == 2:
+                check(bytes.fromhex(submitted_blocks[1])[:80].hex() == header_hex2,
+                      "second submitted header matches mined header")
+
         import urllib.request
         with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/api/pools/xec_rpc/stats",
                                     timeout=5) as resp:
@@ -387,6 +416,8 @@ def main():
 
     with open(log_path, "rb") as f:
         log = f.read().decode("utf-8", "replace")
+    check("block orphaned" in log,
+          "inconclusive submitblock is logged as an orphan, not a failure")
     check("block submitted" in log, "pool log records block submission")
     check("scriptSig" in log, "oversized coinbase_text is rejected without crashing")
     check(f"{LONG_USER}:{LONG_PASS}" in auth_seen,

@@ -943,32 +943,51 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
                                my_worker, my_useragent, s->ip, "stratum", hash_hex);
         }
         if (r.is_block) {
-            int submitted = 0;
+            int submit_rc = SP_SUBMIT_ERROR;
+            const char *status = "pending";
             if (s->pool->rpc_ok && !s->pool->test_mode) {
                 char err[256];
-                if (sp_job_submit_block(&s->pool->job, &j, &s->pool->rpc, my_en1,
-                                        sizeof(my_en1), r.en2, r.en2_len, r.ntime,
-                                        r.nonce, r.version, err, sizeof(err)) == 0) {
-                    submitted = 1;
+                submit_rc = sp_job_submit_block(&s->pool->job, &j, &s->pool->rpc,
+                                                my_en1, sizeof(my_en1), r.en2,
+                                                r.en2_len, r.ntime, r.nonce,
+                                                r.version, err, sizeof(err));
+                if (submit_rc == SP_SUBMIT_OK) {
                     SP_LOGI(s->pool->log,
                             "block submitted coin=%s height=%llu worker=%s",
                             s->pool->coin->symbol, (unsigned long long)j.height,
                             my_worker);
+                } else if (submit_rc == SP_SUBMIT_DUPLICATE) {
+                    SP_LOGI(s->pool->log,
+                            "block already known coin=%s height=%llu worker=%s",
+                            s->pool->coin->symbol, (unsigned long long)j.height,
+                            my_worker);
+                } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
+                    SP_LOGW(s->pool->log,
+                            "block orphaned coin=%s height=%llu hash=%s worker=%s: %s",
+                            s->pool->coin->symbol, (unsigned long long)j.height,
+                            hash_hex, my_worker, err);
                 } else {
                     SP_LOGW(s->pool->log, "block submit failed coin=%s: %s",
                             s->pool->coin->symbol, err);
                 }
             }
-            record_block(s->pool, &j, &r, submitted, my_worker);
+            if (submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE) {
+                status = "submitted";
+            } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
+                status = "orphan";
+            }
+            record_block(s->pool, &j, &r,
+                         submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE,
+                         my_worker);
             SP_LOGI(s->pool->log,
-                    "block found coin=%s height=%llu hash=%s submitted=%d worker=%s",
+                    "block found coin=%s height=%llu hash=%s submitted=%d status=%s worker=%s",
                     s->pool->coin->symbol, (unsigned long long)j.height, hash_hex,
-                    submitted, my_worker);
+                    submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE,
+                    status, my_worker);
             if (s->pool->db != NULL) {
                 sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
                                    s->pool->coin->symbol, j.height,
-                                   j.network_difficulty, my_worker,
-                                   submitted ? "submitted" : "pending", 0.0,
+                                   j.network_difficulty, my_worker, status, 0.0,
                                    hash_hex);
             }
         }
@@ -1990,7 +2009,10 @@ size_t sp_pool_workers_get(struct sp_pool *pool, struct sp_worker_stat *out, siz
         }
         struct sp_worker_stat *w = &out[n++];
         memset(w, 0, sizeof(*w));
-        snprintf(w->worker, sizeof(w->worker), "%s", windows[k].worker);
+        /* Same-size copy: snprintf here trips -Wformat-truncation at -O1 even
+         * though both buffers are SP_MAX_WORKER. */
+        memcpy(w->worker, windows[k].worker, sizeof(w->worker));
+        w->worker[sizeof(w->worker) - 1] = '\0';
         w->shares_15m = windows[k].shares_15m;
         w->accepted = windows[k].shares_15m;
         w->best_share = windows[k].best_share;
