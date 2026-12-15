@@ -287,7 +287,7 @@ static struct yaml_node *yaml_load_file(const char *path, struct cfg_ctx *c)
         size_t n;
         if (len == cap) {
             char *nb;
-            if (cap >= CFG_MAX_FILE) {
+            if (cap > CFG_MAX_FILE) {
                 set_err(c, "config file exceeds %u bytes", CFG_MAX_FILE);
                 free(buf);
                 fclose(f);
@@ -305,6 +305,12 @@ static struct yaml_node *yaml_load_file(const char *path, struct cfg_ctx *c)
         }
         n = fread(buf + len, 1, cap - len, f);
         len += n;
+        if (len > CFG_MAX_FILE) {
+            set_err(c, "config file exceeds %u bytes", CFG_MAX_FILE);
+            free(buf);
+            fclose(f);
+            return NULL;
+        }
         if (n == 0) {
             if (ferror(f)) {
                 set_err(c, "error reading config '%s'", path);

@@ -493,3 +493,67 @@ escritor. Para dimensionar: el escritor ocupa una conexión a la vez, así que
 Gates finales (2026-12-15): `make` sin warnings (`-Werror`), `make test` OK,
 `make test-asan` OK, `make tsan` sin reports, `make fuzz` 100 000 crashes=0,
 `make bench` 151 905 shares/s. Evidencia en `evidence/async-db-2026-12-15/`.
+
+## Tercera pasada: auditoría fina final (2026-12-15)
+
+Base `e8455e8` (cola async de DB), sobre las 4 pools reales. Objetivo: buscar
+bugs que quedaran después de las pasadas anteriores, con un harness diferencial
+contra el Go de referencia además de la revisión manual.
+
+### Harness diferencial C vs Go
+
+- `tests/diff_harness.c` genera templates aleatorios válidos (alturas en
+  límites BIP34/target, 0..40 transacciones, witness sí/no, salidas XEC
+  MinerFund/StakingRewards, oráculo DigiDollar, scripts de 1..256 B, versiones y
+  máscaras, 400 casos por seed) y corre el código C real: `build_gbt_job` (hook
+  `SP_TEST_BUILD`), `sp_share_validate`, merkle, coinbase legacy/witness,
+  header y bloque completo.
+- `tests/go_diff/` se superpone a una copia del módulo Go de referencia y llama
+  a sus propias funciones (`buildCoinbase`, `buildMerkleBranches`,
+  `formatPrevHash`, `computeMerkleRoot`, `buildBlockHeader`, `buildFullBlock`,
+  `coinbaseWithWitnessNonce`), no a una reimplementación.
+- `make diff` compara campo por campo. Resultado final: **2000 casos (5 seeds x
+  400), 0 diferencias**. `make diff-asan`: 200 casos bajo ASan/UBSan/LSan, 0
+  diferencias y 0 reports.
+- Dos diferencias se documentaron como NO bugs y el harness las normaliza: el
+  push opcode de los extranonces y del texto del coinbase (el C los pushea, el
+  Go los appendea crudo; ambos son válidos) y el strip del bit DigiDollar
+  `0x00800000` que hace el Go para DGB (el C lo conserva y usa OR, SP-11).
+
+### Hallazgos
+
+| ID | Sev | Estado | Hallazgo | Evidencia |
+|---|---|---|---|---|
+| SP-23 | BAJA (consenso en cadena nueva/regtest) | **FIXED** | El push BIP34 de altura usaba siempre data push (`01 01` para altura 1) en vez de `OP_1`/`OP_0`. Bitcoin Core espera `CScript() << nHeight`, así que la coinbase de alturas 1..16 se rechaza; el Go usa `OP_N`. | Antes: 28/200 casos diferían, todos con altura 0,1,2,15,16. Después: 2000 casos, 0 diferencias. Unit test actualizado. |
+| SP-24 | BAJA | **FIXED** | `sp_build_coinbase` acepta NULL con longitud 0 pero hacía `memcpy(dst, NULL, 0)` (UB). Guardados los cuatro memcpy. | UBSan lo marcó en el property test; `make test-asan` verde. |
+| SP-25 | BAJA | **FIXED** | Un config de exactamente 4 MiB se rechazaba (off-by-one en `yaml_load_file`). Ahora el límite se chequea contra el largo real leído. | `--check-config`: 4 MiB-1 OK, 4 MiB OK, 4 MiB+1 rechazado. |
+| SP-26 | BAJA | **FIXED** | `strtoul` aceptaba signo/espacios: `"-1"` envolvía a `ULONG_MAX` y pasaba el rango en 32 bits (campos numéricos GBT y `version-rolling.mask`). Ahora se exigen dígitos hex. | Revisión; en 64 bits no cambia nada para input válido. |
+
+### Property tests
+
+`tests/prop_test.c` (nuevo, corre en `make test` y `make test-asan`): tamaños de
+extranonce 0..32, profundidad de merkle 0..32, CScriptNum en todo el rango
+0..0xffffffff, conversión witness de transacciones aleatorias de 10..4096 B y de
+una coinbase de 100 salidas, hex de hasta 10000 B contra un buffer de 256,
+layout del header de 80 B.
+
+### Riesgos residuales
+
+Se cerraron el config de exactamente 4 MiB y los `strtoul` de 32 bits. Quedan
+declarados: refresh sin rebroadcast si solo cambian txs/coinbasevalue/ntime;
+base58 solo mainnet y HRP de bech32/cashaddr sin validar contra la moneda;
+act3 opcional espera hasta ~3 s; clasificación de bloques con 1 RPC por fila;
+supuesto de un solo hilo de MHD; extranonce SV2 fijo 4+8; políticas V1 de ntime
+y worker más estrictas que el Go; bloque descartado como stale si cambia el job
+entre validación y submit; anillo de duplicados de 4096; broadcast acotado a
+30 s por peer lento; defaults TLS/RPC sin cambios; `coinbase_text` > ~80 B
+falla al armar el job (el config acepta 127).
+
+Detalle completo en `BUG-HUNT-REPORT.md` (pasada 3).
+
+### Gates
+
+`make` sin warnings, `make test`, `make test-asan`, `make tsan`, `make fuzz`
+100 000 (0 crashes), `make bench`, `make diff` (5 x 400, 0 diferencias),
+`make diff-asan` (200, 0 reports) y `gcc -fanalyzer` sobre 13 módulos sin
+warnings. Evidencia en `evidence/final-audit-2026-12-15/`.

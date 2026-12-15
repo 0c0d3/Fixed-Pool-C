@@ -227,10 +227,19 @@ int sp_build_coinbase(const uint8_t *cb1, size_t cb1_len, const uint8_t *en1,
     }
     need += cb2_len;
 
-    memcpy(out, cb1, cb1_len);
-    memcpy(out + cb1_len, en1, en1_len);
-    memcpy(out + cb1_len + en1_len, en2, en2_len);
-    memcpy(out + cb1_len + en1_len + en2_len, cb2, cb2_len);
+    /* memcpy(dst, NULL, 0) is undefined behaviour: only copy when non-empty. */
+    if (cb1_len != 0) {
+        memcpy(out, cb1, cb1_len);
+    }
+    if (en1_len != 0) {
+        memcpy(out + cb1_len, en1, en1_len);
+    }
+    if (en2_len != 0) {
+        memcpy(out + cb1_len + en1_len, en2, en2_len);
+    }
+    if (cb2_len != 0) {
+        memcpy(out + cb1_len + en1_len + en2_len, cb2, cb2_len);
+    }
     if (out_len != NULL) {
         *out_len = need;
     }
@@ -326,13 +335,22 @@ size_t sp_script_num_push(uint8_t *out, size_t cap, uint32_t value)
     if (out == NULL) {
         return (size_t)-1;
     }
+    /* BIP34 uses the CScript << int encoding: OP_0 and OP_1..OP_16 for small
+     * values, a minimal data push otherwise. Bitcoin Core rebuilds the expected
+     * prefix with CScript() << nHeight and compares it byte for byte, so a
+     * data push [0x01 0x01] for height 1 would be rejected as a bad coinbase. */
+    if (value <= 16) {
+        if (cap < 1) {
+            return (size_t)-1;
+        }
+        out[0] = value == 0 ? 0x00 : (uint8_t)(0x50 + value);
+        return 1;
+    }
     while (v != 0) {
         num[n++] = (uint8_t)(v & 0xff);
         v >>= 8;
     }
-    if (n == 0) {
-        num[n++] = 0;
-    } else if ((num[n - 1] & 0x80) != 0) {
+    if ((num[n - 1] & 0x80) != 0) {
         num[n++] = 0; /* keep the number positive */
     }
     need = 1 + n;

@@ -751,11 +751,29 @@ static int get_json_u32(json_object *obj, const char *key, uint32_t *out)
     }
     if (json_object_is_type(v, json_type_string)) {
         const char *s = json_object_get_string(v);
+        const char *digits = s;
         char *end = NULL;
         unsigned long n;
+
+        if (s == NULL) {
+            return -1;
+        }
+        if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
+            digits += 2;
+        }
+        if (*digits == '\0') {
+            return -1;
+        }
+        /* Only hex digits: strtoul would otherwise accept a leading sign or
+         * whitespace ("-1" wraps to ULONG_MAX, 0xffffffff on 32-bit long). */
+        for (const char *p = digits; *p != '\0'; p++) {
+            if (!isxdigit((unsigned char)*p)) {
+                return -1;
+            }
+        }
         errno = 0;
-        n = strtoul(s, &end, 16);
-        if (errno != 0 || end == s || *end != '\0' || n > 0xffffffffUL) {
+        n = strtoul(digits, &end, 16);
+        if (errno != 0 || end == digits || *end != '\0' || n > 0xffffffffUL) {
             return -1;
         }
         *out = (uint32_t)n;
@@ -1064,6 +1082,20 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
     }
     return 0;
 }
+
+#ifdef SP_TEST_BUILD
+/* Test-only entry point for the differential harness (tests/diff_harness.c).
+ * Never compiled into the production binary: the harness target passes
+ * -DSP_TEST_BUILD; the normal build does not. */
+int sp_job_build_from_template(struct sp_job_manager *jm, struct json_object *res,
+                              struct sp_job *j, char *err, size_t errcap)
+{
+    if (jm == NULL || res == NULL || j == NULL) {
+        return -1;
+    }
+    return build_gbt_job(jm, res, j, err, errcap);
+}
+#endif
 
 int sp_job_manager_refresh(struct sp_job_manager *jm, struct sp_rpc_client *rpc,
                            char *err, size_t errcap)

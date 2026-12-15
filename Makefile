@@ -34,7 +34,7 @@ SAN_CORE_OBJS := $(filter-out $(SANBUILD)/main.o,$(SAN_OBJS))
 TSAN_OBJS := $(patsubst src/%.c,$(TSANBUILD)/%.o,$(SRCS))
 TSAN_CORE_OBJS := $(filter-out $(TSANBUILD)/main.o,$(TSAN_OBJS))
 
-.PHONY: all test test-asan tsan fuzz bench clean
+.PHONY: all test test-asan tsan fuzz bench diff diff-asan clean
 
 all: $(BUILD)/spiral-pool
 
@@ -65,6 +65,12 @@ $(BUILD)/unit_tests: tests/unit.c $(CORE_OBJS)
 $(BUILD)/db_test: tests/db_test.c $(CORE_OBJS)
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
+$(BUILD)/prop_test: tests/prop_test.c $(CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(BUILD)/prop_test-asan: tests/prop_test.c $(SAN_CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) $(INC) -o $@ $^ $(LIBS)
+
 $(BUILD)/dbq_test: tests/dbq_test.c $(BUILD)/dbq.o
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ -lpthread
 
@@ -83,14 +89,41 @@ $(BUILD)/db_test-asan: tests/db_test.c $(SAN_CORE_OBJS)
 $(BUILD)/bench: tests/bench.c $(CORE_OBJS)
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
+# Differential harness against the Go reference pool (see tests/diff_test.sh).
+# job.c is recompiled with -DSP_TEST_BUILD to expose build_gbt_job; the normal
+# build never defines it.
+$(BUILD)/diff/job.o: src/job.c
+	@mkdir -p $(dir $@)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) -DSP_TEST_BUILD $(INC) -MMD -MP -c $< -o $@
+
+$(BUILD)/diff_harness: tests/diff_harness.c $(filter-out $(BUILD)/job.o,$(CORE_OBJS)) $(BUILD)/diff/job.o
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+DIFF_GO_REF ?= /tmp/opencode/go-ref
+diff: $(BUILD)/diff_harness
+	sh tests/diff_test.sh $(BUILD)/diff_harness $(DIFF_GO_REF) $(DIFF_COUNT) $(DIFF_SEED)
+
+$(SANBUILD)/diff/job.o: src/job.c
+	@mkdir -p $(dir $@)
+	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) -DSP_TEST_BUILD $(INC) -MMD -MP -c $< -o $@
+
+$(BUILD)/diff_harness_asan: tests/diff_harness.c $(filter-out $(SANBUILD)/job.o,$(SAN_CORE_OBJS)) $(SANBUILD)/diff/job.o
+	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) $(INC) -o $@ $^ $(LIBS)
+
+diff-asan: $(BUILD)/diff_harness_asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+		sh tests/diff_test.sh $(BUILD)/diff_harness_asan $(DIFF_GO_REF) $(DIFF_COUNT) $(DIFF_SEED)
+
+
 $(BUILD)/sv2_client: tests/sv2_client.c $(BUILD)/crypto.o $(BUILD)/sv2_encoding.o $(BUILD)/sv2_noise.o
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
 $(BUILD)/sv2_pubkey: tests/sv2_pubkey.c $(BUILD)/crypto.o $(BUILD)/sv2_noise.o
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey
+test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey
 	./$(BUILD)/unit_tests
+	./$(BUILD)/prop_test
 	./$(BUILD)/dbq_test
 	python3 tests/client_test.py ./$(BUILD)/spiral-pool
 	python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool
@@ -106,7 +139,9 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/dbq_test $(BUILD)/db_tes
 	python3 tests/final_prod_local_test.py
 	sh tests/db_test.sh ./$(BUILD)/db_test
 
-test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/db_test-asan $(SANBUILD)/dbq_test $(BUILD)/sv2_client
+test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-asan $(SANBUILD)/dbq_test $(BUILD)/sv2_client
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		./$(BUILD)/prop_test-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 		./$(SANBUILD)/dbq_test
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \

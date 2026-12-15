@@ -172,10 +172,15 @@ static void test_script_num_push(void)
 {
     uint8_t buf[8];
 
-    CHECK(sp_script_num_push(buf, sizeof(buf), 0) == 2);
-    CHECK(buf[0] == 0x01 && buf[1] == 0x00);
-    CHECK(sp_script_num_push(buf, sizeof(buf), 1) == 2);
-    CHECK(buf[0] == 0x01 && buf[1] == 0x01);
+    /* CScript << n: OP_0 / OP_N for 0..16 (BIP34 requires this exact form). */
+    CHECK(sp_script_num_push(buf, sizeof(buf), 0) == 1);
+    CHECK(buf[0] == 0x00);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 1) == 1);
+    CHECK(buf[0] == 0x51);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 16) == 1);
+    CHECK(buf[0] == 0x60);
+    CHECK(sp_script_num_push(buf, sizeof(buf), 17) == 2);
+    CHECK(buf[0] == 0x01 && buf[1] == 0x11);
     CHECK(sp_script_num_push(buf, sizeof(buf), 127) == 2);
     CHECK(buf[0] == 0x01 && buf[1] == 0x7f);
     CHECK(sp_script_num_push(buf, sizeof(buf), 128) == 3);

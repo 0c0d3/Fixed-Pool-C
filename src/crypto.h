@@ -67,7 +67,8 @@ void sp_build_header(uint32_t version, const uint8_t prevhash[SP_SHA256_LEN],
 /* SHA256d(header) == SHA256d of the 80-byte header. */
 int sp_hash_header(const uint8_t header[SP_HEADER_LEN], uint8_t out[SP_SHA256_LEN]);
 
-/* Push an unsigned script number using the minimal BIP34 encoding.
+/* Push an unsigned script number the way Bitcoin's `CScript << n` does
+ * (BIP34): OP_0/OP_1..OP_16 for 0..16, a minimal positive data push otherwise.
  * Returns bytes written or (size_t)-1 when it does not fit. */
 size_t sp_script_num_push(uint8_t *out, size_t cap, uint32_t value);
 

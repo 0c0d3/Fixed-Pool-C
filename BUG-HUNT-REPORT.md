@@ -204,3 +204,102 @@ make bench      # see RESULT.md
 Every new targeted regression (version-rolling mask/OR, periodic rebroadcast,
 fragmented act3) was also run against the pre-fix sources (temporary `git
 stash` of the touched `src/` files): it fails there and passes with the fix.
+
+# Fine audit pass 3 - differential against the Go reference (2026-12-15)
+
+Base: `e8455e8` (async batched PostgreSQL writer, deployed on the 4 real pools).
+Scope: the async DB queue, the recent SP-11..SP-22 fixes for regressions, and a
+new byte-for-byte differential harness against the Go pool. Every module also
+went through `gcc -fanalyzer`.
+
+## Method
+
+- `tests/diff_harness.c` generates random-but-valid getblocktemplate replies and
+  share inputs (heights at BIP34/target boundaries, 0..40 transactions, witness
+  and non-witness templates, XEC MinerFund/StakingRewards, DigiDollar oracle,
+  output scripts of 1..256 B, version/mask combinations, 500 cases per seed).
+  It runs the real C code - `build_gbt_job` through a `SP_TEST_BUILD` hook,
+  then `sp_share_validate`/`sp_share_merkle_root`/coinbase/witness/block
+  assembly - and prints one canonical line per case.
+- `tests/go_diff/` holds build-tagged (`diffharness`) harness files overlaid on
+  a copy of the Go reference (`/tmp/opencode/go-ref`). They call the Go pool's
+  own `buildCoinbase`, `buildMerkleBranches`, `formatPrevHash`,
+  `computeMerkleRoot`, `buildBlockHeader`, `buildFullBlock` and
+  `coinbaseWithWitnessNonce`, not a reimplementation.
+- `tests/diff_compare.py` reports every differing field. `make diff` runs the
+  whole loop; `make diff-asan` runs it under ASan/UBSan/LSan.
+- `tests/prop_test.c` (new, part of `make test` and `make test-asan`) covers the
+  size boundaries directly: extranonce sizes 0..32, merkle depths 0..32,
+  CScriptNum boundaries 0..0xffffffff, witness conversion of random 10..4096 B
+  transactions and of a 100-output coinbase, hex decoding up to 10000 B into a
+  256 B buffer, and the 80-byte header layout.
+
+## Bugs found and fixed
+
+| ID | Sev | Estado | Hallazgo | Evidencia |
+|---|---|---|---|---|
+| SP-23 | BAJA (consenso en cadena nueva/regtest) | **FIXED** | The BIP34 height push was always a data push: height 1 was `01 01` instead of `OP_1` (`0x51`), height 0 `01 00` instead of `OP_0`. Bitcoin Core rebuilds the expected prefix with `CScript() << nHeight`, so a coinbase for heights 1..16 is rejected as invalid; the Go reference also uses `OP_N`. `sp_script_num_push` now follows the CScript encoding. | Differential: before the fix 28/200 cases differed and all had height in {0,1,2,15,16}; after it 2000 cases (400 x seeds 1,7,23,42,99) have 0 differing fields. `tests/unit.c test_script_num_push` updated (OP_0/OP_N/17/127/128/... bounds). |
+| SP-24 | BAJA | **FIXED** | `sp_build_coinbase` accepts NULL with length 0 but then called `memcpy(dst, NULL, 0)`, which is undefined behaviour (UBSan: "null pointer passed as argument 2"). Guarded the four copies. | UBSan caught it in the new property test; `make test-asan` green after the fix. |
+| SP-25 | BAJA | **FIXED** | A config file of exactly 4 MiB was rejected (off-by-one in `yaml_load_file`: it errored when the buffer was full at the limit before checking whether there was more data). It now grows one step past the limit and rejects only when the file really exceeds it. | `--check-config` on 4 MiB-1 / 4 MiB / 4 MiB+1: OK / OK / "config file exceeds 4194304 bytes". |
+| SP-26 | BAJA | **FIXED** | `strtoul` accepted a leading sign or whitespace, so `"-1"` wrapped to `ULONG_MAX` (0xffffffff on 32-bit `long`) and passed the range check for GBT numeric strings and for the `version-rolling.mask`. Both now require hex digits (optional `0x`) before converting. | Code review; 64-bit platform, no functional change for valid input. |
+
+## Differential results
+
+After SP-23 the C and Go assemblies are byte-identical for every generated
+case: coinbase1/coinbase2, merkle branches, stratum prevhash, base and rolled
+version, nbits, ntime, height, legacy coinbase, witness coinbase, merkle root,
+80-byte header and the complete block (header + varint tx count + coinbase +
+template transactions). That includes multi-byte compact sizes, odd/even merkle
+levels up to 40 transactions, XEC mandatory outputs and the DigiDollar oracle
+output.
+
+Two differences are documented as non-bugs and normalized in the harness:
+
+- The C pool ends the coinbase scriptSig with an explicit push opcode for the
+  extranonces (`0x0c` = 4+8) and pushes the coinbase text as a script element;
+  the Go appends both raw. Both are consensus-valid (only the BIP34 height
+  prefix and the 2..100 B length are checked). The harness inserts the C push
+  byte on the Go side before comparing the downstream pipeline.
+- For DGB the Go reference clears the DigiDollar signaling bit `0x00800000`
+  from the miner-facing version; the C keeps it and relies on OR-based version
+  rolling (SP-11). Both produce valid blocks; the harness compares versions as
+  base/rolled instead of assuming the strip.
+
+## Residual risks remaining
+
+Fixed from the previous list: exact-4 MiB config (SP-25) and the 32-bit
+`strtoul` sign issues (SP-26). Still open, all declared:
+
+- Unchanged-template refresh does not rebroadcast when only transactions,
+  coinbasevalue or ntime change (job history would be needed to do it safely).
+- Base58 payout versions are mainnet-only for BTC/DGB; bech32/cashaddr HRPs are
+  not matched against the coin.
+- The optional Noise act3 probe can wait up to ~3 s per SV2 connection
+  (2 s poll + 1 s accumulation).
+- `/api` block classification does one `getblockhash` RPC per pending row.
+- MHD's single event-loop thread is assumed for the static status buffer.
+- SV2 hardcodes the 4+8 extranonce layout (V1 honours `extranonce2_size` 1..32).
+- V1 requires `ntime >= job.ntime` and the submitted worker name to match
+  (stricter than the Go pool).
+- A block whose job is replaced between validation and `submitblock` is dropped
+  as stale (the Go keeps a job history and a block WAL).
+- The duplicate ring holds 4096 hashes (seconds of replay window at high rate).
+- A slow-reading peer can still stall one broadcast for up to 30 s (bounded).
+- `sslmode` and the RPC TLS defaults are unchanged.
+- A `coinbase_text` longer than ~80 bytes makes `build_gbt_job` fail (the
+  config accepts up to 127 B; the Go truncates). Fail-fast is deliberate, but
+  the limit is not validated at config load.
+
+## Gates (evidence/final-audit-2026-12-15/)
+
+```bash
+make            # exit 0, no warnings
+make test       # exit 0
+make test-asan  # exit 0, no ASan/UBSan/LSan reports
+make tsan       # exit 0, no ThreadSanitizer reports
+make fuzz       # exit 0, 100000 iterations, 0 crashes
+make bench      # exit 0
+make diff       # 5 x 400 cases: mismatching_fields=0
+make diff-asan  # 200 cases under ASan/UBSan/LSan: 0 differences, 0 reports
+gcc -fanalyzer  # 13 modules (dbq, db, job, share, stratum, sv2_*, api, rpc, config, crypto, vardiff): no warnings
+```

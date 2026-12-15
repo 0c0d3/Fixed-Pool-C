@@ -1040,13 +1040,31 @@ static void handle_configure(struct sp_session *s, json_object *id, json_object 
             json_object_object_get_ex(opts, "version-rolling.mask", &mask) &&
             json_object_is_type(mask, json_type_string)) {
             const char *ms = json_object_get_string(mask);
+            const char *digits = ms;
             char *endp = NULL;
             unsigned long v;
-            errno = 0;
-            v = strtoul(ms, &endp, 16);
-            if (errno == 0 && endp != ms && *endp == '\0' && v <= 0xffffffffUL) {
-                requested = (uint32_t)v;
-                have_request = 1;
+
+            if (digits != NULL && digits[0] == '0' &&
+                (digits[1] == 'x' || digits[1] == 'X')) {
+                digits += 2;
+            }
+            if (digits != NULL && *digits != '\0') {
+                int hex_ok = 1;
+
+                /* Reject sign/whitespace: strtoul("-1") wraps on 32-bit long. */
+                for (const char *p = digits; *p != '\0'; p++) {
+                    if (!isxdigit((unsigned char)*p)) {
+                        hex_ok = 0;
+                        break;
+                    }
+                }
+                errno = 0;
+                v = hex_ok ? strtoul(digits, &endp, 16) : 0;
+                if (hex_ok && errno == 0 && endp != digits && *endp == '\0' &&
+                    v <= 0xffffffffUL) {
+                    requested = (uint32_t)v;
+                    have_request = 1;
+                }
             }
         }
     }
