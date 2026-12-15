@@ -298,3 +298,24 @@ no hay DB o la consulta falla.
 El contrato se valida en `tests/api_contract_test.py` (claves exactas extraídas
 del HTML, con una share real aceptada para que `workers[]` y `blocks[]` no estén
 vacíos).
+
+## Cambios recientes (2026-12-14/15)
+
+- **Stratum V2 en C**: Noise NX `Secp256k1+EllSwift` (vectores BIP324), framing binario,
+  canales standard/extended, `SetTarget`/`SetCustomTarget`, `UpdateChannel`, `SetNewPrevHash`,
+  submit con el mismo validador, extranonce por canal, vardiff por canal, accounting y DB.
+  Interop real con mineros SV2/hardware: NO probada (requiere hardware).
+- **Vardiff V1** (EMA de intervalos, factor acotado, min/max del config). La dificultad manual
+  (`d=` en password, `suggest_difficulty`, `SetCustomTarget`) tiene precedencia y nunca se ajusta.
+- **Witness commitment** para monedas segwit (DGB/BTC): salida del template como última del
+  coinbase, bloque serializado SegWit con reserved value de 32 ceros.
+- **Duplicados**: se ackean (`result: true`, sin doble crédito) como el pool Go, y se reenvía el job
+  actual tras el ack. Ventana de gracia de 60 s al cambiar la dificultad (shares en vuelo).
+- **Workers**: las shares SV2 alimentan el anillo de estadísticas; los workers desconectados
+  recientes se listan con hashrate estimado.
+- **Bloques**: reconciliación de pendientes/submitted contra `getblockhash` del nodo (si el hash no
+  coincide se muestra `orphan`) y log `block found ... submitted=N` al encontrar un bloque.
+- **API**: contrato del panel (`/api/stats`, `/api/users`, `/api/blocks`, `/api/pool`) idéntico al
+  backend Python; `/api/pools` es propio.
+- Validado contra los 4 nodos reales (share aceptada y altura verificada) y contra la DB de
+  producción en base aislada (`db_compat_test.sh`: PASS).

@@ -888,11 +888,21 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
         if (dup) {
             __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
             sp_pool_stat_inc(s->pool, 5);
-            SP_LOGW(s->pool->log, "share duplicate coin=%s worker=%s job=%s (acked, not credited)",
-                    s->pool->coin->symbol, my_worker, job_id);
+            SP_LOGW(s->pool->log,
+                    "share duplicate coin=%s session=%llu id=%lld worker=%s job=%s nonce=%s (acked, not credited)",
+                    s->pool->coin->symbol, (unsigned long long)s->id, (long long)id, my_worker,
+                    job_id, nonce);
             /* Same as the Go pool: acknowledge duplicates so miners that retry
                on error stop resubmitting, but never credit them twice. */
             send_result_bool(s, id, 1);
+            /* Mitigation for stuck firmware that keeps replaying one cached
+               share: follow the ack with fresh work (clean job). */
+            {
+                struct sp_job cur;
+                if (sp_job_manager_snapshot(&s->pool->job, &cur) == 0) {
+                    send_notify(s, &cur, 1);
+                }
+            }
             return;
         }
     }
@@ -950,6 +960,10 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
                 }
             }
             record_block(s->pool, &j, &r, submitted, my_worker);
+            SP_LOGI(s->pool->log,
+                    "block found coin=%s height=%llu hash=%s submitted=%d worker=%s",
+                    s->pool->coin->symbol, (unsigned long long)j.height, hash_hex,
+                    submitted, my_worker);
             if (s->pool->db != NULL) {
                 sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
                                    s->pool->coin->symbol, j.height,

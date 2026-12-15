@@ -1,6 +1,7 @@
 #include "api.h"
 
 #include "db.h"
+#include "rpc.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -215,6 +216,39 @@ static void block_entry(json_object *arr, uint64_t height, const char *hash,
     json_object_array_add(arr, b);
 }
 
+/* A pending/submitted block may never have reached the chain (orphan or
+ * stale). Ask the node for the canonical hash at that height: if it differs,
+ * the recorded block is not in the chain. */
+static const char *classified_block_status(struct sp_pool *pool,
+                                           const char *status, uint64_t height,
+                                           const char *hash)
+{
+    static char out[32];
+    char params[48];
+    char err[160];
+    struct json_object *res;
+    const char *node_hash;
+
+    if (status == NULL || hash == NULL || hash[0] == '\0' || height == 0 ||
+        !pool->rpc_ok) {
+        return status;
+    }
+    if (strcasecmp(status, "pending") != 0 && strcasecmp(status, "submitted") != 0) {
+        return status;
+    }
+    snprintf(params, sizeof(params), "[%llu]", (unsigned long long)height);
+    res = sp_rpc_call(&pool->rpc, "getblockhash", params, err, sizeof(err));
+    if (res == NULL) {
+        return status; /* height unknown to the node yet, or RPC failed */
+    }
+    node_hash = json_object_get_string(res);
+    snprintf(out, sizeof(out), "%s",
+             (node_hash != NULL && strcasecmp(node_hash, hash) == 0) ? "confirmed"
+                                                                    : "orphan");
+    json_object_put(res);
+    return out;
+}
+
 static json_object *blocks_array_json(struct sp_pool *pool)
 {
     json_object *arr = json_object_new_array();
@@ -230,7 +264,9 @@ static json_object *blocks_array_json(struct sp_pool *pool)
         if (n > 0) {
             for (int i = 0; i < n; i++) {
                 block_entry(arr, rows[i].height, rows[i].hash, rows[i].miner,
-                            rows[i].created, rows[i].status);
+                            rows[i].created,
+                            classified_block_status(pool, rows[i].status,
+                                                    rows[i].height, rows[i].hash));
             }
             return arr;
         }
@@ -304,7 +340,9 @@ static json_object *panel_pool_json(struct sp_pool *pool)
             blocksfound = total;
             for (int i = 0; i < n; i++) {
                 char status[33];
-                snprintf(status, sizeof(status), "%s", rows[i].status);
+                snprintf(status, sizeof(status), "%s",
+                         classified_block_status(pool, rows[i].status,
+                                                 rows[i].height, rows[i].hash));
                 for (char *q = status; *q != '\0'; q++) {
                     if (*q >= 'A' && *q <= 'Z') {
                         *q = (char)(*q - 'A' + 'a');

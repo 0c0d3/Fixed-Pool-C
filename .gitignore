@@ -4,11 +4,6 @@ build/
 *.d
 *.a
 *.so
-
-# Internal supervision report: not part of the publishable package
-SUPERVISOR.md
-
-# Local runtime files and SV2 Noise keys (never publish private keys)
+# Logs and local evidence produced by tests
 *.log
-*.pid
-config/sv2-keys/
+__pycache__/
