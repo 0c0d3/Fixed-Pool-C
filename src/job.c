@@ -56,6 +56,71 @@ static void put_le64(uint8_t *p, uint64_t v)
     }
 }
 
+static size_t put_varint(uint8_t *out, uint64_t v)
+{
+    if (v < 0xfd) {
+        out[0] = (uint8_t)v;
+        return 1;
+    }
+    if (v <= 0xffff) {
+        out[0] = 0xfd;
+        out[1] = (uint8_t)(v & 0xff);
+        out[2] = (uint8_t)((v >> 8) & 0xff);
+        return 3;
+    }
+    if (v <= 0xffffffffu) {
+        out[0] = 0xfe;
+        put_le32(out + 1, (uint32_t)v);
+        return 5;
+    }
+    out[0] = 0xff;
+    put_le64(out + 1, v);
+    return 9;
+}
+
+/* Bounded writer for the coinbase2 half. Every value copied into the
+ * coinbase (reward, witness commitment, XEC fund outputs, DigiDollar oracle
+ * script) is checked against the fixed buffer instead of trusting sizes. */
+struct cb2_writer {
+    uint8_t *buf;
+    size_t cap;
+    size_t pos;
+    int err;
+};
+
+static void cb2_bytes(struct cb2_writer *w, const void *data, size_t n)
+{
+    if (w->err || n > w->cap - w->pos) {
+        w->err = 1;
+        return;
+    }
+    if (n != 0) {
+        memcpy(w->buf + w->pos, data, n);
+    }
+    w->pos += n;
+}
+
+static void cb2_le32(struct cb2_writer *w, uint32_t v)
+{
+    uint8_t b[4];
+    put_le32(b, v);
+    cb2_bytes(w, b, sizeof(b));
+}
+
+static void cb2_le64(struct cb2_writer *w, uint64_t v)
+{
+    uint8_t b[8];
+    put_le64(b, v);
+    cb2_bytes(w, b, sizeof(b));
+}
+
+static void cb2_varint(struct cb2_writer *w, uint64_t v)
+{
+    uint8_t b[9];
+    size_t n = put_varint(b, v);
+    cb2_bytes(w, b, n);
+}
+
 /* push a data element into a script; returns bytes written or (size_t)-1 */
 static size_t script_push(uint8_t *out, size_t cap, const uint8_t *data, size_t len)
 {
@@ -711,12 +776,19 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
     uint64_t value = 0;
     const char *prevhex = NULL;
     uint8_t prev_display[SP_SHA256_LEN];
-    uint8_t script[64];
+    uint8_t script[SP_MAX_ADDR];
     size_t script_len = 0;
     uint8_t script_sig[128];
     size_t ss_len = 0;
     size_t pos;
     struct sp_target target;
+    struct {
+        uint64_t value;
+        uint8_t script[SP_MAX_ADDR];
+        size_t len;
+    } extra[4];
+    size_t extra_count = 0;
+    size_t pre_witness = 0;
 
     if (!json_object_object_get_ex(res, "version", &v) ||
         get_json_u32(res, "version", &version) != 0 ||
@@ -768,6 +840,111 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
         snprintf(err, errcap,
                  "cannot decode address '%s' (use coinbase_script_hex)", coin->address);
         return -1;
+    }
+
+    /* Consensus-mandatory extra coinbase outputs carried by the template:
+     * - XEC: MinerFund (IFP) and StakingRewards, paid out of coinbasevalue.
+     * - DGB DigiDollar: zero-value oracle price commitment, copied verbatim.
+     * The Go pool includes them the same way; without them a found block is
+     * rejected by the node even when the share itself is valid. */
+    {
+        json_object *cbt = NULL;
+
+        if (json_object_object_get_ex(res, "coinbasetxn", &cbt) &&
+            json_object_is_type(cbt, json_type_object)) {
+            json_object *mf = NULL;
+
+            if (json_object_object_get_ex(cbt, "minerfund", &mf) &&
+                json_object_is_type(mf, json_type_object)) {
+                json_object *addrs = NULL;
+                json_object *mv = NULL;
+                const char *addr = NULL;
+                int64_t amount = 0;
+
+                if (json_object_object_get_ex(mf, "addresses", &addrs) &&
+                    json_object_is_type(addrs, json_type_array) &&
+                    json_object_array_length(addrs) > 0) {
+                    addr = json_object_get_string(json_object_array_get_idx(addrs, 0));
+                }
+                (void)json_object_object_get_ex(mf, "minimumvalue", &mv);
+                if (mv != NULL) {
+                    amount = json_object_get_int64(mv);
+                }
+                if (addr != NULL && amount >= 0 &&
+                    extra_count < sizeof(extra) / sizeof(extra[0]) &&
+                    sp_address_to_script(addr, coin->symbol, extra[extra_count].script,
+                                         sizeof(extra[extra_count].script),
+                                         &extra[extra_count].len) == 0) {
+                    extra[extra_count].value = (uint64_t)amount;
+                    extra_count++;
+                } else {
+                    SP_LOGW(jm->log,
+                            "GBT coinbasetxn.minerfund ignored (address=%s amount=%lld)",
+                            addr != NULL ? addr : "?", (long long)amount);
+                }
+            }
+            {
+                json_object *sr = NULL;
+
+                if (json_object_object_get_ex(cbt, "stakingrewards", &sr) &&
+                    json_object_is_type(sr, json_type_object)) {
+                    json_object *ps = NULL;
+                    json_object *hx = NULL;
+                    json_object *mv = NULL;
+                    const char *hex = NULL;
+                    int64_t amount = 0;
+
+                    if (json_object_object_get_ex(sr, "payoutscript", &ps) && ps != NULL &&
+                        json_object_object_get_ex(ps, "hex", &hx)) {
+                        hex = json_object_get_string(hx);
+                    }
+                    (void)json_object_object_get_ex(sr, "minimumvalue", &mv);
+                    if (mv != NULL) {
+                        amount = json_object_get_int64(mv);
+                    }
+                    if (hex != NULL && amount >= 0 &&
+                        extra_count < sizeof(extra) / sizeof(extra[0]) &&
+                        sp_hex_decode(hex, strlen(hex), extra[extra_count].script,
+                                      sizeof(extra[extra_count].script),
+                                      &extra[extra_count].len) == 0) {
+                        extra[extra_count].value = (uint64_t)amount;
+                        extra_count++;
+                    } else {
+                        SP_LOGW(jm->log, "GBT coinbasetxn.stakingrewards ignored");
+                    }
+                }
+            }
+        }
+        pre_witness = extra_count;
+        {
+            json_object *oc = NULL;
+
+            if (json_object_object_get_ex(res, "default_oracle_commitment", &oc) &&
+                json_object_get_string(oc) != NULL &&
+                extra_count < sizeof(extra) / sizeof(extra[0])) {
+                const char *hex = json_object_get_string(oc);
+
+                if (sp_hex_decode(hex, strlen(hex), extra[extra_count].script,
+                                  sizeof(extra[extra_count].script),
+                                  &extra[extra_count].len) == 0 &&
+                    extra[extra_count].len > 0) {
+                    extra[extra_count].value = 0;
+                    extra_count++;
+                } else {
+                    SP_LOGW(jm->log, "invalid default_oracle_commitment ignored");
+                }
+            }
+        }
+        /* Mandatory outputs are paid out of coinbasevalue: pay the pool less. */
+        for (size_t i = 0; i < extra_count; i++) {
+            if (extra[i].value > value) {
+                SP_LOGW(jm->log,
+                        "mandatory coinbase outputs exceed coinbasevalue; pool reward set to 0");
+                value = 0;
+            } else {
+                value -= extra[i].value;
+            }
+        }
     }
 
     /* scriptSig: height push (BIP34 minimal), tag push, extranonce push opcode */
@@ -835,26 +1012,41 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
     j->coinb1_len = pos;
 
     /* coinb2 = sequence + outputs + locktime */
-    pos = 0;
-    memset(j->coinb2 + pos, 0xff, 4);
-    pos += 4;
-    j->coinb2[pos++] = j->has_witness ? 0x02 : 0x01; /* output count */
-    put_le64(j->coinb2 + pos, value);
-    pos += 8;
-    j->coinb2[pos++] = (uint8_t)script_len;
-    memcpy(j->coinb2 + pos, script, script_len);
-    pos += script_len;
-    if (j->has_witness) {
-        /* Last output: value 0 + the template's full witness commitment script. */
-        put_le64(j->coinb2 + pos, 0);
-        pos += 8;
-        j->coinb2[pos++] = (uint8_t)j->witness_commitment_len;
-        memcpy(j->coinb2 + pos, j->witness_commitment, j->witness_commitment_len);
-        pos += j->witness_commitment_len;
+    {
+        struct cb2_writer w = {j->coinb2, sizeof(j->coinb2), 0, 0};
+        size_t out_count = 1 + (j->has_witness ? 1 : 0) + extra_count;
+
+        cb2_le32(&w, 0xffffffffu); /* sequence */
+        cb2_varint(&w, out_count);
+        /* Output 1: pool reward. */
+        cb2_le64(&w, value);
+        cb2_varint(&w, script_len);
+        cb2_bytes(&w, script, script_len);
+        /* XEC MinerFund / StakingRewards (coinbasetxn), as in the Go pool. */
+        for (size_t i = 0; i < pre_witness; i++) {
+            cb2_le64(&w, extra[i].value);
+            cb2_varint(&w, extra[i].len);
+            cb2_bytes(&w, extra[i].script, extra[i].len);
+        }
+        if (j->has_witness) {
+            /* Zero-value output with the template's full witness commitment. */
+            cb2_le64(&w, 0);
+            cb2_varint(&w, j->witness_commitment_len);
+            cb2_bytes(&w, j->witness_commitment, j->witness_commitment_len);
+        }
+        /* DigiDollar oracle commitment (zero value), after the witness. */
+        for (size_t i = pre_witness; i < extra_count; i++) {
+            cb2_le64(&w, extra[i].value);
+            cb2_varint(&w, extra[i].len);
+            cb2_bytes(&w, extra[i].script, extra[i].len);
+        }
+        cb2_le32(&w, 0); /* locktime */
+        if (w.err) {
+            snprintf(err, errcap, "coinbase outputs too large");
+            return -1;
+        }
+        j->coinb2_len = w.pos;
     }
-    put_le32(j->coinb2 + pos, 0);
-    pos += 4;
-    j->coinb2_len = pos;
 
     if (j->coinb1_len > SP_MAX_CB1 || j->coinb2_len > SP_MAX_CB2) {
         snprintf(err, errcap, "coinbase parts too large");
@@ -916,33 +1108,17 @@ int sp_job_manager_refresh(struct sp_job_manager *jm, struct sp_rpc_client *rpc,
         jm->gbt = json_object_get(res);
         jm->current = j;
         jm->has_job = 1;
+    } else {
+        /* The template is the same but time has passed: advance `created` so
+         * the pool's poll timer (now - j.created) fires once per
+         * job_rebroadcast_s instead of every second, and so the rebroadcast
+         * can be sent with clean_jobs=false (the job is still current). */
+        jm->current.created = j.created;
     }
     pthread_rwlock_unlock(&jm->lock);
     json_object_put(res);
     pthread_mutex_unlock(&jm->refresh_lock);
     return unchanged ? 1 : 0;
-}
-
-static size_t put_varint(uint8_t *out, uint64_t v)
-{
-    if (v < 0xfd) {
-        out[0] = (uint8_t)v;
-        return 1;
-    }
-    if (v <= 0xffff) {
-        out[0] = 0xfd;
-        out[1] = (uint8_t)(v & 0xff);
-        out[2] = (uint8_t)((v >> 8) & 0xff);
-        return 3;
-    }
-    if (v <= 0xffffffffu) {
-        out[0] = 0xfe;
-        put_le32(out + 1, (uint32_t)v);
-        return 5;
-    }
-    out[0] = 0xff;
-    put_le64(out + 1, v);
-    return 9;
 }
 
 int sp_submitblock_result(const char *node_result)

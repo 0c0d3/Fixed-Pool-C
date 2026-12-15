@@ -127,9 +127,16 @@ int sp_share_validate(const struct sp_job *job, const struct sp_target *share_ta
             }
         }
     }
-    /* BIP310/BIP320: the negotiated mask bits are replaced by the miner's
-     * bits. With mask 0 this is exactly the template version. */
-    version = (job->version & ~version_mask) | (version_bits & version_mask);
+    /* BIP310/BIP320: OR the miner's rolled bits onto the template version.
+     * Do NOT clear the masked region first: miners (ESP-Miner/NerdQAxe,
+     * cgminer) only ever OR their bits onto the base version, and some coins
+     * (DigiByte v9.26.3 sets 0x00800000 for DigiDollar) set bits INSIDE the
+     * BIP320 mask. A clear-then-set formula strips those daemon bits, so the
+     * header the pool hashes differs from the miner's (every rolled share
+     * rejected) and a found block would carry an invalid version. The Go
+     * reference uses the same OR semantics after that exact incident; with
+     * mask 0 or no bits this is exactly the template version. */
+    version = job->version | (version_bits & version_mask);
     out->version = version;
 
     if (sp_share_merkle_root(job, en1, en1_len, out->en2, out->en2_len,

@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 failures = 0
@@ -77,6 +78,74 @@ def free_port():
     return p
 
 
+class FragmentingProxy:
+    """TCP proxy that re-chunks client->server writes (server->client is
+    forwarded as-is).
+
+    A real network may split the 80-byte Noise act3 across segments. The SV2
+    server must still detect it; stopping the probe at 48 bytes made a
+    fragmented act3 look like "no act3" and killed the connection.
+    """
+
+    def __init__(self, target_port):
+        self.target_port = target_port
+        self.stop = False
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+
+    def _accept_loop(self):
+        while not self.stop:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            try:
+                upstream = socket.create_connection(("127.0.0.1", self.target_port))
+            except OSError:
+                conn.close()
+                continue
+            threading.Thread(target=self._pump, args=(conn, upstream, True),
+                             daemon=True).start()
+            threading.Thread(target=self._pump, args=(upstream, conn, False),
+                             daemon=True).start()
+
+    @staticmethod
+    def _pump(src, dst, fragment):
+        try:
+            while True:
+                data = src.recv(4096)
+                if not data:
+                    break
+                if fragment:
+                    # 48 bytes is exactly the old probe cutoff: the server
+                    # must wait for the full 80-byte act3 instead of
+                    # deciding on a partial read.
+                    for i in range(0, len(data), 48):
+                        dst.sendall(data[i:i + 48])
+                        time.sleep(0.15)
+                else:
+                    dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def close(self):
+        self.stop = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 def main():
     if len(sys.argv) != 4:
         print("usage: sv2_interop_local_test.py <spiral-pool> <sv2_client> "
@@ -122,22 +191,27 @@ def main():
         evidence.append(f"authority x-only: {pub_hex}")
         evidence.append(f"authority token : {token}")
 
+        proxy = FragmentingProxy(v2)
         runs = [
-            ([], "standard NX act2 (Spiral Go variant)"),
-            (["--nx3"], "standard NX act3 (SRI/Braiins style)"),
-            (["--extended", "--nx3"], "extended NX act3"),
+            ([], "standard NX act2 (Spiral Go variant)", v2),
+            (["--nx3"], "standard NX act3 (SRI/Braiins style)", v2),
+            (["--extended", "--nx3"], "extended NX act3", v2),
+            (["--nx3"], "standard NX act3 through a fragmenting proxy", proxy.port),
         ]
-        url = f"stratum2+tcp://127.0.0.1:{v2}/{token}"
-        for mode, label in runs:
-            res = subprocess.run([client, "--url", url, "--identity",
-                                  f"{WALLET}.rig", *mode],
-                                 capture_output=True, text=True, timeout=120)
-            out = res.stdout + res.stderr
-            print(f"--- {label} ---")
-            print(out.strip())
-            evidence.append(f"--- {label} ---\n{out.strip()}")
-            check(res.returncode == 0 and "PASS share accepted" in out,
-                  f"SV2 {label} share accepted")
+        try:
+            for mode, label, port in runs:
+                url = f"stratum2+tcp://127.0.0.1:{port}/{token}"
+                res = subprocess.run([client, "--url", url, "--identity",
+                                      f"{WALLET}.rig", *mode],
+                                     capture_output=True, text=True, timeout=120)
+                out = res.stdout + res.stderr
+                print(f"--- {label} ---")
+                print(out.strip())
+                evidence.append(f"--- {label} ---\n{out.strip()}")
+                check(res.returncode == 0 and "PASS share accepted" in out,
+                      f"SV2 {label} share accepted")
+        finally:
+            proxy.close()
     finally:
         proc.terminate()
         try:

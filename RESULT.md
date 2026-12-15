@@ -389,3 +389,25 @@ incidente).
 Regresión: `tests/unit.c` (mapeo de resultados) y `tests/rpc_mock_test.py` (el primer
 `submitblock` del mock responde `inconclusive` y el segundo `null`; se verifican las dos líneas de
 log y los dos headers enviados). `make test`, `make test-asan`, `make tsan` y `make fuzz` pasan.
+
+## Segunda pasada de auditoría profunda (2026-12-15)
+
+Se revisó módulo por módulo `src/` (13 303 líneas) priorizando los caminos vivos de
+producción. 12 bugs reales corregidos con regresión; el detalle
+ID→estado→evidencia está en
+[BUG-HUNT-REPORT.md](BUG-HUNT-REPORT.md#deep-audit-pass-2---production-paths-2026-12-15).
+
+| Área | Bug corregido |
+|---|---|
+| Version rolling | El mask BIP320 se aplicaba con clear-then-set; ahora se hace OR sobre la versión base (los mineros solo OR-ean y el daemon fija bits dentro del mask, p.ej. DigiDollar `0x00800000`). |
+| mining.configure | Ya no se anuncian como rolables los bits que el template ya tiene fijos. |
+| Rebroadcast | Un template sin cambios ya no se refresca cada segundo ni se reenvía con `clean_jobs=true`. |
+| Coinbase | Se incluyen las salidas obligatorias de XEC (MinerFund, StakingRewards, descontadas del reward) y el oracle commitment de DigiDollar (DGB); longitudes varint acotadas. |
+| SV2 | Un act3 fragmentado ya no se confunde con "sin act3" (causa del loop de reconexión); las shares se validan contra la dificultad del job referenciado, no la actual del canal. |
+| Sesión | La escritura tiene presupuesto: un peer que no lee no puede colgar el broadcast ni el shutdown. |
+| Menores | Estado de bloque huérfano `orphaned` (como el Go), API sin doble construcción del array de bloques, 6º parámetro opcional de `mining.submit` tolerante, `coinbase_script_hex` de hasta 256 B soportado. |
+
+Gates de la pasada: `make` OK sin warnings, `make test` OK, `make test-asan` OK,
+`make tsan` sin reports, `make fuzz` 100 000 sin crashes, `make bench`
+~148 806 shares/s (~6.72 µs/share). Cada regresión nueva se corrió también
+contra el código previo (stash temporal) y falla ahí.

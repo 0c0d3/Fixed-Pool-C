@@ -141,6 +141,11 @@ static void peer_ip(int fd, char *out, size_t cap)
 static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
                              const char *b, size_t blen)
 {
+    /* A peer that stops reading must not pin this writer (the job broadcaster
+     * calls it for every session) or the shutdown path forever. */
+    const time_t stall_limit = 30;
+    time_t last_progress = time(NULL);
+
     if (s->fd < 0) {
         return 0; /* fuzz / mock: discard */
     }
@@ -156,7 +161,8 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
                                          lens[p] - done);
                 if (n == -2) {
                     struct pollfd pfd = {.fd = s->fd, .events = POLLOUT};
-                    if (poll(&pfd, 1, 5000) <= 0) {
+                    if (poll(&pfd, 1, 5000) <= 0 ||
+                        time(NULL) - last_progress > stall_limit) {
                         atomic_store(&s->closing, 1);
                         pthread_mutex_unlock(&s->write_lock);
                         return -1;
@@ -169,6 +175,7 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
                     return -1;
                 }
                 done += (size_t)n;
+                last_progress = time(NULL);
             }
         }
     } else {
@@ -191,7 +198,8 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
                 }
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     struct pollfd pfd = {.fd = s->fd, .events = POLLOUT};
-                    if (poll(&pfd, 1, 5000) <= 0) {
+                    if (poll(&pfd, 1, 5000) <= 0 ||
+                        time(NULL) - last_progress > stall_limit) {
                         atomic_store(&s->closing, 1);
                         pthread_mutex_unlock(&s->write_lock);
                         return -1;
@@ -208,6 +216,7 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
                 return -1;
             }
             done += (size_t)n;
+            last_progress = time(NULL);
             {
                 size_t adv = (size_t)n;
                 for (int k = 0; k < 2 && adv > 0; k++) {
@@ -823,7 +832,9 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
         send_error(s, id, -32602, "Invalid params");
         return;
     }
-    for (size_t i = 0; i < json_object_array_length(params); i++) {
+    /* The five mandatory fields must be strings; the optional version_bits
+     * (6th) is ignored when it is not a string, like the Go pool. */
+    for (size_t i = 0; i < 5; i++) {
         json_object *v = json_object_array_get_idx(params, i);
         if (v == NULL || !json_object_is_type(v, json_type_string)) {
             send_error(s, id, -32602, "Invalid params");
@@ -836,7 +847,10 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
     ntime = json_object_get_string(json_object_array_get_idx(params, 3));
     nonce = json_object_get_string(json_object_array_get_idx(params, 4));
     if (json_object_array_length(params) == 6) {
-        vbits = json_object_get_string(json_object_array_get_idx(params, 5));
+        json_object *v = json_object_array_get_idx(params, 5);
+        if (v != NULL && json_object_is_type(v, json_type_string)) {
+            vbits = json_object_get_string(v);
+        }
     }
 
     if (strcmp(worker, my_worker) != 0) {
@@ -977,7 +991,7 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
             if (submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE) {
                 status = "submitted";
             } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
-                status = "orphan";
+                status = "orphaned";
             }
             record_block(s->pool, &j, &r,
                          submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE,
@@ -1039,11 +1053,18 @@ static void handle_configure(struct sp_session *s, json_object *id, json_object 
     if (wants_vr && s->pool->coin->version_rolling) {
         char mask[9];
         uint32_t effective = s->pool->coin->version_mask;
+        struct sp_job base;
         if (have_request) {
             effective &= requested;
         }
-        if (effective == 0) {
-            effective = s->pool->coin->version_mask;
+        /* Never advertise a bit the daemon already fixed in the template
+         * version (DigiByte v9.26.3 sets 0x00800000, inside the BIP320 mask).
+         * A miner rolling such a bit either drops a consensus-required bit or
+         * corrupts its ASICBoost work space. The Go reference does mask &^=
+         * baseVersion for the same reason. No fallback: an empty mask means
+         * "nothing is free to roll", which is the honest answer. */
+        if (sp_job_manager_snapshot(&s->pool->job, &base) == 0) {
+            effective &= ~base.version;
         }
         s->version_rolling = 1;
         s->version_mask = effective;
@@ -1788,6 +1809,7 @@ void sp_pool_destroy(struct sp_pool *pool)
         pool->tls_ctx = NULL;
     }
     OPENSSL_cleanse(pool->rpc.password, sizeof(pool->rpc.password));
+    sp_sv2_keys_wipe(&pool->sv2_keys);
     sp_job_manager_destroy(&pool->job);
     pthread_mutex_destroy(&pool->dups_lock);
     pthread_mutex_destroy(&pool->node_info_lock);
@@ -1817,7 +1839,10 @@ int sp_pool_refresh_job(struct sp_pool *pool)
         SP_LOGW(pool->log, "job refresh failed coin=%s: %s", pool->coin->symbol, err);
         return -1;
     }
-    sp_pool_broadcast_job(pool, 1);
+    /* Only a changed job invalidates the miners' in-flight work. The periodic
+     * rebroadcast of an unchanged template must not send clean_jobs=true:
+     * miners would drop work they are still hashing on every interval. */
+    sp_pool_broadcast_job(pool, rc == 0);
     return 0;
 }
 

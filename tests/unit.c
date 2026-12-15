@@ -797,6 +797,48 @@ static void test_share_validation(void)
     free(cfg);
 }
 
+static void test_version_rolling(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    struct sp_job_manager jm;
+    struct sp_job job;
+    struct sp_target share_target;
+    struct sp_share_result r;
+    const uint8_t en1[4] = {0xde, 0xad, 0xbe, 0xef};
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    sp_config_test_defaults(cfg);
+    CHECK(sp_job_manager_init(&jm, &cfg->coins[0], NULL) == 0);
+    CHECK(sp_job_manager_load_static(&jm) == 0);
+    CHECK(sp_job_manager_snapshot(&jm, &job) == 0);
+    /* Daemon-set bit 0x00800000 lives INSIDE the BIP320 mask (DigiByte). */
+    job.version = 0x20800202u;
+    /* Very easy target so the hash always passes; this test is about the
+     * version field, not about mining luck. */
+    CHECK(sp_difficulty_to_target(1e-12, &share_target) == 0);
+
+    /* No version bits: the template version (including the daemon bit) is
+     * preserved. A clear-then-set formula would strip 0x00800000 here. */
+    CHECK(sp_share_validate(&job, &share_target, en1, sizeof(en1), job.id,
+                            "0011223344556677", "65b00000", "00000000", NULL, 8, 1,
+                            0x1fffe000u, &r) == 0);
+    CHECK(r.version == 0x20800202u);
+
+    /* Rolled bits are ORed onto the base version, like the Go pool and the
+     * miners do (never replacing the masked region). */
+    CHECK(sp_share_validate(&job, &share_target, en1, sizeof(en1), job.id,
+                            "0011223344556677", "65b00000", "00000000", "02768000",
+                            8, 1, 0x1fffe000u, &r) == 0);
+    CHECK(r.version == (0x20800202u | 0x02768000u));
+    CHECK(r.header[0] == (uint8_t)(r.version & 0xff));
+
+    sp_job_manager_destroy(&jm);
+    free(cfg);
+}
+
 static void test_submitblock_result(void)
 {
     /* BIP22: null means the block became the tip. The string results are
@@ -832,6 +874,7 @@ int main(void)
     test_config();
     test_config_db_compat();
     test_share_validation();
+    test_version_rolling();
     test_submitblock_result();
 
     if (failures != 0) {

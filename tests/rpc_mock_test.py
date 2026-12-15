@@ -30,14 +30,26 @@ PREV_DISPLAY = "0000000000000000000000000000000000000000000000000000000000000002
 # Deliberately large template tx: the assembled block (and therefore the
 # submitblock JSON request) no longer fits in 64 KiB. Regression for large
 # blocks being impossible to submit.
-TX_DATA = "01000000" + "ab" * 40000
-VERSION = 0x20000000
+TX_DATAS = [
+    "01000000" + "ab" * 40000,
+    "01000000" + "cd" * 120,
+    "01000000" + "ef" * 60,
+]
+# DigiByte-like header version: the daemon sets 0x00800000 (DigiDollar BIP9
+# signal), a bit INSIDE the BIP320 mask 0x1fffe000.
+VERSION = 0x20800202
 NBITS = 0x207fffff
 NTIME = 0x6553f100
 HEIGHT = 1234
 COINBASE_VALUE = 5000000000
 COINBASE_SCRIPT = "76a914" + "11" * 20 + "88ac"
 WITNESS = "6a24aa21a9ed" + "ab" * 32
+ORACLE = "6a0b" + "ee" * 11
+MF_ADDR = "ecash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhd4"
+MF_SCRIPT = "76a914" + "000102030405060708090a0b0c0d0e0f10111213" + "88ac"
+MF_VALUE = 1000000
+SR_SCRIPT = "a914" + "33" * 20 + "87"
+SR_VALUE = 2000000
 EN2 = "0011223344556677"
 
 
@@ -54,7 +66,18 @@ def sha256d(data):
     return hashlib.sha256(hashlib.sha256(data).digest()).digest()
 
 
-TXID_DISPLAY = sha256d(bytes.fromhex(TX_DATA))[::-1].hex()
+TX_HASHES = [sha256d(bytes.fromhex(t)) for t in TX_DATAS]
+TX_DISPLAY = [h[::-1].hex() for h in TX_HASHES]
+
+
+def full_merkle_root(hashes):
+    """Standard Bitcoin merkle root over an explicit leaf list."""
+    level = [bytes(h) for h in hashes]
+    while len(level) > 1:
+        if len(level) % 2:
+            level.append(level[-1])
+        level = [sha256d(level[i] + level[i + 1]) for i in range(0, len(level), 2)]
+    return level[0] if level else b""
 
 
 class MockNode(BaseHTTPRequestHandler):
@@ -90,16 +113,42 @@ class MockNode(BaseHTTPRequestHandler):
         method = req.get("method")
         result = None
         if method == "getblocktemplate":
-            result = {
-                "version": VERSION,
-                "previousblockhash": PREV_DISPLAY,
-                "transactions": [{"data": TX_DATA, "txid": TXID_DISPLAY}],
-                "coinbasevalue": COINBASE_VALUE,
-                "bits": f"{NBITS:08x}",
-                "curtime": NTIME,
-                "height": HEIGHT,
-                "default_witness_commitment": WITNESS,
-            }
+            rules = []
+            if req.get("params"):
+                rules = req["params"][0].get("rules", [])
+            if "digidollar-oracle" in rules:
+                # DigiByte: segwit witness commitment + DigiDollar oracle output.
+                result = {
+                    "version": VERSION,
+                    "previousblockhash": PREV_DISPLAY,
+                    "transactions": [
+                        {"data": t, "txid": d} for t, d in zip(TX_DATAS, TX_DISPLAY)
+                    ],
+                    "coinbasevalue": COINBASE_VALUE,
+                    "bits": f"{NBITS:08x}",
+                    "curtime": NTIME,
+                    "height": HEIGHT,
+                    "default_witness_commitment": WITNESS,
+                    "default_oracle_commitment": ORACLE,
+                }
+            else:
+                # eCash: mandatory MinerFund / StakingRewards coinbase outputs.
+                result = {
+                    "version": 0x20000000,
+                    "previousblockhash": PREV_DISPLAY,
+                    "transactions": [{"data": TX_DATAS[0], "txid": TX_DISPLAY[0]}],
+                    "coinbasevalue": COINBASE_VALUE,
+                    "bits": f"{NBITS:08x}",
+                    "curtime": NTIME,
+                    "height": HEIGHT,
+                    "coinbasetxn": {
+                        "minerfund": {"addresses": [MF_ADDR], "minimumvalue": MF_VALUE},
+                        "stakingrewards": {
+                            "payoutscript": {"hex": SR_SCRIPT},
+                            "minimumvalue": SR_VALUE,
+                        },
+                    },
+                }
         elif method == "submitblock":
             submitted_blocks.append(req["params"][0])
             # First block: a competing block already won this height, so the
@@ -144,7 +193,7 @@ database:
   enabled: false
 coins:
   - symbol: DGB
-    pool_id: xec_rpc
+    pool_id: dgb_mock
     enabled: true
     address: ""
     coinbase_text: "Spiral Pool"
@@ -160,6 +209,7 @@ coins:
       version_rolling:
         enabled: true
         mask: 536862720
+      job_rebroadcast: 2s
     nodes:
       - id: mock
         host: 127.0.0.1
@@ -205,6 +255,48 @@ class Client:
         raise TimeoutError
 
 
+def read_varint(data, pos):
+    first = data[pos]
+    if first < 0xFD:
+        return first, pos + 1
+    if first == 0xFD:
+        return struct.unpack("<H", data[pos + 1:pos + 3])[0], pos + 3
+    if first == 0xFE:
+        return struct.unpack("<I", data[pos + 1:pos + 5])[0], pos + 5
+    return struct.unpack("<Q", data[pos + 1:pos + 9])[0], pos + 9
+
+
+def parse_coinbase_outputs(coinbase):
+    """Return [(value, script), ...] and the offset after the outputs."""
+    pos = 4
+    n_in = coinbase[pos]
+    pos += 1
+    for _ in range(n_in):
+        pos += 36
+        sl = coinbase[pos]
+        pos += 1 + sl + 4
+    n_out = coinbase[pos]
+    pos += 1
+    outs = []
+    for _ in range(n_out):
+        val = struct.unpack("<Q", coinbase[pos:pos + 8])[0]
+        pos += 8
+        sl, pos = read_varint(coinbase, pos)
+        outs.append((val, coinbase[pos:pos + sl]))
+        pos += sl
+    return outs, pos
+
+
+def mine_header(version_val, prev, merkle, ntime, nbits, net_target):
+    for n in range(2000000):
+        hdr = (struct.pack("<I", version_val) + prev + merkle +
+               struct.pack("<I", ntime) + struct.pack("<I", nbits) +
+               struct.pack("<I", n))
+        if int.from_bytes(sha256d(hdr), "little") <= net_target:
+            return n, hdr
+    return None, None
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: rpc_mock_test.py <path-to-spiral-pool>", file=sys.stderr)
@@ -221,14 +313,36 @@ def main():
     cfg_path = os.path.join(workdir, "pool.yaml")
     log_path = os.path.join(workdir, "pool.log")
     port2 = free_port()
+    port3 = free_port()
+    # 256-byte payout script: the config accepts it and the coinbase output
+    # length must be a varint (SP-22).
+    long_script = "51" * 256
     coin2 = f"""  - symbol: XEC
+    pool_id: xec_valid
+    enabled: true
+    coinbase_script_hex: "{long_script}"
+    stratum:
+      port: {port2}
+      extranonce2_size: 8
+      difficulty:
+        initial: 0.000000001
+      connection:
+        maxConnections: 4
+    nodes:
+      - id: mock
+        host: 127.0.0.1
+        port: {rpc_port}
+        user: "{LONG_USER}"
+        password: "{LONG_PASS}"
+        priority: 0
+  - symbol: XEC
     pool_id: xec_overflow
     enabled: true
     address: ""
     coinbase_text: "{'x' * 122}"
     coinbase_script_hex: "{COINBASE_SCRIPT}"
     stratum:
-      port: {port2}
+      port: {port3}
       extranonce2_size: 8
       difficulty:
         initial: 0.000000001
@@ -274,31 +388,46 @@ def main():
         check(int(version, 16) == VERSION, "job version from GBT")
         check(int(nbits, 16) == NBITS, "job nbits from GBT")
         check(int(ntime, 16) == NTIME, "job ntime from GBT")
-        check(len(branches) == 1, "one merkle branch from GBT tx list")
-        check(branches[0] == sha256d(bytes.fromhex(TX_DATA)).hex(),
-              "merkle branch is internal-order txid")
+        check(len(branches) >= 1, "merkle branches from the GBT tx list")
+        check(branches[0] == TX_HASHES[0].hex(),
+              "first merkle branch is the internal-order txid")
 
         c.send({"id": 10, "method": "mining.configure",
                 "params": [["version-rolling"],
                            {"version-rolling.mask": "1fffe000"}]})
         conf = c.read_until(lambda m: m.get("id") == 10)
         mask = int(conf["result"]["version-rolling.mask"], 16)
-        check(conf["result"]["version-rolling"] is True and mask == 0x1FFFE000,
-              "version-rolling negotiated")
+        # 0x00800000 is set by the daemon (DigiDollar signal) and lies inside
+        # the configured mask: it must NOT be advertised as rollable.
+        check(conf["result"]["version-rolling"] is True and
+              mask == (0x1FFFE000 & ~VERSION),
+              "version-rolling negotiated without the daemon-fixed bits")
+        check((VERSION & mask) == 0,
+              "daemon version bits are outside the advertised mask")
         c.send({"id": 2, "method": "mining.authorize", "params": ["rpc.rig", "x"]})
         check(c.read_until(lambda m: m.get("id") == 2).get("result") is True,
               "authorize accepted")
 
         coinbase = (bytes.fromhex(coinb1) + bytes.fromhex(en1) + bytes.fromhex(EN2) +
                     bytes.fromhex(coinb2))
+        outs, _ = parse_coinbase_outputs(coinbase)
+        check(len(outs) == 3, "DGB coinbase: reward + witness + oracle")
+        check(outs[0][0] == COINBASE_VALUE, "DGB pool reward keeps coinbasevalue")
+        check(outs[1][1].hex() == WITNESS, "witness commitment output")
+        if len(outs) == 3:
+            check(outs[2][1].hex() == ORACLE,
+                  "DigiDollar oracle output copied verbatim, after the witness")
         merkle = sha256d(coinbase)
         for b in branches:
             merkle = sha256d(merkle + bytes.fromhex(b))
+        check(merkle == full_merkle_root([sha256d(coinbase)] + TX_HASHES),
+              "merkle branches reproduce the full transaction tree")
         prev = b"".join(bytes.fromhex(prevhash)[i:i + 4][::-1] for i in range(0, 32, 4))
         net_target = (NBITS & 0x7FFFFF) << (8 * ((NBITS >> 24) - 3))
 
         version_bits = 0x00002000
-        version_val = ((int(version, 16) & ~mask) | (version_bits & mask))
+        # Miners OR their bits onto the base version (they never clear it).
+        version_val = VERSION | (version_bits & mask)
 
         def mine_block(en2_hex):
             cb = (bytes.fromhex(coinb1) + bytes.fromhex(en1) +
@@ -306,13 +435,9 @@ def main():
             mk = sha256d(cb)
             for b in branches:
                 mk = sha256d(mk + bytes.fromhex(b))
-            for n in range(1000000):
-                hdr = (struct.pack("<I", version_val) + prev + mk +
-                       struct.pack("<I", int(ntime, 16)) +
-                       struct.pack("<I", int(nbits, 16)) + struct.pack("<I", n))
-                if int.from_bytes(sha256d(hdr), "little") <= net_target:
-                    return n, hdr.hex(), cb
-            return None, None, cb
+            n, hdr = mine_header(version_val, prev, mk, int(ntime, 16),
+                                 int(nbits, 16), net_target)
+            return n, hdr.hex() if hdr is not None else None, cb
 
         nonce, header_hex, _ = mine_block(EN2)
         check(nonce is not None, "mined a block-level share")
@@ -332,33 +457,13 @@ def main():
         if submitted_blocks:
             block = bytes.fromhex(submitted_blocks[0])
             check(block[:80].hex() == header_hex, "submitted header matches mined header")
-            check(block[80] == 2, "block tx count = coinbase + 1")
+            check(block[80] == 1 + len(TX_DATAS), "block tx count = coinbase + template txs")
             segwit_cb = (coinbase[:4] + b"\x00\x01" + coinbase[4:-4] +
                          b"\x01\x20" + b"\x00" * 32 + coinbase[-4:])
             check(block[81:81 + len(segwit_cb)] == segwit_cb,
                   "coinbase is SegWit serialized with the zero reserved value")
-            check(block[81 + len(segwit_cb):].hex() == TX_DATA,
-                  "block contains template tx")
-            # last coinbase output must be the template's witness commitment
-            pos = 4
-            n_in = coinbase[pos]
-            pos += 1
-            for _ in range(n_in):
-                pos += 36
-                sl = coinbase[pos]
-                pos += 1 + sl + 4
-            n_out = coinbase[pos]
-            pos += 1
-            last = b""
-            for _ in range(n_out):
-                pos += 8
-                sl = coinbase[pos]
-                pos += 1
-                last = coinbase[pos:pos + sl]
-                pos += sl
-            check(n_out == 2, "coinbase has reward + witness outputs")
-            check(last.hex() == WITNESS,
-                  "witness commitment is the last coinbase output")
+            check(block[81 + len(segwit_cb):].hex() == "".join(TX_DATAS),
+                  "block contains every template tx in order")
             weight = len(coinbase) * 3 + len(segwit_cb)
             check(weight == 4 * len(coinbase) + 36,
                   "coinbase weight matches the BIP141 formula")
@@ -385,8 +490,79 @@ def main():
                 check(bytes.fromhex(submitted_blocks[1])[:80].hex() == header_hex2,
                       "second submitted header matches mined header")
 
+        # Periodic rebroadcast: an unchanged template must keep the same job and
+        # must not be sent with clean_jobs=true (miners would drop in-flight
+        # work), and the poll must keep the job_rebroadcast cadence instead of
+        # firing every second once the job is older than the interval.
+        c.sock.settimeout(6)
+        clean_after = 0
+        notify_count = 0
+        end = time.time() + 5
+        while time.time() < end:
+            try:
+                m = c.read()
+            except (TimeoutError, EOFError):
+                break
+            if m.get("method") == "mining.notify":
+                notify_count += 1
+                if m["params"][8]:
+                    clean_after += 1
+        c.sock.settimeout(10)
+        check(clean_after == 0, "periodic rebroadcast does not send clean_jobs")
+        check(notify_count <= 3,
+              f"rebroadcast keeps the job_rebroadcast cadence (notifies in 5s: {notify_count})")
+
+        # ---- eCash: mandatory MinerFund / StakingRewards coinbase outputs ----
+        cx = Client(port2)
+        cx.send({"id": 1, "method": "mining.subscribe", "params": ["xec-test/1.0"]})
+        subx = cx.read_until(lambda m: m.get("id") == 1)
+        en1x = subx["result"][1]
+        cx.read_until(lambda m: m.get("method") == "mining.set_difficulty")
+        notifyx = cx.read_until(lambda m: m.get("method") == "mining.notify")
+        px = notifyx["params"]
+        jobx, prevhashx, coinb1x, coinb2x, branchesx, versionx, nbitsx, ntimex = px[:8]
+        check(int(versionx, 16) == 0x20000000, "XEC job version from GBT")
+        coinbasex = (bytes.fromhex(coinb1x) + bytes.fromhex(en1x) +
+                     bytes.fromhex(EN2) + bytes.fromhex(coinb2x))
+        outsx, _ = parse_coinbase_outputs(coinbasex)
+        check(len(outsx) == 3, "XEC coinbase has pool + MinerFund + StakingRewards")
+        check([o[0] for o in outsx] ==
+              [COINBASE_VALUE - MF_VALUE - SR_VALUE, MF_VALUE, SR_VALUE],
+              "XEC outputs deduct the mandatory amounts from the pool reward")
+        check(outsx[1][1].hex() == MF_SCRIPT, "XEC MinerFund script from its address")
+        check(outsx[2][1].hex() == SR_SCRIPT, "XEC StakingRewards script verbatim")
+        check(outsx[0][1] == bytes.fromhex(long_script),
+              "XEC pool payout keeps a 256-byte script (varint length)")
+        check(coinbasex[4:6] != b"\x00\x01", "XEC coinbase is legacy (no witness)")
+        cx.send({"id": 2, "method": "mining.authorize", "params": ["xec.rig", "x"]})
+        check(cx.read_until(lambda m: m.get("id") == 2).get("result") is True,
+              "XEC authorize accepted")
+        mkx = sha256d(coinbasex)
+        for b in branchesx:
+            mkx = sha256d(mkx + bytes.fromhex(b))
+        prevx = b"".join(bytes.fromhex(prevhashx)[i:i + 4][::-1] for i in range(0, 32, 4))
+        noncex, hdrx = mine_header(int(versionx, 16), prevx, mkx, int(ntimex, 16),
+                                  int(nbitsx, 16), net_target)
+        check(noncex is not None, "mined an XEC block-level share")
+        if noncex is not None:
+            cx.send({"id": 3, "method": "mining.submit",
+                     "params": ["xec.rig", jobx, EN2, ntimex, f"{noncex:08x}"]})
+            res = cx.read_until(lambda m: m.get("id") == 3)
+            check(res.get("result") is True, "XEC share accepted")
+            deadline = time.time() + 10
+            while len(submitted_blocks) < 3 and time.time() < deadline:
+                time.sleep(0.1)
+            check(len(submitted_blocks) == 3, "XEC submitblock called")
+            if len(submitted_blocks) == 3:
+                bx = bytes.fromhex(submitted_blocks[2])
+                check(bx[:80] == hdrx, "XEC submitted header matches mined header")
+                check(bx[80] == 2, "XEC block tx count = coinbase + 1")
+                check(bx[81:81 + len(coinbasex)] == coinbasex,
+                      "XEC block carries the legacy coinbase (no witness)")
+        cx.sock.close()
+
         import urllib.request
-        with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/api/pools/xec_rpc/stats",
+        with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/api/pools/xec_valid/stats",
                                     timeout=5) as resp:
             stats = json.loads(resp.read())
         check(stats["acceptedShares"] >= 1, "API shows accepted share")

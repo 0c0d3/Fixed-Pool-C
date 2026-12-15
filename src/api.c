@@ -244,7 +244,7 @@ static const char *classified_block_status(struct sp_pool *pool,
     node_hash = json_object_get_string(res);
     snprintf(out, sizeof(out), "%s",
              (node_hash != NULL && strcasecmp(node_hash, hash) == 0) ? "confirmed"
-                                                                    : "orphan");
+                                                                    : "orphaned");
     json_object_put(res);
     return out;
 }
@@ -428,9 +428,13 @@ static json_object *panel_pool_json(struct sp_pool *pool)
                            json_object_new_int64((int64_t)orphaned));
     json_object_object_add(o, "pending", json_object_new_int64((int64_t)pending));
     json_object_object_add(o, "lastblock", json_object_new_int64((int64_t)lastblock));
-    json_object_object_add(o, "blocks", blocks != NULL ? blocks
-                                                       : json_object_new_array());
-    json_object_object_add(o, "found_blocks", blocks_array_json(pool));
+    if (blocks == NULL) {
+        blocks = json_object_new_array();
+    }
+    if (blocks != NULL) {
+        json_object_object_add(o, "blocks", json_object_get(blocks));
+        json_object_object_add(o, "found_blocks", blocks);
+    }
     return o;
 }
 
@@ -543,8 +547,13 @@ static json_object *panel_users_json(struct sp_api *api)
     }
     json_object_object_add(root, "pool", panel_pool_json(pool));
     json_object_object_add(root, "workers", arr);
-    json_object_object_add(root, "blocks", blocks_array_json(pool));
-    json_object_object_add(root, "found_blocks", blocks_array_json(pool));
+    {
+        json_object *blocks = blocks_array_json(pool);
+        if (blocks != NULL) {
+            json_object_object_add(root, "blocks", json_object_get(blocks));
+            json_object_object_add(root, "found_blocks", blocks);
+        }
+    }
     return root;
 }
 

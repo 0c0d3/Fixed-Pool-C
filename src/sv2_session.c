@@ -654,9 +654,21 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
     format_u32_hex(nonce, nonce_hex);
     format_u32_hex(bits, vbits_hex);
 
-    rc = sp_share_validate(&j, &ch->target, ch->prefix, SP_SV2_EN1_SIZE, j.id, en2_hex,
-                           ntime_hex, nonce_hex, vbits_hex, en2_len,
-                           ref->version_rolling, mask, &r);
+    rc = -1;
+    memset(&r, 0, sizeof(r));
+    {
+        /* Validate against the difficulty that was in effect when THIS job
+         * was sent, not the channel's current one: after a vardiff retarget,
+         * shares already in flight for the previous job must still be
+         * accepted at the difficulty the miner was working with (the Go
+         * pool does the same per job). */
+        struct sp_target share_target;
+        if (sp_difficulty_to_target(ref->difficulty, &share_target) == 0) {
+            rc = sp_share_validate(&j, &share_target, ch->prefix, SP_SV2_EN1_SIZE,
+                                   j.id, en2_hex, ntime_hex, nonce_hex, vbits_hex,
+                                   en2_len, ref->version_rolling, mask, &r);
+        }
+    }
     if (rc != 0) {
         ch->rejected++;
         __atomic_add_fetch(&s->pool->rejected, 1, __ATOMIC_RELAXED);
@@ -769,7 +781,7 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
             if (submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE) {
                 status = "submitted";
             } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
-                status = "orphan";
+                status = "orphaned";
             }
             sp_pool_note_block(s->pool, j.height, hash_hex, ch->miner_address,
                                j.network_difficulty,

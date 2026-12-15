@@ -149,3 +149,58 @@ make fuzz       # exit 0 (100000 iterations, 0 crashes)
 Logs: `evidence/bughunt-2026-12-15/{make,test,test-asan,tsan,fuzz}.log`.
 Targeted regression runs: `rpc_mock_test.py`, `rpc_error_test.py`, `sv2_test.py`
 (all 0 failures).
+
+# Deep audit pass 2 - production paths (2026-12-15)
+
+Base: `5f9fb73` (the deployed 8514a4c source plus a docs commit). Every module
+under `src/` was read line by line and compared against the Go reference where
+a semantic question existed. Priority order: block assembly/submission, share
+validation V1/SV2, concurrency, job manager, SV2, DB, parsers, memory safety.
+
+| ID | Sev | Estado | Hallazgo | Evidencia |
+|---|---|---|---|---|
+| SP-11 | ALTA | **FIXED** | Version rolling applied the BIP320 mask with clear-then-set. Miners only OR their bits onto the base version and DigiByte sets `0x00800000` *inside* the mask, so the pool hashed a different header than the miner (rolled shares rejected, found block with an invalid version). The Go reference documents the same incident and uses OR. `src/share.c` now does `job->version \| (bits & mask)`. | `tests/unit.c` `test_version_rolling` (base `0x20800202`, bits `0x02768000`, no-bits case) + `rpc_mock_test.py` mining with the OR formula against a template version carrying `0x00800000`. |
+| SP-12 | MEDIA | **FIXED** | `mining.configure` advertised daemon-fixed version bits as rollable (`mask` was not cleared against the current template version). `src/stratum.c` now does `mask &= ~job.version`, like the Go's `mask &^= baseVersion`, and no longer falls back to the full mask when the intersection is empty. | `rpc_mock_test.py`: template version `0x20800202`, miner requests `1fffe000`, pool answers `0x1f7fe000`. |
+| SP-13 | MEDIA | **FIXED** | After a job was older than `job_rebroadcast`, the main loop refreshed **every second** (the unchanged template never advanced `created`) and every refresh was broadcast with `clean_jobs=true`, dropping miners' in-flight work each time. `src/job.c` advances `created` on an unchanged template; `src/stratum.c` broadcasts `clean` only when the job actually changed. | `rpc_mock_test.py` (`job_rebroadcast: 2s`): no clean notify after the initial one and <= 3 notifies in 5 s (was 5). |
+| SP-14 | ALTA | **FIXED** | XEC blocks were built without the mandatory MinerFund/StakingRewards coinbase outputs from `coinbasetxn` and paid the full `coinbasevalue` to the pool, so a found XEC block would be rejected by consensus. `src/job.c` now includes both outputs, deducts their `minimumvalue` from the pool reward and writes bounded varint lengths. | `rpc_mock_test.py` XEC session: outputs `[value-mf-sr, mf, sr]`, scripts decoded from the cashaddr / template hex, legacy coinbase submitted. |
+| SP-15 | ALTA | **FIXED** | DGB templates may carry `default_oracle_commitment` (DigiDollar); the Go copies it verbatim as a zero-value coinbase output or the block is rejected. It was ignored. `src/job.c` appends it after the witness commitment, still with a zero value. | `rpc_mock_test.py` DGB session: third output equals the template script and the witness commitment stays in place. |
+| SP-16 | MEDIA | **FIXED** | The optional Noise act3 probe stopped as soon as 48 bytes were buffered. A fragmented 80-byte act3 (64-byte ElligatorSwift static + tag) was then judged "absent", the leftover bytes were fed to the frame reader and the connection died - the Braiins reconnect loop. `src/sv2_noise.c` now accumulates up to 80 bytes (bounded to 1 s) before deciding. | `tests/sv2_interop_local_test.py` new case: act3 through a proxy that re-chunks client->server data at 48 bytes with 150 ms gaps (fails on the old code, passes now). |
+| SP-17 | MEDIA | **FIXED** | `session_raw_write` retried `EAGAIN` forever: one miner that stopped reading could pin the job broadcaster (and shutdown) indefinitely. `src/stratum.c` now gives up after 30 s without write progress, marks the session closing and drops it. | Code review; the socket already had `SO_SNDTIMEO=10s`, the loop had no budget. |
+| SP-18 | MEDIA | **FIXED** | SV2 shares were validated against the channel's *current* target. After a vardiff retarget, shares already in flight for the previous job were rejected. `src/sv2_session.c` now validates against the difficulty stored with the referenced job, as the Go does (`share.Difficulty = job.difficulty`). | Code review against `internal/stratum/v2/server.go` (`newShare`) and `internal/shares/validator_v2.go`. |
+| SP-19 | BAJA | **FIXED** | A block that lost the height race was written to the DB as `orphan`; the Go schema/panel uses `orphaned`. `src/stratum.c`, `src/sv2_session.c` and the API classification now use `orphaned`. | `make test` (API contract) + Go `pool.go` status strings. |
+| SP-20 | BAJA | **FIXED** | `/api/stats`, `/api/pool` and `/api/users` built the blocks array two (or four) times per request, each run doing a DB query plus one `getblockhash` RPC per pending row. `src/api.c` reuses one array with a refcount. | `tests/api_contract_test.py` + review. |
+| SP-21 | BAJA | **FIXED** | The optional 6th `mining.submit` param (`version_bits`) was required to be a string; a miner sending `null` got `-32602`. `src/stratum.c` now ignores a non-string 6th param like the Go. | `make test` (V1 client tests). |
+| SP-22 | BAJA | **FIXED** | Config accepts `coinbase_script_hex` up to 256 bytes, but the job used a 64-byte buffer (job build failed) and a 1-byte output script length. `src/job.c` uses `SP_MAX_ADDR` and varint lengths. | `rpc_mock_test.py`: XEC pool configured with a 256-byte payout script; the parsed coinbase output keeps all 256 bytes (multi-byte varint length). |
+
+## Residual risks after pass 2
+
+- SV2 hardcodes the extranonce layout `extranonce1=4 + extranonce2=8` (like the Go
+  reference). A config with `extranonce2_size != 8` would break SV2 (V1 still
+  works); production uses 8.
+- V1 requires `ntime >= job.ntime` (the Go allows -7200 s); the worker name in
+  `mining.submit` must match the authorized one (the Go ignores it).
+- A block whose job is replaced between validation and `submitblock` is dropped
+  as stale. Fixing it properly needs job history with the template transactions
+  (the Go keeps a job history and a block WAL).
+- The duplicate ring holds 4096 hashes (a replay window of seconds at high
+  share rates).
+- A slow-reading peer can still stall a broadcast for up to 30 s (bounded now).
+- Exact-4 MiB config files are still rejected; `sslmode` and the RPC TLS
+  defaults are unchanged.
+
+## Verification of pass 2
+
+Logs in `/tmp/opencode/` during the run; the commands are the Makefile gates:
+
+```bash
+make            # exit 0, no warnings
+make test       # exit 0, 0 failures (unit, V1, RPC mock, multiport, TLS, API, SV2, SV2 interop, DB)
+make test-asan  # exit 0, no ASan/UBSan/LSan reports
+make tsan       # exit 0, no ThreadSanitizer reports
+make fuzz       # exit 0, 100000 iterations, 0 crashes
+make bench      # see RESULT.md
+```
+
+Every new targeted regression (version-rolling mask/OR, periodic rebroadcast,
+fragmented act3) was also run against the pre-fix sources (temporary `git
+stash` of the touched `src/` files): it fails there and passes with the fix.

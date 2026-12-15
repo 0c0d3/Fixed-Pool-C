@@ -1286,13 +1286,19 @@ int sp_sv2_noise_server(int fd, const struct sp_sv2_keys *keys,
             uint8_t peek[96];
             ssize_t avail = 0;
             int waited = 0;
-            while (waited < 2000) {
+            /* Accumulate up to a full 80-byte act3 (64-byte ElligatorSwift
+             * static + tag) before deciding. Stopping at 48 bytes made a
+             * fragmented 80-byte act3 look like "no act3": the leftover bytes
+             * were then fed to the frame reader and the connection died.
+             * Bounded to 1 s so a 2-message peer with a short first frame is
+             * not delayed more than that. */
+            for (;;) {
                 avail = recv(fd, peek, sizeof(peek), MSG_PEEK | MSG_DONTWAIT);
-                if (avail <= 0 || avail >= 48) {
+                if (avail <= 0 || avail >= 80 || waited >= 1000) {
                     break;
                 }
-                usleep(50000);
-                waited += 50;
+                usleep(20000);
+                waited += 20;
             }
             out->act3_avail = avail > 0 ? (size_t)avail : 0;
             static const size_t lens[2] = {80, 48};
