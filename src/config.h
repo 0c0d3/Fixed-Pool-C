@@ -95,6 +95,13 @@ struct sp_db_config {
     char sslrootcert[SP_MAX_PATH];
     int statement_timeout_ms;
     int max_connections;
+    /* Async batched write path (C extension; Spiral's Go pool writes
+     * synchronously). `async` defaults to 1; the three sizing knobs are
+     * clamped by sp_db_open when left at 0. */
+    int async;
+    int queue_size;
+    int batch_size;
+    int batch_ms;
 };
 
 struct sp_global {

@@ -656,6 +656,10 @@ void sp_config_init(struct sp_config *cfg)
     cfg->db.enabled = 0;
     cfg->db.port = 5432;
     cfg->db.max_connections = 4;
+    cfg->db.async = 1;
+    cfg->db.queue_size = 1024;
+    cfg->db.batch_size = 128;
+    cfg->db.batch_ms = 20;
     /* Spiral's Go default (ConnectionString): "require", not "verify-full". */
     snprintf(cfg->db.sslmode, sizeof(cfg->db.sslmode), "require");
     cfg->db.statement_timeout_ms = 5000;
@@ -804,6 +808,22 @@ static int parse_database(const struct yaml_node *root, struct sp_config *cfg,
         return -1;
     }
     cfg->db.max_connections = (int)v;
+    /* C extensions for the async writer; absent keys keep the defaults. */
+    if (get_bool_opt(d, "async", 0, &cfg->db.async, c) != 0) {
+        return -1;
+    }
+    if (get_int_opt(d, "queueSize", 16, 1048576, cfg->db.queue_size, &v, c) != 0) {
+        return -1;
+    }
+    cfg->db.queue_size = (int)v;
+    if (get_int_opt(d, "batchSize", 1, 1000, cfg->db.batch_size, &v, c) != 0) {
+        return -1;
+    }
+    cfg->db.batch_size = (int)v;
+    if (get_int_opt(d, "batchMs", 1, 1000, cfg->db.batch_ms, &v, c) != 0) {
+        return -1;
+    }
+    cfg->db.batch_ms = (int)v;
     /* Spiral's config uses `sslMode`; `sslmode` is the legacy C spelling and
      * `sslMode` wins when both are present. */
     if (get_str_alias(d, sslmode_keys, sizeof(sslmode_keys) / sizeof(sslmode_keys[0]),
@@ -1333,6 +1353,12 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
         }
         if (cfg->db.statement_timeout_ms < 100 || cfg->db.statement_timeout_ms > 3600000) {
             snprintf(err, errcap, "database statement timeout out of range");
+            return -1;
+        }
+        if (cfg->db.queue_size < 16 || cfg->db.queue_size > 1048576 ||
+            cfg->db.batch_size < 1 || cfg->db.batch_size > 1000 ||
+            cfg->db.batch_ms < 1 || cfg->db.batch_ms > 1000) {
+            snprintf(err, errcap, "database async queue/batch settings out of range");
             return -1;
         }
     }

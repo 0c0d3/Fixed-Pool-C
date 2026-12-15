@@ -17,6 +17,16 @@ fi
 
 ROOT=$(mktemp -d /tmp/opencode/sp-pg-XXXXXX)
 PORT=$((15432 + ($$ % 500)))
+run_db() {
+    # DBTEST_WRAP is word-split on purpose: make tsan passes
+    # "setarch $(uname -m) -R" to disable ASLR for ThreadSanitizer.
+    if [ -n "${DBTEST_WRAP:-}" ]; then
+        # shellcheck disable=SC2086
+        $DBTEST_WRAP "$@"
+    else
+        "$@"
+    fi
+}
 cleanup() {
     "$PGBIN/pg_ctl" -D "$ROOT/data" -m immediate stop >/dev/null 2>&1 || true
     rm -rf "$ROOT"
@@ -59,6 +69,7 @@ CREATE TABLE shares_xec_test (
     coin                VARCHAR(10) NOT NULL DEFAULT 'XEC',
     created             TIMESTAMP NOT NULL DEFAULT NOW()
 );
+CREATE TABLE shares_xec2_test (LIKE shares_xec_test INCLUDING ALL);
 CREATE TABLE blocks_xec_test (
     id                          BIGSERIAL PRIMARY KEY,
     poolid                      VARCHAR(64) NOT NULL,
@@ -99,13 +110,20 @@ CREATE TABLE poolstats (
 );
 SQL
 
-"$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable
+run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 0 2
 
 # Second run over the Unix socket (host is a directory path; libpq is native).
-"$DBTEST" "$ROOT" "$PORT" sp_test spiral_test disable
+run_db "$DBTEST" "$ROOT" "$PORT" sp_test spiral_test disable 0 2
+
+# Throughput comparison: one synchronous INSERT per share vs the batched
+# async writer. Both runs persist the same number of shares.
+run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 0 1000
+run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 1 1000
 
 SHARES=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(*) FROM shares_xec_test")
+SHARES2=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+    "SELECT count(*) FROM shares_xec2_test")
 BLOCKS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(*) FROM blocks_xec_test")
 MINERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
@@ -115,9 +133,12 @@ STATS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
 WORKERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(DISTINCT worker) FROM shares_xec_test")
 
-if [ "$SHARES" != "4" ] || [ "$BLOCKS" != "2" ] || [ "$MINERS" != "1" ] || \
-   [ "$STATS" != "2" ] || [ "$WORKERS" != "2" ]; then
-    echo "FAIL db test: rows shares=$SHARES blocks=$BLOCKS miners=$MINERS stats=$STATS workers=$WORKERS"
+# The async run leaves 50 shares queued on purpose: sp_db_close drains them,
+# so a mismatch here means the shutdown flush is broken. The async run also
+# splits shares between two pools to exercise per-pool batch grouping.
+if [ "$SHARES" != "1529" ] || [ "$SHARES2" != "525" ] || [ "$BLOCKS" != "4" ] || \
+   [ "$MINERS" != "1" ] || [ "$STATS" != "4" ] || [ "$WORKERS" != "2" ]; then
+    echo "FAIL db test: rows shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS stats=$STATS workers=$WORKERS"
     exit 1
 fi
-echo "db test: OK TCP+Unix socket (shares=$SHARES blocks=$BLOCKS miners=$MINERS poolstats=$STATS)"
+echo "db test: OK TCP+Unix socket+async (shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS poolstats=$STATS)"

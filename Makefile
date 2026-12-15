@@ -32,6 +32,7 @@ CORE_OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRCS))
 SAN_OBJS  := $(patsubst src/%.c,$(SANBUILD)/%.o,$(SRCS))
 SAN_CORE_OBJS := $(filter-out $(SANBUILD)/main.o,$(SAN_OBJS))
 TSAN_OBJS := $(patsubst src/%.c,$(TSANBUILD)/%.o,$(SRCS))
+TSAN_CORE_OBJS := $(filter-out $(TSANBUILD)/main.o,$(TSAN_OBJS))
 
 .PHONY: all test test-asan tsan fuzz bench clean
 
@@ -64,6 +65,18 @@ $(BUILD)/unit_tests: tests/unit.c $(CORE_OBJS)
 $(BUILD)/db_test: tests/db_test.c $(CORE_OBJS)
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
+$(BUILD)/dbq_test: tests/dbq_test.c $(BUILD)/dbq.o
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ -lpthread
+
+$(SANBUILD)/dbq_test: tests/dbq_test.c $(SANBUILD)/dbq.o
+	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) $(INC) -o $@ $^ -lpthread
+
+$(TSANBUILD)/dbq_test: tests/dbq_test.c $(TSANBUILD)/dbq.o
+	$(CC) $(STD) $(WARN) $(TSANFLAGS) $(DEFS) $(INC) -o $@ $^ -lpthread
+
+$(TSANBUILD)/db_test: tests/db_test.c $(TSAN_CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(TSANFLAGS) $(DEFS) $(INC) -o $@ $^ $(LIBS)
+
 $(BUILD)/db_test-asan: tests/db_test.c $(SAN_CORE_OBJS)
 	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) $(INC) -o $@ $^ $(LIBS)
 
@@ -76,8 +89,9 @@ $(BUILD)/sv2_client: tests/sv2_client.c $(BUILD)/crypto.o $(BUILD)/sv2_encoding.
 $(BUILD)/sv2_pubkey: tests/sv2_pubkey.c $(BUILD)/crypto.o $(BUILD)/sv2_noise.o
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey
+test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey
 	./$(BUILD)/unit_tests
+	./$(BUILD)/dbq_test
 	python3 tests/client_test.py ./$(BUILD)/spiral-pool
 	python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool
 	python3 tests/multiport_test.py ./$(BUILD)/spiral-pool
@@ -92,7 +106,9 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/db_test $(BUILD)/sv2_cli
 	python3 tests/final_prod_local_test.py
 	sh tests/db_test.sh ./$(BUILD)/db_test
 
-test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/db_test-asan $(BUILD)/sv2_client
+test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/db_test-asan $(SANBUILD)/dbq_test $(BUILD)/sv2_client
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		./$(SANBUILD)/dbq_test
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 		python3 tests/client_test.py ./$(BUILD)/spiral-pool-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
@@ -120,7 +136,11 @@ test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/db_test-asan $(BUILD)/sv2_client
 
 TSAN_RUN := $(if $(shell command -v setarch 2>/dev/null),setarch $(shell uname -m) -R,)
 
-tsan: $(BUILD)/spiral-pool-tsan $(BUILD)/sv2_client
+tsan: $(BUILD)/spiral-pool-tsan $(TSANBUILD)/dbq_test $(TSANBUILD)/db_test $(BUILD)/sv2_client
+	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
+		./$(TSANBUILD)/dbq_test
+	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" \
+		DBTEST_WRAP="$(TSAN_RUN)" sh tests/db_test.sh ./$(TSANBUILD)/db_test
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
 		python3 tests/tsan_stress.py ./$(BUILD)/spiral-pool-tsan
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \

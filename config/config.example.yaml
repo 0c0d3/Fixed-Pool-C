@@ -27,6 +27,14 @@ database:
   password: "CHANGE_ME"
   database: spiralstratum
   maxConnections: 4
+  # Async batched writer (C extension; the Go pool writes synchronously).
+  # Shares, miner and poolstats rows are queued and persisted in batches;
+  # found blocks are always written synchronously. A full queue drops with
+  # an explicit log/metric, it never blocks a mining session.
+  async: true
+  queueSize: 1024       # bounded queue (ops); ~1 KB of memory per slot
+  batchSize: 128        # max ops per INSERT/transaction
+  batchMs: 20           # max wait to fill a batch once the first op arrives
 
 coins:
   - symbol: XEC

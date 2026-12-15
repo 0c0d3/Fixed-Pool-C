@@ -9,12 +9,43 @@
 
 struct sp_db;
 
+/* Async write-path counters. All writes of a pool go through one bounded
+ * queue drained by one writer thread; `dropped` counts operations refused
+ * because the queue was full (they are logged, never silently lost) and
+ * `failed` counts operations the writer could not persist. */
+struct sp_db_metrics {
+    uint64_t enqueued;      /* operations accepted by the queue */
+    uint64_t written;       /* operations committed to PostgreSQL */
+    uint64_t dropped;       /* operations refused (queue full) */
+    uint64_t failed;        /* operations lost to a database error/abandon */
+    uint64_t batches;       /* transactions executed by the writer */
+    uint64_t shares_written;
+    uint64_t max_batch;     /* largest batch observed */
+    uint64_t last_batch;    /* operations in the last batch */
+    uint64_t pending;       /* queued + currently being written */
+    size_t queue_depth;
+    size_t queue_capacity;
+    double last_batch_ms;   /* duration of the last batch transaction */
+    double last_drain_ms;   /* duration of the last sp_db_flush */
+};
+
 int sp_db_open(struct sp_db **out, const struct sp_db_config *cfg,
                struct sp_logger *log, char *err, size_t errcap);
 void sp_db_close(struct sp_db *db);
 
+/* Wait until every operation enqueued before the call is persisted (or the
+ * drain deadline expires). Returns 0 when drained, -1 on timeout. Safe to
+ * call when the async writer is disabled (returns 0 immediately). */
+int sp_db_flush(struct sp_db *db);
+void sp_db_metrics_get(struct sp_db *db, struct sp_db_metrics *out);
+
 /* All functions are best effort: they log and return -1 on failure, they
- * never abort the pool. pool_id is validated as an SQL identifier. */
+ * never abort the pool. pool_id is validated as an SQL identifier.
+ *
+ * With the async writer enabled (database.async, the default), share,
+ * miner and poolstats writes are copied into a bounded queue and persisted
+ * in batches by a dedicated thread; sp_db_record_block always executes
+ * synchronously because a found block is critical. */
 int sp_db_record_share(struct sp_db *db, const char *pool_id, const char *coin,
                        uint64_t height, double difficulty, double actual_difficulty,
                        double network_difficulty, const char *miner,

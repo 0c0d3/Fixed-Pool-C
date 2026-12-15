@@ -136,6 +136,18 @@ Los nombres de tabla se validan como identificadores y todos los valores van
 como parámetros `$n`. Si la DB no está disponible, el pool sigue operando
 (log de warning) y los contadores quedan en memoria.
 
+Escritura asíncrona en batch (`database.async`, default on): un hilo escritor
+propio consume una cola acotada MPSC (`src/dbq.c`) y persiste lotes de hasta
+`batchSize` operaciones (o `batchMs` de espera) en una sola transacción; las
+shares de un mismo pool van en un INSERT multi-fila con `PQexecParams`. La
+cola nunca bloquea al hilo de sesión: si está llena, la operación se descarta y
+se cuenta/loguea (`dropped`), porque shares y poolstats son historial y
+estadística, no balances (en modo SOLO el coinbase paga directo al minero). Los
+bloques encontrados NO se encolan: se persisten de forma síncrona. Un apagado
+limpio (SIGTERM/SIGINT) drena la cola antes de cerrar; un crash abrupto puede
+perder el último lote. Métricas en `sp_db_metrics` (encoladas, escritas,
+descartadas, fallidas, lotes, tamaño máximo, latencia de drenado).
+
 ## 7. HTTP API (mismos campos que el backend Go)
 
 - `GET /api/pools` → `{software, version, pools:[{id, coin:{type,algorithm}, ports:{stratum}, poolStats:{connectedMiners, poolHashrate, poolHashrateFormatted, sharesPerSecond, networkDifficulty, networkHashrate, blockHeight, blocksFound, blockReward, poolEffort, acceptedShares, rejectedShares, bestShareDiff}, address, paymentProcessing}]}`

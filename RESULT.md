@@ -411,3 +411,85 @@ Gates de la pasada: `make` OK sin warnings, `make test` OK, `make test-asan` OK,
 `make tsan` sin reports, `make fuzz` 100 000 sin crashes, `make bench`
 ~148 806 shares/s (~6.72 µs/share). Cada regresión nueva se corrió también
 contra el código previo (stash temporal) y falla ahí.
+
+## Escritura asíncrona en batch a PostgreSQL (spiral-c-dbasync, 2026-12-15)
+
+Motivación: cada share aceptada hacía un INSERT síncrono en el hilo de sesión
+(después de mandar el ACK al minero, pero antes de leer el próximo mensaje).
+Con tasa alta de shares eso arrastra la sesión y compite por el pool de
+conexiones.
+
+### Diseño
+
+- `src/dbq.{h,c}`: cola acotada MPSC (mutex + condvar, ring de operaciones de
+  tamaño fijo, ~1 KB por slot) con política de descarte explícita y drenado al
+  parar. Sin dependencia de libpq para poder testearla sin base de datos.
+- `src/db.c`: un hilo escritor por pool toma lotes (hasta `batchSize` ops o
+  `batchMs` de ventana) y los persiste en UNA transacción:
+  `BEGIN` → INSERT multi-fila de shares por pool → miner/poolstats en orden →
+  `COMMIT`. Si el schema no tiene columna `coin` (V1), el lote se reintenta una
+  vez sin ella después del `ROLLBACK`.
+- `sp_db_record_share`/`sp_db_upsert_miner`/`sp_db_record_poolstats` encolan
+  cuando `database.async` está activo; `sp_db_record_block` sigue 100 %
+  síncrono.
+- Config nueva (extensión C, defaults en paréntesis): `async` (true),
+  `queueSize` (1024), `batchSize` (128), `batchMs` (20).
+- `sp_db_flush()` drena bajo demanda y `sp_db_metrics_get()` expone encoladas,
+  escritas, descartadas, fallidas, lotes, tamaño máximo de lote y latencias.
+  El escritor loguea un resumen cada 60 s con actividad, cada lote a nivel
+  debug, cada descarte (rate-limited a 1/s) y el resumen final al cerrar.
+
+### Semántica de durabilidad (explícita)
+
+- **Apagado limpio (SIGTERM/SIGINT)**: `main` deja de aceptar, destruye los
+  pools y `sp_db_close()` drena la cola antes de cerrar las conexiones. El
+  drenado usa un watchdog de 5 s **sin progreso** (no un deadline total): un
+  backlog grande se drena igual mientras el escritor avance; una base colgada
+  abandona lo que quede, contado en `failed` y logueado.
+- **Crash abrupto (SIGKILL, OOM, corte de energía)**: se puede perder el último
+  lote (hasta `batchSize` ops / `batchMs`), porque el `COMMIT` no ocurrió. Es
+  aceptable y queda documentado: `shares_<pool>` y `poolstats` son historial y
+  estadística, no liquidación de balances (en modo SOLO el coinbase paga
+  directo al minero). Los **bloques encontrados no dependen de la cola**: se
+  persisten síncronamente y se loguean al instante.
+- **Cola llena**: no se bloquea la sesión. La operación se descarta, se
+  incrementa `dropped` y se emite un warning rate-limited. Justificación:
+  bloquear el hilo de sesión reintroduce exactamente la latencia que se quiere
+  quitar y se propaga a todos los mineros si la base se degrada; la memoria
+  queda acotada por `queueSize`. Nunca es silencioso.
+
+### Medición (Postgres 16 efímero local, `tests/db_test.sh`, 1000 shares)
+
+| Camino | Costo del hilo de sesión | Persistencia | Lotes |
+|---|---|---|---|
+| Síncrono (1 INSERT/share) | 2154.50 ms → 464 shares/s | incluida | 1000 |
+| Async batch | 1.41 ms → ~709k shares/s de encolado | 79.56 ms → ~12.6k ops/s | 8 (máx 128) |
+
+El drenado del shutdown con 50 shares pendientes tomó 5.74 ms. Bajo TSan los
+números son del mismo orden (encolado 9.91 ms, drenado 79.42 ms) porque el
+costo está dominado por el round-trip a Postgres, no por el hilo nuevo.
+
+**Cuándo conviene**: con pocos mineros y una base local rápida el INSERT
+síncrono alcanza (464 shares/s por hilo de sesión ya cubre a un puñado de
+ASICs). La cola rinde con contención del pool de conexiones (p. ej. 20
+conexiones, muchas sesiones y la API leyendo a la vez), picos sostenidos de
+shares o base remota con latencia: el hilo de sesión pasa de ~2.2 ms a ~1.4 µs
+por share y la persistencia se agrupa en ~12.6k ops/s por conexión de
+escritor. Para dimensionar: el escritor ocupa una conexión a la vez, así que
+`maxConnections` debería quedar en ≥ 3 (sesiones + escritor + API).
+
+### Tests
+
+- `tests/dbq_test.c`: FIFO/vaciado, descarte con cola llena, ventana de lote,
+  drenado después de `stop`, y concurrencia 2 productores/1 consumidor.
+- `tests/db_test.c` + `tests/db_test.sh` contra Postgres efímero: TCP y socket
+  Unix, camino síncrono y async; N shares encoladas → todas en la DB (el run
+  async reparte entre dos pools para ejercitar el agrupado por tabla); un tail
+  de 50 shares sin flush explícito → lo drena `sp_db_close()` (el conteo final
+  falla si el flush de shutdown se rompe); bench síncrono vs async.
+- ASan/TSan: `dbq_test` y `db_test` bajo ambos sanitizers; el hilo escritor
+  real corre bajo TSan contra el Postgres efímero.
+
+Gates finales (2026-12-15): `make` sin warnings (`-Werror`), `make test` OK,
+`make test-asan` OK, `make tsan` sin reports, `make fuzz` 100 000 crashes=0,
+`make bench` 151 905 shares/s. Evidencia en `evidence/async-db-2026-12-15/`.
