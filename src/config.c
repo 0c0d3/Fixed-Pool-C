@@ -1051,7 +1051,10 @@ static int parse_coin(const struct yaml_node *cn, struct sp_coin *coin, struct c
         get_str_opt(cn, "address", coin->address, sizeof(coin->address), c) < 0 ||
         get_str_opt(cn, "coinbase_text", coin->coinbase_text, sizeof(coin->coinbase_text), c) < 0 ||
         get_str_opt(cn, "coinbase_script_hex", coin->coinbase_script_hex,
-                    sizeof(coin->coinbase_script_hex), c) < 0) {
+                    sizeof(coin->coinbase_script_hex), c) < 0 ||
+        get_str_opt(cn, "fee_address", coin->fee_address,
+                    sizeof(coin->fee_address), c) < 0 ||
+        get_double_opt(cn, "fee_percent", 0.0, 100.0, 0.0, &coin->fee_percent, c) != 0) {
         return -1;
     }
 
@@ -1431,6 +1434,21 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
         }
         if (coin->initial_difficulty <= 0) {
             snprintf(err, errcap, "coin '%s': difficulty.initial must be > 0", coin->symbol);
+            return -1;
+        }
+        /* Same contract as the Go pool's job manager: a fee needs an address
+         * and a percentage below 100. Silently ignoring these keys (as this
+         * port did before) drops the pool fee from every coinbase. */
+        if (coin->fee_percent < 0 || coin->fee_percent >= 100) {
+            snprintf(err, errcap,
+                     "coin '%s': fee_percent must be >= 0 and < 100 (got %g)",
+                     coin->symbol, coin->fee_percent);
+            return -1;
+        }
+        if (coin->fee_percent > 0 && coin->fee_address[0] == '\0') {
+            snprintf(err, errcap,
+                     "coin '%s': fee_percent %g set but fee_address is empty",
+                     coin->symbol, coin->fee_percent);
             return -1;
         }
         if (coin->stratum_v2_port != 0 && coin->extranonce2_size != 8) {

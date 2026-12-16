@@ -103,6 +103,10 @@ $(BUILD)/diff/job.o: src/job.c
 $(BUILD)/diff_harness: tests/diff_harness.c $(filter-out $(BUILD)/job.o,$(CORE_OBJS)) $(BUILD)/diff/job.o
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
+# Pool fee regression: drives build_gbt_job with fee_address/fee_percent.
+$(BUILD)/fee_test: tests/fee_test.c $(filter-out $(BUILD)/job.o,$(CORE_OBJS)) $(BUILD)/diff/job.o
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
 DIFF_GO_REF ?= /tmp/opencode/go-ref
 diff: $(BUILD)/diff_harness
 	sh tests/diff_test.sh $(BUILD)/diff_harness $(DIFF_GO_REF) $(DIFF_COUNT) $(DIFF_SEED)
@@ -112,6 +116,9 @@ $(SANBUILD)/diff/job.o: src/job.c
 	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) -DSP_TEST_BUILD $(INC) -MMD -MP -c $< -o $@
 
 $(BUILD)/diff_harness_asan: tests/diff_harness.c $(filter-out $(SANBUILD)/job.o,$(SAN_CORE_OBJS)) $(SANBUILD)/diff/job.o
+	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) $(INC) -o $@ $^ $(LIBS)
+
+$(BUILD)/fee_test-asan: tests/fee_test.c $(filter-out $(SANBUILD)/job.o,$(SAN_CORE_OBJS)) $(SANBUILD)/diff/job.o
 	$(CC) $(STD) $(WARN) $(SANFLAGS) $(DEFS) $(INC) -o $@ $^ $(LIBS)
 
 diff-asan: $(BUILD)/diff_harness_asan
@@ -133,8 +140,9 @@ $(BUILD)/sv2_channel_test: tests/sv2_channel_test.c $(filter-out $(BUILD)/sv2_se
 $(BUILD)/sv2_timeout_test: tests/sv2_timeout_test.c $(CORE_OBJS)
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey $(BUILD)/sv2_channel_test $(BUILD)/sv2_timeout_test
+test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey $(BUILD)/sv2_channel_test $(BUILD)/sv2_timeout_test $(BUILD)/fee_test
 	./$(BUILD)/unit_tests
+	./$(BUILD)/fee_test
 	./$(BUILD)/prop_test
 	./$(BUILD)/sv2_channel_test
 	./$(BUILD)/sv2_timeout_test
@@ -154,7 +162,9 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
 	python3 tests/final_prod_local_test.py
 	sh tests/db_test.sh ./$(BUILD)/db_test
 
-test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-asan $(SANBUILD)/dbq_test $(BUILD)/sv2_client
+test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-asan $(SANBUILD)/dbq_test $(BUILD)/sv2_client $(BUILD)/fee_test-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		./$(BUILD)/fee_test-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 		./$(BUILD)/prop_test-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \

@@ -58,6 +58,10 @@ struct sp_coin {
     char address[SP_MAX_ADDR];
     char coinbase_text[128];
     char coinbase_script_hex[513]; /* optional output-script override */
+    /* Optional pool fee: fee_percent (0 <= p < 100) of the reward left after
+     * mandatory outputs is paid to a separate fee_address coinbase output. */
+    char fee_address[SP_MAX_ADDR];
+    double fee_percent;
     uint16_t stratum_port;
     uint16_t stratum_tls_port;
     uint16_t stratum_v2_port; /* SV2 listener port (Noise NX) */
