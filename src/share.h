@@ -51,6 +51,7 @@ struct sp_share_cache {
     int mid_valid;
     uint32_t version;
     uint8_t mid_merkle[SP_SHA256_LEN];
+    uint8_t mid_prevhash[SP_SHA256_LEN];
     struct sp_sha256_midstate mid;
 };
 

@@ -142,8 +142,14 @@ static int share_header_hash(uint32_t version, const uint8_t merkle[SP_SHA256_LE
 {
     struct sp_sha256_midstate mid;
 
+    /* The midstate covers the whole first 64-byte block: version, prevhash
+     * and the first 28 merkle bytes. Keying only on (version, merkle) would
+     * reuse it across two jobs that share a merkle root but not the prevhash
+     * (e.g. a same-height reorg with an identical transaction set) and hash a
+     * different header than the miner did. */
     if (cache != NULL && cache->mid_valid && cache->version == version &&
-        memcmp(cache->mid_merkle, merkle, SP_SHA256_LEN) == 0) {
+        memcmp(cache->mid_merkle, merkle, SP_SHA256_LEN) == 0 &&
+        memcmp(cache->mid_prevhash, header + 4, SP_SHA256_LEN) == 0) {
         return sp_sha256d_from_midstate(&cache->mid, header + 64, 16, out);
     }
     if (cache == NULL) {
@@ -155,6 +161,7 @@ static int share_header_hash(uint32_t version, const uint8_t merkle[SP_SHA256_LE
     cache->mid = mid;
     cache->version = version;
     memcpy(cache->mid_merkle, merkle, SP_SHA256_LEN);
+    memcpy(cache->mid_prevhash, header + 4, SP_SHA256_LEN);
     cache->mid_valid = 1;
     return sp_sha256d_from_midstate(&mid, header + 64, 16, out);
 }

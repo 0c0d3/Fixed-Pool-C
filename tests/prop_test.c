@@ -308,6 +308,24 @@ static void test_many_outputs(void)
     CHECK(memcmp(out + got - 4, tx + len - 4, 4) == 0);
 }
 
+/* The midstate after the first 64-byte block must reproduce the full
+ * SHA256d of the 80-byte header exactly. */
+static void test_sha_midstate(void)
+{
+    for (int it = 0; it < 2000; it++) {
+        uint8_t header[SP_HEADER_LEN];
+        uint8_t full[SP_SHA256_LEN];
+        uint8_t mid_hash[SP_SHA256_LEN];
+        struct sp_sha256_midstate ms;
+
+        rnd_fill(header, sizeof(header));
+        CHECK(sp_sha256d(header, sizeof(header), full) == 0);
+        CHECK(sp_sha256_midstate_init(header, &ms) == 0);
+        CHECK(sp_sha256d_from_midstate(&ms, header + 64, 16, mid_hash) == 0);
+        CHECK(memcmp(full, mid_hash, SP_SHA256_LEN) == 0);
+    }
+}
+
 int main(void)
 {
     test_script_num_boundaries();
@@ -317,6 +335,7 @@ int main(void)
     test_hex_decode_bounds();
     test_header_layout();
     test_many_outputs();
+    test_sha_midstate();
     if (failures != 0) {
         fprintf(stderr, "property tests: %d failure(s)\n", failures);
         return 1;

@@ -875,6 +875,65 @@ static void test_share_validation(void)
         CHECK(sp_dup_check_and_add(&dups, job.id, &r) == 1);
     }
 
+    /* Ring eviction of the hashed duplicate set: after SP_DUP_SLOTS distinct
+     * shares the oldest one is gone (it would be a false negative only for a
+     * share older than the whole ring, same as the previous linear ring). */
+    {
+        struct sp_dup_set dups;
+        struct sp_share_result d;
+
+        sp_dup_init(&dups);
+        memset(&d, 0, sizeof(d));
+        d.en2_len = 8;
+        for (uint32_t i = 0; i < SP_DUP_SLOTS; i++) {
+            d.nonce = i;
+            CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 0);
+        }
+        d.nonce = SP_DUP_SLOTS - 1;
+        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 1);
+        d.nonce = 0xdead0001; /* ring full: this insert evicts the oldest (nonce 0) */
+        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 0);
+        d.nonce = 0;
+        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 0); /* evicted */
+        d.nonce = 0;
+        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 1); /* re-inserted */
+    }
+
+    /* The per-session midstate cache is keyed on (version, merkle root) but
+     * the midstate covers the whole first 64-byte header block, prevhash
+     * included. A job with the same id/seq/merkle/version but a different
+     * prevhash (same-height reorg with an identical transaction set) must not
+     * reuse it: the cached result has to be identical to the cold one. */
+    {
+        struct sp_share_cache cache;
+        struct sp_share_result warm;
+        struct sp_share_result cold;
+        struct sp_job reorg = job;
+        int rc_warm;
+        int rc_cold;
+
+        reorg.prevhash[0] ^= 0xff;
+        reorg.prevhash[SP_SHA256_LEN - 1] ^= 0x01;
+        sp_share_cache_init(&cache);
+        /* Warm the cache with the original job (same id and seq). */
+        (void)sp_share_validate_cached(&job, &share_target,
+                                       (const uint8_t *)"\xde\xad\xbe\xef", 4,
+                                       job.id, "0011223344556677", "65b00000",
+                                       "00000000", NULL, 8, 0, 0, &cache, &warm);
+        rc_warm = sp_share_validate_cached(&reorg, &share_target,
+                                           (const uint8_t *)"\xde\xad\xbe\xef", 4,
+                                           reorg.id, "0011223344556677", "65b00000",
+                                           "00000000", NULL, 8, 0, 0, &cache, &warm);
+        rc_cold = sp_share_validate(&reorg, &share_target,
+                                    (const uint8_t *)"\xde\xad\xbe\xef", 4,
+                                    reorg.id, "0011223344556677", "65b00000",
+                                    "00000000", NULL, 8, 0, 0, &cold);
+        CHECK(rc_warm == rc_cold);
+        CHECK(warm.error_code == cold.error_code);
+        CHECK(memcmp(warm.hash, cold.hash, SP_SHA256_LEN) == 0);
+        CHECK(memcmp(warm.header, cold.header, SP_HEADER_LEN) == 0);
+    }
+
     /* A test template with more merkle entries than the job array holds must
      * be rejected instead of overflowing it (config validation already bounds
      * it; the job manager keeps its own guard for direct callers). */

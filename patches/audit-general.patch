@@ -1,0 +1,147 @@
+diff --git a/src/share.c b/src/share.c
+index 0b22d1d..90d60a4 100644
+--- a/src/share.c
++++ b/src/share.c
+@@ -142,8 +142,14 @@ static int share_header_hash(uint32_t version, const uint8_t merkle[SP_SHA256_LE
+ {
+     struct sp_sha256_midstate mid;
+ 
++    /* The midstate covers the whole first 64-byte block: version, prevhash
++     * and the first 28 merkle bytes. Keying only on (version, merkle) would
++     * reuse it across two jobs that share a merkle root but not the prevhash
++     * (e.g. a same-height reorg with an identical transaction set) and hash a
++     * different header than the miner did. */
+     if (cache != NULL && cache->mid_valid && cache->version == version &&
+-        memcmp(cache->mid_merkle, merkle, SP_SHA256_LEN) == 0) {
++        memcmp(cache->mid_merkle, merkle, SP_SHA256_LEN) == 0 &&
++        memcmp(cache->mid_prevhash, header + 4, SP_SHA256_LEN) == 0) {
+         return sp_sha256d_from_midstate(&cache->mid, header + 64, 16, out);
+     }
+     if (cache == NULL) {
+@@ -155,6 +161,7 @@ static int share_header_hash(uint32_t version, const uint8_t merkle[SP_SHA256_LE
+     cache->mid = mid;
+     cache->version = version;
+     memcpy(cache->mid_merkle, merkle, SP_SHA256_LEN);
++    memcpy(cache->mid_prevhash, header + 4, SP_SHA256_LEN);
+     cache->mid_valid = 1;
+     return sp_sha256d_from_midstate(&mid, header + 64, 16, out);
+ }
+diff --git a/src/share.h b/src/share.h
+index 26d8988..faeb269 100644
+--- a/src/share.h
++++ b/src/share.h
+@@ -51,6 +51,7 @@ struct sp_share_cache {
+     int mid_valid;
+     uint32_t version;
+     uint8_t mid_merkle[SP_SHA256_LEN];
++    uint8_t mid_prevhash[SP_SHA256_LEN];
+     struct sp_sha256_midstate mid;
+ };
+ 
+diff --git a/tests/prop_test.c b/tests/prop_test.c
+index 82374b5..8dd60db 100644
+--- a/tests/prop_test.c
++++ b/tests/prop_test.c
+@@ -308,6 +308,24 @@ static void test_many_outputs(void)
+     CHECK(memcmp(out + got - 4, tx + len - 4, 4) == 0);
+ }
+ 
++/* The midstate after the first 64-byte block must reproduce the full
++ * SHA256d of the 80-byte header exactly. */
++static void test_sha_midstate(void)
++{
++    for (int it = 0; it < 2000; it++) {
++        uint8_t header[SP_HEADER_LEN];
++        uint8_t full[SP_SHA256_LEN];
++        uint8_t mid_hash[SP_SHA256_LEN];
++        struct sp_sha256_midstate ms;
++
++        rnd_fill(header, sizeof(header));
++        CHECK(sp_sha256d(header, sizeof(header), full) == 0);
++        CHECK(sp_sha256_midstate_init(header, &ms) == 0);
++        CHECK(sp_sha256d_from_midstate(&ms, header + 64, 16, mid_hash) == 0);
++        CHECK(memcmp(full, mid_hash, SP_SHA256_LEN) == 0);
++    }
++}
++
+ int main(void)
+ {
+     test_script_num_boundaries();
+@@ -317,6 +335,7 @@ int main(void)
+     test_hex_decode_bounds();
+     test_header_layout();
+     test_many_outputs();
++    test_sha_midstate();
+     if (failures != 0) {
+         fprintf(stderr, "property tests: %d failure(s)\n", failures);
+         return 1;
+diff --git a/tests/unit.c b/tests/unit.c
+index e92720a..89f70c4 100644
+--- a/tests/unit.c
++++ b/tests/unit.c
+@@ -875,6 +875,65 @@ static void test_share_validation(void)
+         CHECK(sp_dup_check_and_add(&dups, job.id, &r) == 1);
+     }
+ 
++    /* Ring eviction of the hashed duplicate set: after SP_DUP_SLOTS distinct
++     * shares the oldest one is gone (it would be a false negative only for a
++     * share older than the whole ring, same as the previous linear ring). */
++    {
++        struct sp_dup_set dups;
++        struct sp_share_result d;
++
++        sp_dup_init(&dups);
++        memset(&d, 0, sizeof(d));
++        d.en2_len = 8;
++        for (uint32_t i = 0; i < SP_DUP_SLOTS; i++) {
++            d.nonce = i;
++            CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 0);
++        }
++        d.nonce = SP_DUP_SLOTS - 1;
++        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 1);
++        d.nonce = 0xdead0001; /* ring full: this insert evicts the oldest (nonce 0) */
++        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 0);
++        d.nonce = 0;
++        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 0); /* evicted */
++        d.nonce = 0;
++        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 1); /* re-inserted */
++    }
++
++    /* The per-session midstate cache is keyed on (version, merkle root) but
++     * the midstate covers the whole first 64-byte header block, prevhash
++     * included. A job with the same id/seq/merkle/version but a different
++     * prevhash (same-height reorg with an identical transaction set) must not
++     * reuse it: the cached result has to be identical to the cold one. */
++    {
++        struct sp_share_cache cache;
++        struct sp_share_result warm;
++        struct sp_share_result cold;
++        struct sp_job reorg = job;
++        int rc_warm;
++        int rc_cold;
++
++        reorg.prevhash[0] ^= 0xff;
++        reorg.prevhash[SP_SHA256_LEN - 1] ^= 0x01;
++        sp_share_cache_init(&cache);
++        /* Warm the cache with the original job (same id and seq). */
++        (void)sp_share_validate_cached(&job, &share_target,
++                                       (const uint8_t *)"\xde\xad\xbe\xef", 4,
++                                       job.id, "0011223344556677", "65b00000",
++                                       "00000000", NULL, 8, 0, 0, &cache, &warm);
++        rc_warm = sp_share_validate_cached(&reorg, &share_target,
++                                           (const uint8_t *)"\xde\xad\xbe\xef", 4,
++                                           reorg.id, "0011223344556677", "65b00000",
++                                           "00000000", NULL, 8, 0, 0, &cache, &warm);
++        rc_cold = sp_share_validate(&reorg, &share_target,
++                                    (const uint8_t *)"\xde\xad\xbe\xef", 4,
++                                    reorg.id, "0011223344556677", "65b00000",
++                                    "00000000", NULL, 8, 0, 0, &cold);
++        CHECK(rc_warm == rc_cold);
++        CHECK(warm.error_code == cold.error_code);
++        CHECK(memcmp(warm.hash, cold.hash, SP_SHA256_LEN) == 0);
++        CHECK(memcmp(warm.header, cold.header, SP_HEADER_LEN) == 0);
++    }
++
+     /* A test template with more merkle entries than the job array holds must
+      * be rejected instead of overflowing it (config validation already bounds
+      * it; the job manager keeps its own guard for direct callers). */

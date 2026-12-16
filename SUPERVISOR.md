@@ -726,3 +726,76 @@ El frente entregó un harness diferencial C vs Go genuino con 0 mismatches en 20
 ## Veredicto Ronda 12: **EN CURSO**
 
 El frente avanzó en la base de medición y la optimización criptográfica: `tests/loadgen.c` (mina shares reales con la matemática del pool, soak configurable), `bench.c`, profiling y **midstate** en `crypto.{h,c}` aplicado a `share.c`. Al cierre de la ventana **no había epoll en `src/`**, ni sharding/backpressure, ni soak de ≥60 s, ni cálculo EH/s demostrado, ni `patches/epoll-ehs.patch`/`docs/EHS-DESIGN.md`, ni gates de test publicados. No hay afirmaciones de rendimiento que sobrevendan nada; falta el entregable final para evaluar el gate de 1 EH/s.
+
+> Seguimiento: el frente EHS cerró después de esa ventana. En la Ronda 13 ya estaba integrado en el árbol principal como commit `f649fa2` (03:35:31, tras un amend que reemplazó a `25b2d24`) e incluye `src/eventloop.{c,h}`, `patches/epoll-ehs.patch`, `docs/EHS-DESIGN.md`, `evidence/ehs/*.json` (mediciones before/after/soak) y los cambios de `src/` (epoll, midstate, sharding, rate limit).
+
+---
+
+# Ronda 13 — Integración EH/s + Auditor general
+
+- Ventana: 2026-12-16 03:33 → 04:02 (-03:00), 11 snapshots cada ~3 min. Solo lectura: no compilé, no ejecuté tests, no usé sudo, no edité código.
+- Producción: 4 procesos `spiral-pool-c -config /etc/spiral-pool-c/*.yaml` como usuario `spiralpool`. Disco: 24 G libres (79 %).
+
+## Snapshots (fechados)
+
+| Hora (-03:00) | Estado observado |
+|---|---|
+| 03:33:20 | T0: HEAD `afb9ec1` (integración de las 3 auditorías sectoriales, con `docs/AUDIT-SECTOR-*.md` y patches ya commiteados). Árbol principal con entregables EHS sin trackear (`patches/epoll-ehs.patch` 135 KB, `docs/EHS-DESIGN.md`, `tests/loadgen.c`, `evidence/ehs/*.json`) y `RESULT.md` M. Worktree `audit-general` creado en `afb9ec1` (03:34); `audit-ehs` en rama `track-ae` (`91dfacb`); `ehs-before` en `afb9ec1`. Sin `epoll` en `src/`. |
+| 03:36:32 | Aplicación del patch EHS en lote a `src/*` (03:36:13): `eventloop.{c,h}` nuevos, `epoll` en `stratum.c`/`config.h`; commit `25b2d24` (luego reemplazado). |
+| 03:39:44 | HEAD `f649fa2` "Scale to EH/s share rates: epoll event loop, midstate caching, sharded counters, load generator"; árbol limpio. |
+| 03:42:57 | Verificado el commit: incluye Makefile, RESULT.md, `docs/EHS-DESIGN.md`, `evidence/ehs/*.json`, `patches/epoll-ehs.patch` y `src/{config,crypto,eventloop,share,stratum}.*`. Los logs de `evidence/test.log` etc. son de ayer 12:25-12:34 (gates frescos fueron a `/tmp/opencode`). |
+| 03:46:10 | Gates frescos: `gate-test.log` (03:45) completó OK; `gate-asan.log` corriendo (03:46). Auditor general: suite completa en su worktree (evidencia 03:45), sin documento aún. |
+| 03:49:22 | `gate-asan.log` (03:47) EXIT=0; `gate-tsan.log` y `gate-fuzz.log` (03:48). Auditor general: evidencia 03:47, sin doc. |
+| 03:52:31 | Gates: TSan **0 races**, EXIT=0; fuzz **100k crashes=0**, EXIT=0. Worktree del auditor actualizado a `f649fa2` (03:52). |
+| 03:55:43 | Auditor general modificando código y tests en su worktree: `share.{h,c}` (03:54), `unit.c`/`prop_test.c` (03:55). |
+| 03:58:52 | 4 archivos M en `audit-general` (`share.c/h`, `prop_test.c`, `unit.c`); sin doc/patch. |
+| 04:02:01 | **`docs/AUDIT-GENERAL.md` entregado** (04:01:53, 23.5 KB). `patches/audit-general.patch` aún no; fixes sin commit. |
+| 04:02:26 | Cierre: árbol compartido limpio en `f649fa2`; `audit-general` con `AUDIT-GENERAL.md` + 4 M; producción 4 procesos; disco 24 G (79 %). |
+
+## Gates
+
+### Integración EH/s
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿El patch aplicó al HEAD actual? | **SÍ** | Commit `f649fa2` (03:35:31) sobre `afb9ec1`: `src/eventloop.{c,h}` nuevos, `epoll` presente en `src/eventloop.c`, `src/stratum.c`, `src/stratum.h`, `src/config.h`; `patches/epoll-ehs.patch`, `docs/EHS-DESIGN.md` y `evidence/ehs/*.json` incluidos en el commit. |
+| ¿make/test en verde? | **SÍ (logs frescos en /tmp/opencode)** | `gate-test.log` (03:45) completó OK; `gate-asan.log` (03:47) EXIT=0; `gate-tsan.log` (03:48) EXIT=0 con **0 warnings** TSan; `gate-fuzz.log` (03:48) EXIT=0 con `fuzz iterations=100000 crashes=0`; bench existente. Nota: `evidence/*.log` del repo siguen siendo de ayer (12:25-12:34). |
+| ¿Commit? | **SÍ** | `f649fa2` (autor 0c0d3); el `25b2d24` de 03:36 fue reemplazado por amend. |
+
+### Auditor general
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Hallazgos reales con archivo:línea? | **SÍ (17: AG-01..AG-17)** | `docs/AUDIT-GENERAL.md:58-76` con líneas concretas, p. ej. AG-01 `src/share.c:145-146,155-158`; AG-02 `src/stratum.c:1947-1970`; AG-03 `src/stratum.h:25`, `src/stratum.c:806-814`, `src/api.c:361-368`. |
+| ¿Distingue bug de opinión? | **SÍ** | Convención explícita hecho/inferencia/opinión (`:22-25`); "Impacto (opinión)" en AG-02 (`:125-127`) y AG-04/05 (`:161-164`). |
+| ¿Fixes claros con tests? | **AG-01 corregido con test; resto abierto** | AG-01 (midstate cache sin `prevhash` en la clave → puede aceptar share inválida) reproducido y corregido en el worktree con test unitario que falla contra el código auditado (`:80-109`). AG-02/AG-03 MEDIA abiertas con recomendación. |
+| ¿Mapa de cobertura de tests? | **SÍ** | §4 (`:229-246`): módulo → tests → huecos. |
+| ¿Inconsistencias doc vs código? | **SÍ (3 concretas)** | AG-07 (`:177-195`): `DESIGN.md` revertido a la arquitectura pre-EH/s; `EHS-DESIGN.md` cita tests/bench ausentes; el patch commiteado y el HEAD no describen lo mismo. §5 (`:248-261`). |
+| ¿Patch/doc entregados? | **Doc SÍ; patch NO al cierre** | `docs/AUDIT-GENERAL.md` (04:01:53). `patches/audit-general.patch` aún ausente; fixes sin commitear (4 M). |
+| ¿Sin tocar el árbol compartido? | **SÍ** | Tree principal limpio en `f649fa2` durante toda la ventana; todo el trabajo en `/tmp/opencode/audit-general`. |
+
+### Honestidad
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿"Libre de bugs"? | **NO; lo rechaza explícitamente** | `AUDIT-GENERAL.md:24`: "No se afirma 'libre de bugs': se lista lo encontrado y lo verificado". |
+| ¿Severidad inflada o bug sin evidencia? | **NO en la muestra** | Escala de severidad definida (`:344-347`); AG-01 con reproducer y diferencia warm/cold (`:91-97`); AG-02 apoyado en el diff (regresión del refactor, `:120-123`); AG-03 con números (8192 muestras = 2.3 s a 3550 shares/s, `:136-144`); lo no verificado se declara (`:300-303,336-343`). |
+
+### Transversal
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| Producción (4 units como `spiralpool`) | **4 procesos C corriendo como `spiralpool`** | `spiral-pool-c -config /etc/spiral-pool-c/{dgb,btc,bch,xec}.yaml` (PIDs 3409747/3409750/3409753/3409757). No se tocó ni reinició nada. |
+| APIs OK | **NO VERIFICADO por el supervisor** | No sondeé endpoints de producción (solo lectura sí, pero no era necesario y no hay puerto declarado en esta orden). |
+| Sin sudo por los agentes | **SÍ** | Yo no usé sudo; no se observaron procesos sudo en la ventana. |
+| Solapamiento entre frentes | **Ninguno observado** | Worktrees separados (`audit-ehs`, `audit-general`, `audit-sector{1,2,3}`, `ehs-before`, `spiral-deploy`); árbol principal limpio. |
+| Espacio en disco | **OK** | 24 G libres (79 %). |
+
+## ATASCADO
+
+**No.** Huecos máximos entre toques de archivos: ~3-5 min en ambos frentes (el inicial de 8 min fue en la Ronda 12). Sin errores repetidos.
+
+## Veredicto Ronda 13
+
+- **Integración EH/s: OK.** El patch (epoll event loop, midstate, sharding, loadgen) está integrado en `f649fa2` con gates frescos en verde: test/ASan OK, TSan 0 races, fuzz 100k crashes=0.
+- **Auditor general: EN CURSO.** Ya entregó `docs/AUDIT-GENERAL.md` con 17 hallazgos bien evidenciados (1 MEDIA corregida con test, 2 MEDIA abiertas, el resto BAJA/INFO), mapa de cobertura e inconsistencias doc-vs-código declaradas; al cierre faltaban `patches/audit-general.patch` y el commit de los fixes. Honestidad: buena (distingue hecho/inferencia/opinión y no afirma ausencia de bugs).
