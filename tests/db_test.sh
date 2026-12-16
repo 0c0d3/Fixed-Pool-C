@@ -70,6 +70,8 @@ CREATE TABLE shares_xec_test (
     created             TIMESTAMP NOT NULL DEFAULT NOW()
 );
 CREATE TABLE shares_xec2_test (LIKE shares_xec_test INCLUDING ALL);
+CREATE TABLE shares_xec_thr_test (LIKE shares_xec_test INCLUDING ALL);
+CREATE TABLE shares_xec2_thr_test (LIKE shares_xec2_test INCLUDING ALL);
 CREATE TABLE blocks_xec_test (
     id                          BIGSERIAL PRIMARY KEY,
     poolid                      VARCHAR(64) NOT NULL,
@@ -87,6 +89,8 @@ CREATE TABLE blocks_xec_test (
     coin                        VARCHAR(10) NOT NULL DEFAULT 'XEC',
     created                     TIMESTAMP NOT NULL DEFAULT NOW()
 );
+CREATE TABLE blocks_xec_nocoin_test (LIKE blocks_xec_test INCLUDING ALL);
+ALTER TABLE blocks_xec_nocoin_test DROP COLUMN coin;
 CREATE TABLE miners (
     id              BIGSERIAL PRIMARY KEY,
     poolid          VARCHAR(64) NOT NULL,
@@ -120,6 +124,12 @@ run_db "$DBTEST" "$ROOT" "$PORT" sp_test spiral_test disable 0 2
 run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 0 1000
 run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 1 1000
 
+# Multi-producer stress with a concurrent sp_db_flush (all 4000 ops must land).
+DBTEST_THREADS=8
+export DBTEST_THREADS
+run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 1 4000
+unset DBTEST_THREADS
+
 SHARES=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(*) FROM shares_xec_test")
 SHARES2=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
@@ -132,13 +142,38 @@ STATS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(*) FROM poolstats")
 WORKERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(DISTINCT worker) FROM shares_xec_test")
+THR=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+    "SELECT count(*) FROM shares_xec_thr_test")
+THR2=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+    "SELECT count(*) FROM shares_xec2_thr_test")
+BAD=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+    "SELECT count(*) FROM shares_xec2_test WHERE worker = 'bad??'")
+NOCOIN=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+    "SELECT count(*) FROM blocks_xec_nocoin_test")
 
 # The async run leaves 50 shares queued on purpose: sp_db_close drains them,
 # so a mismatch here means the shutdown flush is broken. The async run also
 # splits shares between two pools to exercise per-pool batch grouping.
-if [ "$SHARES" != "1529" ] || [ "$SHARES2" != "525" ] || [ "$BLOCKS" != "4" ] || \
-   [ "$MINERS" != "1" ] || [ "$STATS" != "4" ] || [ "$WORKERS" != "2" ]; then
-    echo "FAIL db test: rows shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS stats=$STATS workers=$WORKERS"
+if [ "$SHARES" != "1529" ] || [ "$SHARES2" != "530" ] || [ "$BLOCKS" != "5" ] || \
+   [ "$MINERS" != "1" ] || [ "$STATS" != "5" ] || [ "$WORKERS" != "2" ] || \
+   [ "$THR" != "2000" ] || [ "$THR2" != "2000" ] || [ "$BAD" != "5" ] || \
+   [ "$NOCOIN" != "10" ]; then
+    echo "FAIL db test: rows shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS stats=$STATS workers=$WORKERS thr=$THR/$THR2 bad_utf8=$BAD nocoin=$NOCOIN"
     exit 1
 fi
-echo "db test: OK TCP+Unix socket+async (shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS poolstats=$STATS)"
+
+# Slow but alive database: the shares INSERT waits 6 s on a table lock with a
+# 10 s statement timeout. sp_db_flush must observe the progress and wait, not
+# abandon the batch after its old fixed 5 s watchdog. The same run probes the
+# missing coin column of the blocks table exactly once (cached after the
+# first failure); the probe is visible as a server-side ERROR statement.
+BEFORE=$(wc -l < "$ROOT/pg.log")
+run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 1 2 10000 6000 \
+    >"$ROOT/slowlock.log" 2>&1
+PROBES=$(tail -n +"$((BEFORE + 1))" "$ROOT/pg.log" | \
+    grep -c 'STATEMENT:.*INSERT INTO blocks_xec_nocoin_test' || true)
+if [ "$PROBES" != "1" ]; then
+    echo "FAIL db test: coin-column probes=$PROBES (expected 1, cache not honored)"
+    exit 1
+fi
+echo "db test: OK TCP+Unix socket+async (shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS poolstats=$STATS stress=$((THR + THR2)))"

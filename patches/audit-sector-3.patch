@@ -1,0 +1,1588 @@
+diff --git a/Makefile b/Makefile
+index a0ca526..c2e2bab 100644
+--- a/Makefile
++++ b/Makefile
+@@ -131,6 +131,7 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
+ 	python3 tests/tls_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/api_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/api_contract_test.py ./$(BUILD)/spiral-pool
++	python3 tests/api_slow_node_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/rpc_error_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/real_node_local_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/sv2_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client
+@@ -156,6 +157,8 @@ test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-as
+ 		python3 tests/api_test.py ./$(BUILD)/spiral-pool-asan
+ 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+ 		python3 tests/api_contract_test.py ./$(BUILD)/spiral-pool-asan
++	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
++		python3 tests/api_slow_node_test.py ./$(BUILD)/spiral-pool-asan
+ 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+ 		python3 tests/rpc_error_test.py ./$(BUILD)/spiral-pool-asan
+ 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+diff --git a/src/api.c b/src/api.c
+index 3a94457..9cd42ed 100644
+--- a/src/api.c
++++ b/src/api.c
+@@ -17,6 +17,11 @@
+ #include <unistd.h>
+ 
+ #define SP_API_VERSION "0.1.0-m1"
++/* HTTP handlers can block on node RPC / PostgreSQL; a single polling thread
++ * would make one slow request stall every other client (including /health).
++ * The handler only touches locked pool getters and per-request objects, so a
++ * small worker pool is safe. */
++#define SP_API_THREADS 4
+ 
+ struct sp_api {
+     struct MHD_Daemon *daemon;
+@@ -33,6 +38,35 @@ static const char *algorithm_for(const char *symbol)
+     return "sha256d";
+ }
+ 
++/* JSON strings must be valid UTF-8. json-c accepts invalid UTF-8 inside parsed
++ * strings and re-emits it verbatim (Go's encoder replaces it), so worker names,
++ * user agents and node subversions can otherwise produce invalid JSON. */
++static struct json_object *json_new_string(const char *s)
++{
++    char stack[256];
++    char *buf = stack;
++    size_t len;
++    struct json_object *o;
++
++    if (s == NULL) {
++        s = "";
++    }
++    len = strlen(s);
++    if (len >= sizeof(stack)) {
++        buf = malloc(len + 1);
++        if (buf == NULL) {
++            return json_object_new_string("");
++        }
++    }
++    memcpy(buf, s, len + 1);
++    sp_utf8_sanitize(buf);
++    o = json_object_new_string(buf);
++    if (buf != stack) {
++        free(buf);
++    }
++    return o;
++}
++
+ static void format_hashrate(double h, char *out, size_t cap)
+ {
+     static const char *units[] = {"H/s", "KH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s"};
+@@ -86,7 +120,7 @@ static json_object *pool_stats_json(struct sp_pool *pool)
+     }
+     json_object_object_add(o, "connectedMiners", json_object_new_int64((int64_t)st.connections));
+     json_object_object_add(o, "poolHashrate", json_object_new_double(hashrate));
+-    json_object_object_add(o, "poolHashrateFormatted", json_object_new_string(formatted));
++    json_object_object_add(o, "poolHashrateFormatted", json_new_string(formatted));
+     json_object_object_add(o, "sharesPerSecond",
+                            json_object_new_double(pool_shares_per_second(pool, &st)));
+     json_object_object_add(o, "networkDifficulty",
+@@ -124,9 +158,9 @@ static json_object *pool_info_json(struct sp_pool *pool)
+         return NULL;
+     }
+ 
+-    json_object_object_add(o, "id", json_object_new_string(pool->coin->pool_id));
+-    json_object_object_add(coin, "type", json_object_new_string(pool->coin->symbol));
+-    json_object_object_add(coin, "algorithm", json_object_new_string(algorithm_for(pool->coin->symbol)));
++    json_object_object_add(o, "id", json_new_string(pool->coin->pool_id));
++    json_object_object_add(coin, "type", json_new_string(pool->coin->symbol));
++    json_object_object_add(coin, "algorithm", json_new_string(algorithm_for(pool->coin->symbol)));
+     json_object_object_add(o, "coin", coin);
+     json_object_object_add(ports, "stratum", json_object_new_int((int)pool->coin->stratum_port));
+     if (pool->coin->stratum_tls_port != 0) {
+@@ -135,9 +169,9 @@ static json_object *pool_info_json(struct sp_pool *pool)
+     }
+     json_object_object_add(o, "ports", ports);
+     json_object_object_add(o, "poolStats", pool_stats_json(pool));
+-    json_object_object_add(o, "address", json_object_new_string(pool->coin->address));
++    json_object_object_add(o, "address", json_new_string(pool->coin->address));
+     json_object_object_add(pay, "enabled", json_object_new_boolean(1));
+-    json_object_object_add(pay, "payoutScheme", json_object_new_string("SOLO"));
++    json_object_object_add(pay, "payoutScheme", json_new_string("SOLO"));
+     json_object_object_add(pay, "minimumPayment", json_object_new_double(0));
+     json_object_object_add(o, "paymentProcessing", pay);
+     return o;
+@@ -200,53 +234,54 @@ static void block_entry(json_object *arr, uint64_t height, const char *hash,
+     json_object_object_add(b, "height", json_object_new_int64((int64_t)height));
+     json_object_object_add(b, "block_height",
+                            json_object_new_int64((int64_t)height));
+-    json_object_object_add(b, "hash", json_object_new_string(hash != NULL ? hash : ""));
++    json_object_object_add(b, "hash", json_new_string(hash != NULL ? hash : ""));
+     json_object_object_add(b, "worker",
+-                           json_object_new_string(miner != NULL ? miner : ""));
++                           json_new_string(miner != NULL ? miner : ""));
+     json_object_object_add(b, "miner",
+-                           json_object_new_string(miner != NULL ? miner : ""));
++                           json_new_string(miner != NULL ? miner : ""));
+     json_object_object_add(b, "time", json_object_new_int64(when));
+     json_object_object_add(b, "timestamp", json_object_new_int64(when));
+     json_object_object_add(b, "status",
+-                           json_object_new_string(status != NULL ? status
+-                                                                 : "pending"));
++                           json_new_string(status != NULL ? status : "pending"));
+     json_object_object_add(b, "confirmation", json_object_new_int(0));
+     json_object_object_add(b, "confirmations", json_object_new_int(0));
+-    json_object_object_add(b, "coinbase", json_object_new_string(""));
++    json_object_object_add(b, "coinbase", json_new_string(""));
+     json_object_array_add(arr, b);
+ }
+ 
+ /* A pending/submitted block may never have reached the chain (orphan or
+  * stale). Ask the node for the canonical hash at that height: if it differs,
+- * the recorded block is not in the chain. */
+-static const char *classified_block_status(struct sp_pool *pool,
+-                                           const char *status, uint64_t height,
+-                                           const char *hash)
++ * the recorded block is not in the chain. `out` is caller-owned: the HTTP
++ * handler runs on a libmicrohttpd worker, so no static buffer is allowed. */
++static void classified_block_status(struct sp_pool *pool,
++                                    const char *status, uint64_t height,
++                                    const char *hash, char *out, size_t out_cap)
+ {
+-    static char out[32];
+     char params[48];
+     char err[160];
+     struct json_object *res;
+     const char *node_hash;
+ 
+-    if (status == NULL || hash == NULL || hash[0] == '\0' || height == 0 ||
+-        !pool->rpc_ok) {
+-        return status;
++    if (status == NULL) {
++        status = "";
++    }
++    snprintf(out, out_cap, "%s", status);
++    if (hash == NULL || hash[0] == '\0' || height == 0 || !pool->rpc_ok) {
++        return;
+     }
+     if (strcasecmp(status, "pending") != 0 && strcasecmp(status, "submitted") != 0) {
+-        return status;
++        return;
+     }
+     snprintf(params, sizeof(params), "[%llu]", (unsigned long long)height);
+     res = sp_rpc_call(&pool->rpc, "getblockhash", params, err, sizeof(err));
+     if (res == NULL) {
+-        return status; /* height unknown to the node yet, or RPC failed */
++        return; /* height unknown to the node yet, or RPC failed */
+     }
+     node_hash = json_object_get_string(res);
+-    snprintf(out, sizeof(out), "%s",
++    snprintf(out, out_cap, "%s",
+              (node_hash != NULL && strcasecmp(node_hash, hash) == 0) ? "confirmed"
+                                                                     : "orphaned");
+     json_object_put(res);
+-    return out;
+ }
+ 
+ static json_object *blocks_array_json(struct sp_pool *pool)
+@@ -263,10 +298,12 @@ static json_object *blocks_array_json(struct sp_pool *pool)
+                                    &total);
+         if (n > 0) {
+             for (int i = 0; i < n; i++) {
++                char status[32];
++
++                classified_block_status(pool, rows[i].status, rows[i].height,
++                                        rows[i].hash, status, sizeof(status));
+                 block_entry(arr, rows[i].height, rows[i].hash, rows[i].miner,
+-                            rows[i].created,
+-                            classified_block_status(pool, rows[i].status,
+-                                                    rows[i].height, rows[i].hash));
++                            rows[i].created, status);
+             }
+             return arr;
+         }
+@@ -340,9 +377,8 @@ static json_object *panel_pool_json(struct sp_pool *pool)
+             blocksfound = total;
+             for (int i = 0; i < n; i++) {
+                 char status[33];
+-                snprintf(status, sizeof(status), "%s",
+-                         classified_block_status(pool, rows[i].status,
+-                                                 rows[i].height, rows[i].hash));
++                classified_block_status(pool, rows[i].status, rows[i].height,
++                                        rows[i].hash, status, sizeof(status));
+                 for (char *q = status; *q != '\0'; q++) {
+                     if (*q >= 'A' && *q <= 'Z') {
+                         *q = (char)(*q - 'A' + 'a');
+@@ -415,7 +451,7 @@ static json_object *panel_pool_json(struct sp_pool *pool)
+     json_object_object_add(o, "networkhashps",
+                            json_object_new_double(ni.networkhashps));
+     json_object_object_add(o, "networkdiff", json_object_new_double(node_diff));
+-    json_object_object_add(o, "version", json_object_new_string(subversion));
++    json_object_object_add(o, "version", json_new_string(subversion));
+     json_object_object_add(o, "connections",
+                            json_object_new_int64((int64_t)node_connections));
+     json_object_object_add(o, "workers", json_object_new_int64((int64_t)nworkers));
+@@ -440,15 +476,16 @@ static json_object *panel_pool_json(struct sp_pool *pool)
+ 
+ static json_object *panel_stats_json(struct sp_api *api)
+ {
+-    struct sp_pool *pool = &api->pools[0];
++    struct sp_pool *pool;
+     struct sp_pool_stats st;
+     json_object *pool_obj;
+     json_object *root;
+     json_object *node;
+ 
+-    if (api->pool_count == 0) {
++    if (api->pool_count == 0 || api->pools == NULL) {
+         return NULL;
+     }
++    pool = &api->pools[0];
+     sp_pool_stats_get(pool, &st);
+     pool_obj = panel_pool_json(pool);
+     if (pool_obj == NULL) {
+@@ -475,9 +512,9 @@ static json_object *panel_stats_json(struct sp_api *api)
+                                                           ? ni.difficulty
+                                                           : st.network_difficulty));
+         json_object_object_add(node, "subversion",
+-                               json_object_new_string(ni.subversion[0] != '\0'
+-                                                          ? ni.subversion
+-                                                          : SP_API_SOFTWARE_VERSION));
++                               json_new_string(ni.subversion[0] != '\0'
++                                                   ? ni.subversion
++                                                   : SP_API_SOFTWARE_VERSION));
+         json_object_object_add(node, "connections",
+                                json_object_new_int64(ni.connections));
+     }
+@@ -493,16 +530,17 @@ static json_object *panel_stats_json(struct sp_api *api)
+ 
+ static json_object *panel_users_json(struct sp_api *api)
+ {
+-    struct sp_pool *pool = &api->pools[0];
++    struct sp_pool *pool;
+     struct sp_worker_stat workers[256];
+     size_t n;
+     json_object *root;
+     json_object *arr;
+     time_t now = time(NULL);
+ 
+-    if (api->pool_count == 0) {
++    if (api->pool_count == 0 || api->pools == NULL) {
+         return NULL;
+     }
++    pool = &api->pools[0];
+     n = sp_pool_workers_get(pool, workers, 256);
+     root = json_object_new_object();
+     arr = json_object_new_array();
+@@ -523,12 +561,12 @@ static json_object *panel_users_json(struct sp_api *api)
+         if (w == NULL) {
+             continue;
+         }
+-        json_object_object_add(w, "worker", json_object_new_string(workers[i].worker));
++        json_object_object_add(w, "worker", json_new_string(workers[i].worker));
+         json_object_object_add(w, "workername",
+-                               json_object_new_string(workers[i].worker));
+-        json_object_object_add(w, "user", json_object_new_string(workers[i].worker));
++                               json_new_string(workers[i].worker));
++        json_object_object_add(w, "user", json_new_string(workers[i].worker));
+         json_object_object_add(w, "username",
+-                               json_object_new_string(workers[i].worker));
++                               json_new_string(workers[i].worker));
+         json_object_object_add(w, "hashrate1m", json_object_new_double(hr));
+         json_object_object_add(w, "hashrate5m", json_object_new_double(hr));
+         json_object_object_add(w, "hashrate15m", json_object_new_double(hr));
+@@ -573,7 +611,7 @@ static int not_found(struct sp_api *api, struct MHD_Connection *conn)
+     if (o == NULL) {
+         return MHD_NO;
+     }
+-    json_object_object_add(o, "error", json_object_new_string("not found"));
++    json_object_object_add(o, "error", json_new_string("not found"));
+     return send_json(api, conn, MHD_HTTP_NOT_FOUND, o);
+ }
+ 
+@@ -591,9 +629,9 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
+         for (size_t i = 0; i < api->pool_count; i++) {
+             json_object_array_add(arr, pool_info_json(&api->pools[i]));
+         }
+-        json_object_object_add(root, "software", json_object_new_string("spiral-stratum"));
++        json_object_object_add(root, "software", json_new_string("spiral-stratum"));
+         json_object_object_add(root, "version",
+-                               json_object_new_string(SP_API_VERSION "-V2"));
++                               json_new_string(SP_API_VERSION "-V2"));
+         json_object_object_add(root, "pools", arr);
+         return send_json(api, conn, MHD_HTTP_OK, root);
+     }
+@@ -623,7 +661,7 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
+             struct sp_pool_stats st;
+             json_object *o = json_object_new_object();
+             sp_pool_stats_get(pool, &st);
+-            json_object_object_add(o, "coin", json_object_new_string(pool->coin->symbol));
++            json_object_object_add(o, "coin", json_new_string(pool->coin->symbol));
+             json_object_object_add(o, "difficulty",
+                                    json_object_new_double(st.network_difficulty));
+             json_object_object_add(o, "height", json_object_new_int64((int64_t)st.height));
+@@ -640,13 +678,13 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
+                 json_object_object_add(w, "sessionId",
+                                        json_object_new_int64((int64_t)workers[i].session_id));
+                 json_object_object_add(w, "workerName",
+-                                       json_object_new_string(workers[i].worker));
++                                       json_new_string(workers[i].worker));
+                 json_object_object_add(w, "minerAddress",
+-                                       json_object_new_string(pool->coin->address));
++                                       json_new_string(pool->coin->address));
+                 json_object_object_add(w, "userAgent",
+-                                       json_object_new_string(workers[i].useragent));
++                                       json_new_string(workers[i].useragent));
+                 json_object_object_add(w, "remoteAddr",
+-                                       json_object_new_string(workers[i].ip));
++                                       json_new_string(workers[i].ip));
+                 json_object_object_add(w, "connectedAt",
+                                        json_object_new_int64((int64_t)workers[i].connected_at));
+                 json_object_object_add(w, "lastActivity",
+@@ -659,8 +697,8 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
+                 json_object_array_add(arr, w);
+             }
+             json_object_object_add(o, "poolId",
+-                                   json_object_new_string(pool->coin->pool_id));
+-            json_object_object_add(o, "coin", json_object_new_string(pool->coin->symbol));
++                                   json_new_string(pool->coin->pool_id));
++            json_object_object_add(o, "coin", json_new_string(pool->coin->symbol));
+             json_object_object_add(o, "total", json_object_new_int64((int64_t)n));
+             json_object_object_add(o, "connections", arr);
+             return send_json(api, conn, MHD_HTTP_OK, o);
+@@ -674,7 +712,7 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
+                 json_object_object_add(b, "blockHeight",
+                                        json_object_new_int64((int64_t)blocks[i].height));
+                 json_object_object_add(b, "status",
+-                                       json_object_new_string(blocks[i].submitted
++                                       json_new_string(blocks[i].submitted
+                                                                   ? "submitted"
+                                                                   : "pending"));
+                 json_object_object_add(b, "confirmationProgress",
+@@ -683,13 +721,13 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
+                                        json_object_new_double(blocks[i].difficulty));
+                 json_object_object_add(b, "effort", json_object_new_double(0));
+                 json_object_object_add(b, "miner",
+-                                       json_object_new_string(blocks[i].miner));
++                                       json_new_string(blocks[i].miner));
+                 json_object_object_add(b, "reward", json_object_new_double(0));
+-                json_object_object_add(b, "hash", json_object_new_string(blocks[i].hash));
++                json_object_object_add(b, "hash", json_new_string(blocks[i].hash));
+                 json_object_object_add(b, "created",
+                                        json_object_new_int64((int64_t)blocks[i].found));
+                 json_object_object_add(b, "coin",
+-                                       json_object_new_string(pool->coin->symbol));
++                                       json_new_string(pool->coin->symbol));
+                 json_object_array_add(arr, b);
+             }
+             return send_json(api, conn, MHD_HTTP_OK, arr);
+@@ -729,8 +767,8 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
+     }
+     if (strcmp(url, "/health") == 0) {
+         json_object *o = json_object_new_object();
+-        json_object_object_add(o, "status", json_object_new_string("ok"));
+-        json_object_object_add(o, "version", json_object_new_string("V2"));
++        json_object_object_add(o, "status", json_new_string("ok"));
++        json_object_object_add(o, "version", json_new_string("V2"));
+         json_object_object_add(o, "poolsOnline",
+                                json_object_new_int64((int64_t)api->pool_count));
+         return send_json(api, conn, MHD_HTTP_OK, o);
+@@ -904,15 +942,9 @@ static enum MHD_Result answer(void *cls, struct MHD_Connection *conn, const char
+     if (strcmp(method, "GET") != 0 && strcmp(method, "OPTIONS") != 0) {
+         return MHD_NO;
+     }
+-    if (strncmp(url, "/api/", 5) == 0 && !token_ok(api, conn)) {
+-        json_object *o = json_object_new_object();
+-        if (o == NULL) {
+-            return MHD_NO;
+-        }
+-        json_object_object_add(o, "error", json_object_new_string("unauthorized"));
+-        rc = send_json(api, conn, MHD_HTTP_UNAUTHORIZED, o);
+-        return (enum MHD_Result)rc;
+-    }
++    /* CORS preflight carries no credentials by design (browsers never send
++     * Authorization/X-API-Key on OPTIONS), so it must be answered before the
++     * token check or a token-protected API is unusable from a browser. */
+     if (strcmp(method, "OPTIONS") == 0) {
+         struct MHD_Response *resp =
+             MHD_create_response_from_buffer(0, NULL, MHD_RESPMEM_PERSISTENT);
+@@ -930,6 +962,16 @@ static enum MHD_Result answer(void *cls, struct MHD_Connection *conn, const char
+         MHD_destroy_response(resp);
+         return (enum MHD_Result)rc;
+     }
++    if (strncmp(url, "/api", 4) == 0 && (url[4] == '\0' || url[4] == '/') &&
++        !token_ok(api, conn)) {
++        json_object *o = json_object_new_object();
++        if (o == NULL) {
++            return MHD_NO;
++        }
++        json_object_object_add(o, "error", json_new_string("unauthorized"));
++        rc = send_json(api, conn, MHD_HTTP_UNAUTHORIZED, o);
++        return (enum MHD_Result)rc;
++    }
+ 
+     rc = handle_pools(api, conn, url);
+     if (rc >= 0) {
+@@ -991,10 +1033,12 @@ int sp_api_start(struct sp_api **out, struct sp_config *cfg, struct sp_pool *poo
+     if (have_addr) {
+         api->daemon = MHD_start_daemon(flags, cfg->global.api_port, NULL, NULL, &answer,
+                                       api, MHD_OPTION_SOCK_ADDR, &addr,
++                                      MHD_OPTION_THREAD_POOL_SIZE, SP_API_THREADS,
+                                       MHD_OPTION_END);
+     } else {
+         api->daemon = MHD_start_daemon(flags, cfg->global.api_port, NULL, NULL, &answer,
+-                                      api, MHD_OPTION_END);
++                                      api, MHD_OPTION_THREAD_POOL_SIZE, SP_API_THREADS,
++                                      MHD_OPTION_END);
+     }
+     if (api->daemon == NULL) {
+         snprintf(err, errcap, "cannot start HTTP API on port %u",
+diff --git a/src/config.c b/src/config.c
+index 7f797c9..1831cd4 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -814,8 +814,10 @@ static int parse_database(const struct yaml_node *root, struct sp_config *cfg,
+         return -1;
+     }
+     cfg->db.max_connections = (int)v;
+-    /* C extensions for the async writer; absent keys keep the defaults. */
+-    if (get_bool_opt(d, "async", 0, &cfg->db.async, c) != 0) {
++    /* C extensions for the async writer; absent keys keep the defaults.
++     * `async` defaults to on (sp_config_init), so pass the current value as
++     * the default instead of 0 or an absent key silently disables the writer. */
++    if (get_bool_opt(d, "async", cfg->db.async, &cfg->db.async, c) != 0) {
+         return -1;
+     }
+     if (get_int_opt(d, "queueSize", 16, 1048576, cfg->db.queue_size, &v, c) != 0) {
+@@ -1391,8 +1393,10 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
+             continue;
+         }
+         enabled++;
+-        if (coin->stratum_port == 0 && coin->stratum_tls_port == 0) {
+-            snprintf(err, errcap, "coin '%s': stratum.port or stratum.port_tls required",
++        if (coin->stratum_port == 0 && coin->stratum_tls_port == 0 &&
++            coin->stratum_v2_port == 0) {
++            snprintf(err, errcap,
++                     "coin '%s': stratum.port, stratum.port_tls or stratum.port_v2 required",
+                      coin->symbol);
+             return -1;
+         }
+@@ -1472,6 +1476,16 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
+             }
+         }
+     }
++    if (cfg->global.api_enabled && cfg->global.api_port != 0) {
++        for (size_t u = 0; u < nports; u++) {
++            if (used_ports[u] == cfg->global.api_port) {
++                snprintf(err, errcap,
++                         "api_port %u collides with a stratum listen port",
++                         (unsigned)cfg->global.api_port);
++                return -1;
++            }
++        }
++    }
+     (void)enabled; /* zero enabled coins is valid config; server refuses later */
+     return 0;
+ }
+diff --git a/src/config.h b/src/config.h
+index 94ca25b..2d48c6e 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -60,7 +60,7 @@ struct sp_coin {
+     char coinbase_script_hex[513]; /* optional output-script override */
+     uint16_t stratum_port;
+     uint16_t stratum_tls_port;
+-    uint16_t stratum_v2_port; /* parsed; Stratum V2 not implemented */
++    uint16_t stratum_v2_port; /* SV2 listener port (Noise NX) */
+     int extranonce2_size;
+     struct sp_tls_config tls;
+     double initial_difficulty;
+diff --git a/src/db.c b/src/db.c
+index 0a3bbbe..f99a0de 100644
+--- a/src/db.c
++++ b/src/db.c
+@@ -63,6 +63,8 @@ struct sp_db {
+     pthread_mutex_t flush_lock;
+     pthread_cond_t flush_cond;
+     uint64_t pending;
++    uint64_t progress; /* statements completed, observed by sp_db_flush */
++    int stmt_timeout_ms;
+     int abandon; /* set when the shutdown drain deadline expires */
+ 
+     uint64_t m_enqueued;
+@@ -359,6 +361,9 @@ static int record_block_sync(struct sp_db *db, const char *pool_id,
+             n--;
+         } else {
+             int rc = result_ok(db, res, "record_block");
++            if (rc == 0) {
++                __atomic_store_n(&db->block_coin_column, 1, __ATOMIC_RELAXED);
++            }
+             db_release(db, conn);
+             return rc;
+         }
+@@ -369,11 +374,13 @@ static int record_block_sync(struct sp_db *db, const char *pool_id,
+              "($1,$2,$3::double precision,$4,$5,$6::numeric,$7,$8)",
+              table);
+     res = PQexecParams(conn, sql, n, NULL, vals, NULL, NULL, 0);
+-    if (res != NULL && PQresultStatus(res) == PGRES_COMMAND_OK) {
+-        __atomic_store_n(&db->block_coin_column, 1, __ATOMIC_RELAXED);
+-    }
+     {
+         int rc = result_ok(db, res, "record_block");
++        /* This statement has no coin column: cache that fact so the next
++         * block row does not retry the doomed variant first. */
++        if (rc == 0) {
++            __atomic_store_n(&db->block_coin_column, 0, __ATOMIC_RELAXED);
++        }
+         db_release(db, conn);
+         return rc;
+     }
+@@ -482,6 +489,17 @@ static void copy_str(char *dst, size_t cap, const char *src)
+     snprintf(dst, cap, "%s", src != NULL ? src : "");
+ }
+ 
++/* Copy a string that may come from a miner/node and make it valid UTF-8:
++ * PostgreSQL rejects invalid byte sequences in a UTF8 database (which would
++ * fail the whole batched INSERT, losing every share in the batch) and the
++ * JSON API must not emit them either. */
++static const char *clean_str(char *dst, size_t cap, const char *src)
++{
++    snprintf(dst, cap, "%s", src != NULL ? src : "");
++    sp_utf8_sanitize(dst);
++    return dst;
++}
++
+ static void wctx_free(struct db_wctx *w)
+ {
+     free(w->batch);
+@@ -526,6 +544,14 @@ static void pending_add(struct sp_db *db)
+     pthread_mutex_unlock(&db->flush_lock);
+ }
+ 
++/* Each completed libpq statement is progress: a batch can legitimately take
++ * longer than the watchdog without being stuck (locks, big inserts), and
++ * pending only decreases once the whole batch is done. */
++static void db_note_progress(struct sp_db *db)
++{
++    __atomic_add_fetch(&db->progress, 1, __ATOMIC_RELAXED);
++}
++
+ static void pending_done(struct sp_db *db, size_t n, double batch_ms,
+                          uint64_t last_batch)
+ {
+@@ -731,6 +757,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
+         res = PQexec(conn, "BEGIN");
+         ok = res != NULL && PQresultStatus(res) == PGRES_COMMAND_OK;
+         PQclear(res);
++        db_note_progress(db);
+         if (ok) {
+             memset(w->done, 0, n);
+             for (size_t k = 0; k < n && ok; k++) {
+@@ -747,6 +774,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
+                     }
+                 }
+                 ok = exec_share_run(db, conn, w->group, g, &undefined_coin) == 0;
++                db_note_progress(db);
+             }
+         }
+         for (size_t k = 0; k < n && ok; k++) {
+@@ -754,6 +782,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
+                 continue;
+             }
+             ok = exec_single(db, conn, &ops[k]) == 0;
++            db_note_progress(db);
+         }
+         if (ok) {
+             res = PQexec(conn, "COMMIT");
+@@ -763,6 +792,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
+                         res != NULL ? PQresultErrorMessage(res) : "no result");
+             }
+             PQclear(res);
++            db_note_progress(db);
+             if (ok) {
+                 rc = 0;
+             }
+@@ -771,6 +801,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
+         }
+         res = PQexec(conn, "ROLLBACK");
+         PQclear(res);
++        db_note_progress(db);
+         if (undefined_coin && attempt == 0 &&
+             __atomic_load_n(&db->coin_column, __ATOMIC_RELAXED) != 0) {
+             __atomic_store_n(&db->coin_column, 0, __ATOMIC_RELAXED);
+@@ -942,6 +973,8 @@ int sp_db_open(struct sp_db **out, const struct sp_db_config *cfg,
+     db->log = log;
+     db->coin_column = -1;
+     db->block_coin_column = -1;
++    db->stmt_timeout_ms =
++        cfg->statement_timeout_ms > 0 ? cfg->statement_timeout_ms : 5000;
+     if (pthread_mutex_init(&db->lock, NULL) != 0) {
+         free(db);
+         return -1;
+@@ -1004,6 +1037,8 @@ int sp_db_flush(struct sp_db *db)
+     double t0;
+     double last_progress;
+     uint64_t seen;
++    uint64_t seen_progress;
++    int watchdog_ms;
+     int rc = 0;
+ 
+     if (db == NULL || db->queue == NULL) {
+@@ -1012,20 +1047,33 @@ int sp_db_flush(struct sp_db *db)
+     t0 = now_ms();
+     last_progress = t0;
+     seen = UINT64_MAX;
++    seen_progress = __atomic_load_n(&db->progress, __ATOMIC_RELAXED);
++    /* A single statement is bounded by statement_timeout; give it a margin
++     * so a slow (but live) statement is not mistaken for a stuck database. */
++    watchdog_ms = db->stmt_timeout_ms + 2000;
++    if (watchdog_ms < SP_DB_DRAIN_TIMEOUT_MS) {
++        watchdog_ms = SP_DB_DRAIN_TIMEOUT_MS;
++    }
+     pthread_mutex_lock(&db->flush_lock);
+     for (;;) {
+         struct timespec deadline;
++        uint64_t progress;
+ 
+         if (db->pending == 0) {
+             break;
+         }
+-        if (db->pending < seen) {
++        progress = __atomic_load_n(&db->progress, __ATOMIC_RELAXED);
++        if (progress != seen_progress) {
++            seen_progress = progress;
++            last_progress = now_ms();
++        } else if (db->pending < seen) {
+             seen = db->pending;
+             last_progress = now_ms();
+         }
+         /* Watchdog, not a total deadline: a large backlog still drains as
+-         * long as the writer makes progress; only a stuck database aborts. */
+-        if (now_ms() - last_progress >= SP_DB_DRAIN_TIMEOUT_MS) {
++         * long as the writer completes statements; only a stuck database
++         * aborts. */
++        if (now_ms() - last_progress >= (double)watchdog_ms) {
+             rc = -1;
+             break;
+         }
+@@ -1116,10 +1164,17 @@ int sp_db_record_share(struct sp_db *db, const char *pool_id, const char *coin,
+                        const char *worker, const char *useragent, const char *ip,
+                        const char *source, const char *hash)
+ {
++    char sminer[256];
++    char sworker[256];
++    char sagent[256];
++
+     (void)hash;
+     if (db == NULL || !valid_identifier(pool_id)) {
+         return -1;
+     }
++    miner = clean_str(sminer, sizeof(sminer), miner);
++    worker = clean_str(sworker, sizeof(sworker), worker);
++    useragent = clean_str(sagent, sizeof(sagent), useragent);
+     if (db->queue != NULL) {
+         struct sp_dbq_op op;
+ 
+@@ -1150,18 +1205,24 @@ int sp_db_record_block(struct sp_db *db, const char *pool_id, const char *coin,
+                        uint64_t height, double network_difficulty, const char *miner,
+                        const char *status, double reward, const char *hash)
+ {
++    char sminer[256];
++
+     if (db == NULL) {
+         return -1;
+     }
++    miner = clean_str(sminer, sizeof(sminer), miner);
+     return record_block_sync(db, pool_id, coin, height, network_difficulty, miner,
+                              status, reward, hash);
+ }
+ 
+ int sp_db_upsert_miner(struct sp_db *db, const char *pool_id, const char *address)
+ {
++    char saddress[256];
++
+     if (db == NULL || !valid_identifier(pool_id) || address == NULL) {
+         return -1;
+     }
++    address = clean_str(saddress, sizeof(saddress), address);
+     if (db->queue != NULL) {
+         struct sp_dbq_op op;
+ 
+diff --git a/src/dbq.c b/src/dbq.c
+index efb9cb5..4067122 100644
+--- a/src/dbq.c
++++ b/src/dbq.c
+@@ -146,7 +146,8 @@ size_t sp_dbq_pop_batch(struct sp_dbq *q, struct sp_dbq_op *out, size_t max,
+     }
+     deadline_after(&batch_deadline, q->batch_ms);
+     for (;;) {
+-        while (q->count == 0 && !q->stopped && !deadline_passed(&batch_deadline)) {
++        while (n < max && q->count == 0 && !q->stopped &&
++               !deadline_passed(&batch_deadline)) {
+             pthread_cond_timedwait(&q->not_empty, &q->lock, &batch_deadline);
+         }
+         if (q->count == 0 || n >= max) {
+diff --git a/src/log.c b/src/log.c
+index df783a7..1ed86d4 100644
+--- a/src/log.c
++++ b/src/log.c
+@@ -52,6 +52,66 @@ void sp_log_sanitize(char *s)
+     }
+ }
+ 
++size_t sp_utf8_sanitize(char *s)
++{
++    size_t r = 0;
++    size_t w = 0;
++
++    if (s == NULL) {
++        return 0;
++    }
++    while (s[r] != '\0') {
++        unsigned char c = (unsigned char)s[r];
++        size_t len = 0;
++
++        if (c < 0x80) {
++            len = 1;
++        } else if (c >= 0xC2 && c <= 0xDF) {
++            len = 2;
++        } else if (c >= 0xE0 && c <= 0xEF) {
++            len = 3;
++        } else if (c >= 0xF0 && c <= 0xF4) {
++            len = 4;
++        }
++        if (len > 1) {
++            size_t k;
++            int ok = 1;
++
++            for (k = 1; k < len; k++) {
++                if (((unsigned char)s[r + k] & 0xC0) != 0x80) {
++                    ok = 0;
++                    break;
++                }
++            }
++            if (ok && len == 3) {
++                unsigned char c1 = (unsigned char)s[r + 1];
++                /* Reject overlongs, surrogates and > U+10FFFF. */
++                if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 > 0x9F)) {
++                    ok = 0;
++                }
++            } else if (ok && len == 4) {
++                unsigned char c1 = (unsigned char)s[r + 1];
++                if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 > 0x8F)) {
++                    ok = 0;
++                }
++            }
++            if (ok) {
++                for (k = 0; k < len; k++) {
++                    s[w++] = s[r++];
++                }
++                continue;
++            }
++        } else if (len == 1) {
++            s[w++] = s[r++];
++            continue;
++        }
++        s[w++] = '?';
++        r++;
++    }
++    s[w] = '\0';
++    return w;
++}
++
+ int sp_logger_init(struct sp_logger *lg, enum sp_log_level level, int json)
+ {
+     if (lg == NULL) {
+diff --git a/src/log.h b/src/log.h
+index 6c2dbda..c1dfdbe 100644
+--- a/src/log.h
++++ b/src/log.h
+@@ -28,6 +28,11 @@ const char *sp_log_level_name(enum sp_log_level level);
+ /* Replace control bytes so untrusted strings cannot inject log lines. */
+ void sp_log_sanitize(char *s);
+ 
++/* Replace every byte that is not part of a valid UTF-8 sequence with '?'.
++ * json-c (unlike Go's encoding/json) accepts invalid UTF-8 inside strings and
++ * re-emits it verbatim; PostgreSQL rejects such bytes in a UTF8 database. */
++size_t sp_utf8_sanitize(char *s);
++
+ #define SP_LOGD(lg, ...) sp_log((lg), SP_LOG_DEBUG, __VA_ARGS__)
+ #define SP_LOGI(lg, ...) sp_log((lg), SP_LOG_INFO, __VA_ARGS__)
+ #define SP_LOGW(lg, ...) sp_log((lg), SP_LOG_WARN, __VA_ARGS__)
+diff --git a/src/main.c b/src/main.c
+index 2fbf707..4ffe461 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -212,13 +212,21 @@ static int run_server(const char *config_path, int check_only)
+                         struct sp_pool_stats st;
+                         sp_pool_stats_get(&pools[i], &st);
+                         double elapsed = (double)(now - st.started);
++                        double sps;
++                        double diff;
+                         if (elapsed < 1.0) {
+                             elapsed = 1.0;
+                         }
++                        sps = (double)(st.accepted + st.rejected) / elapsed;
++                        /* Same estimate the HTTP API reports: shares/s times
++                         * the share difficulty in hash units. best_difficulty
++                         * is a share difficulty, not a hashrate. */
++                        diff = pools[i].coin->initial_difficulty > 0
++                                   ? pools[i].coin->initial_difficulty
++                                   : 1.0;
+                         (void)sp_db_record_poolstats(
+                             db, pools[i].coin->pool_id, (int)st.connections,
+-                            st.best_difficulty > 0 ? st.best_difficulty : 0,
+-                            (double)(st.accepted + st.rejected) / elapsed,
++                            sps * diff * 4294967296.0, sps,
+                             st.network_difficulty, st.height);
+                     }
+                 }
+diff --git a/tests/api_slow_node_test.py b/tests/api_slow_node_test.py
+new file mode 100644
+index 0000000..61aeb89
+--- /dev/null
++++ b/tests/api_slow_node_test.py
+@@ -0,0 +1,203 @@
++#!/usr/bin/env python3
++"""Regression: one API request waiting on a slow node RPC must not stall the
++whole HTTP API.
++
++The fake node answers the two startup RPCs (getblockchaininfo,
++getblocktemplate) immediately, then delays every further answer by 3 s.
++While GET /api/stats is waiting on getmininginfo, GET /health must still be
++answered promptly: with a single libmicrohttpd thread it is queued behind the
++slow request and the 1.5 s client timeout expires.
++"""
++
++import json
++import os
++import socket
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++import urllib.request
++
++CONFIG = """\
++version: 1
++global:
++  log_level: debug
++  api_enabled: true
++  api_port: {api_port}
++  api_bind_address: "127.0.0.1"
++database:
++  enabled: false
++coins:
++  - symbol: XEC
++    pool_id: xec_slow
++    enabled: true
++    coinbase_script_hex: "76a914000000000000000000000000000000000000000088ac"
++    stratum:
++      port: {port}
++      extranonce2_size: 8
++      difficulty:
++        initial: 0.000000001
++    nodes:
++      - id: n1
++        host: 127.0.0.1
++        port: {rpc_port}
++        user: u
++        password: p
++"""
++
++failures = 0
++SLOW_DELAY = 3.0
++
++
++def check(cond, what):
++    global failures
++    print(("PASS " if cond else "FAIL ") + what)
++    if not cond:
++        failures += 1
++
++
++def free_port():
++    s = socket.socket()
++    s.bind(("127.0.0.1", 0))
++    p = s.getsockname()[1]
++    s.close()
++    return p
++
++
++class FakeNode(threading.Thread):
++    def __init__(self, port, answer_immediately):
++        super().__init__(daemon=True)
++        self.port = port
++        self.answer_immediately = answer_immediately
++        self.count = 0
++        self.lock = threading.Lock()
++        self.stop = threading.Event()
++        self.slow_started = threading.Event()
++
++    def run(self):
++        srv = socket.socket()
++        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++        srv.bind(("127.0.0.1", self.port))
++        srv.listen(16)
++        srv.settimeout(0.2)
++        while not self.stop.is_set():
++            try:
++                c, _ = srv.accept()
++            except socket.timeout:
++                continue
++            threading.Thread(target=self.handle, args=(c,), daemon=True).start()
++        srv.close()
++
++    def handle(self, c):
++        try:
++            buf = b""
++            while b"\r\n\r\n" not in buf:
++                d = c.recv(4096)
++                if not d:
++                    return
++                buf += d
++            head, _, rest = buf.partition(b"\r\n\r\n")
++            clen = 0
++            for line in head.split(b"\r\n"):
++                if line.lower().startswith(b"content-length:"):
++                    clen = int(line.split(b":")[1])
++            while len(rest) < clen:
++                d = c.recv(4096)
++                if not d:
++                    return
++                rest += d
++            with self.lock:
++                self.count += 1
++                n = self.count
++            if n > self.answer_immediately:
++                self.slow_started.set()
++                time.sleep(SLOW_DELAY)
++            body = json.dumps({"result": None,
++                               "error": {"code": -1, "message": "mock"},
++                               "id": "spiral-c"}).encode()
++            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
++                      b"Content-Length: " + str(len(body)).encode() +
++                      b"\r\nConnection: close\r\n\r\n" + body)
++        except OSError:
++            pass
++        finally:
++            try:
++                c.close()
++            except OSError:
++                pass
++
++
++def http_get(url, timeout):
++    t0 = time.time()
++    try:
++        with urllib.request.urlopen(url, timeout=timeout) as r:
++            r.read()
++        return time.time() - t0, True
++    except OSError:
++        return time.time() - t0, False
++
++
++def main():
++    if len(sys.argv) != 2:
++        print("usage: api_slow_node_test.py <path-to-spiral-pool>", file=sys.stderr)
++        return 2
++    server = os.path.abspath(sys.argv[1])
++    workdir = tempfile.mkdtemp(prefix="spiral-pool-c-slow-node-")
++    rpc_port = free_port()
++    api_port = free_port()
++    node = FakeNode(rpc_port, answer_immediately=2)
++    node.start()
++    cfg = os.path.join(workdir, "pool.yaml")
++    with open(cfg, "w") as f:
++        f.write(CONFIG.format(api_port=api_port, port=free_port(), rpc_port=rpc_port))
++    logpath = os.path.join(workdir, "pool.log")
++    logf = open(logpath, "wb")
++    proc = subprocess.Popen([server, "-config", cfg], stdout=logf, stderr=logf)
++    try:
++        for _ in range(200):
++            if node.count >= 2:
++                break
++            time.sleep(0.05)
++        for _ in range(200):
++            try:
++                s = socket.create_connection(("127.0.0.1", api_port), timeout=0.2)
++                s.close()
++                break
++            except OSError:
++                time.sleep(0.05)
++        base = f"http://127.0.0.1:{api_port}"
++        elapsed, ok = http_get(base + "/health", timeout=2)
++        check(ok and elapsed < 1.0, f"baseline /health answers promptly ({elapsed:.2f}s)")
++
++        slow_result = {}
++
++        def slow_request():
++            slow_result["result"] = http_get(base + "/api/stats", timeout=30)
++
++        slow = threading.Thread(target=slow_request, daemon=True)
++        slow.start()
++        check(node.slow_started.wait(timeout=10),
++              "the node received the getmininginfo request and is delaying it")
++        elapsed, ok = http_get(base + "/health", timeout=1.5)
++        check(ok and elapsed < 1.0,
++              f"/health answered while /api/stats waits on the node ({elapsed:.2f}s)")
++        slow.join(timeout=30)
++        check(slow_result.get("result", (0, False))[1],
++              "/api/stats eventually completes")
++    finally:
++        node.stop.set()
++        proc.terminate()
++        try:
++            proc.wait(timeout=30)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++            proc.wait()
++        logf.close()
++
++    print(f"\napi slow node test: {failures} failure(s), workdir: {workdir}")
++    return 1 if failures else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/api_test.py b/tests/api_test.py
+index a11be09..b51545c 100644
+--- a/tests/api_test.py
++++ b/tests/api_test.py
+@@ -98,8 +98,8 @@ def wait_api(port, proc, timeout=10):
+     return False
+ 
+ 
+-def get(url, headers=None):
+-    req = urllib.request.Request(url, headers=headers or {})
++def get(url, headers=None, method="GET"):
++    req = urllib.request.Request(url, headers=headers or {}, method=method)
+     try:
+         with urllib.request.urlopen(req, timeout=5) as resp:
+             return resp.status, resp.read(), dict(resp.headers)
+@@ -141,11 +141,12 @@ def main():
+     except OSError:
+         have_symlink = False
+     api_port = free_port()
++    stratum_port = free_port()
+     cfg = write_config(workdir, "127.0.0.1", dash=dash)
+     # rewrite with a fixed api port
+     with open(cfg, "w") as f:
+         f.write(CONFIG.format(api_port=api_port, bind="127.0.0.1", token="", cors="",
+-                              dash=dash, port=free_port(), cb1=CB1, cb2=CB2))
++                              dash=dash, port=stratum_port, cb1=CB1, cb2=CB2))
+     logpath = os.path.join(workdir, "plain.log")
+     proc, logf = start(server, cfg, logpath)
+     try:
+@@ -161,6 +162,23 @@ def main():
+         if have_symlink:
+             status, _, _ = get(f"http://127.0.0.1:{api_port}/secret.txt")
+             check(status == 404, "dashboard symlink is not served")
++        # json-c accepts invalid UTF-8 in a worker name; the API must still
++        # emit valid UTF-8 JSON (PostgreSQL and the dashboard assume it).
++        sess = socket.create_connection(("127.0.0.1", stratum_port), timeout=5)
++        try:
++            sess.sendall(b'{"id":1,"method":"mining.subscribe","params":["utf8"]}\n')
++            sess.sendall(b'{"id":2,"method":"mining.authorize","params":["w\xff\xfe","x"]}\n')
++            time.sleep(0.3)
++            status, body, _ = get(f"http://127.0.0.1:{api_port}/api/users")
++            try:
++                json.loads(body.decode("utf-8"))
++                utf8_ok = True
++            except (UnicodeDecodeError, json.JSONDecodeError):
++                utf8_ok = False
++            check(status == 200 and utf8_ok,
++                  "/api/users is valid UTF-8 JSON with a non-UTF-8 worker name")
++        finally:
++            sess.close()
+     finally:
+         proc.terminate()
+         proc.wait(timeout=10)
+@@ -190,6 +208,20 @@ def main():
+         check(status == 200, "Bearer token -> 200")
+         status, _, _ = get(base + "/api/pools", {"X-API-Key": "wrong"})
+         check(status == 401, "wrong token -> 401")
++        # A browser CORS preflight never carries credentials: it must be
++        # answered (204 + allow headers) even with a token configured.
++        status, _, headers = get(base + "/api/pools",
++                                 {"Origin": "http://dash.example",
++                                  "Access-Control-Request-Method": "GET",
++                                  "Access-Control-Request-Headers": "x-api-key"},
++                                 method="OPTIONS")
++        check(status == 204, "CORS preflight without token -> 204")
++        check(headers.get("Access-Control-Allow-Methods") == "GET, OPTIONS",
++              "preflight advertises methods")
++        check(headers.get("Access-Control-Allow-Headers") is not None,
++              "preflight advertises headers")
++        check(headers.get("Access-Control-Allow-Origin") == "http://dash.example",
++              "preflight echoes the configured origin")
+         status, _, _ = get(base + "/health")
+         check(status == 200, "health stays public with token enabled")
+     finally:
+diff --git a/tests/db_test.c b/tests/db_test.c
+index f628aab..95529f3 100644
+--- a/tests/db_test.c
++++ b/tests/db_test.c
+@@ -1,12 +1,61 @@
++#include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h>
++
++#include <libpq-fe.h>
+ 
+ #include "config.h"
+ #include "db.h"
+ #include "log.h"
+ 
++#define MAX_STRESS_THREADS 64
++
++struct prod_ctx {
++    struct sp_db *db;
++    int ops;
++    uint64_t base;
++    int *running; /* atomic: decremented when the producer is done */
++};
++
++static void *producer_main(void *arg)
++{
++    struct prod_ctx *p = arg;
++
++    for (int i = 0; i < p->ops; i++) {
++        const char *pool = (i % 2) ? "xec2_thr_test" : "xec_thr_test";
++        (void)sp_db_record_share(p->db, pool, "XEC", p->base + (uint64_t)i, 1.5,
++                                 2.5, 0.0000000004, "miner1",
++                                 (i % 2) ? "worker1" : "worker2", "test/1.0",
++                                 "127.0.0.1", "stratum", "00fd");
++    }
++    __atomic_sub_fetch(p->running, 1, __ATOMIC_RELEASE);
++    return NULL;
++}
++
++/* Holds a table lock for hold_ms, then rolls back. Used to make one INSERT
++ * slow (but not stuck) while sp_db_flush watches it. */
++struct lock_ctx {
++    PGconn *conn;
++    int hold_ms;
++};
++
++static void *lock_releaser(void *arg)
++{
++    struct lock_ctx *l = arg;
++    struct timespec ts = {.tv_sec = l->hold_ms / 1000,
++                          .tv_nsec = (long)(l->hold_ms % 1000) * 1000000L};
++    PGresult *res;
++
++    nanosleep(&ts, NULL);
++    res = PQexec(l->conn, "ROLLBACK");
++    PQclear(res);
++    PQfinish(l->conn);
++    return NULL;
++}
++
+ static double now_ms(void)
+ {
+     struct timespec ts;
+@@ -25,11 +74,15 @@ int main(int argc, char **argv)
+     int opened;
+     int async = 0;
+     int shares = 2;
++    int threads = 0;
++    int stmt_ms = 5000;
++    int hold_ms = 0;
+     double session_ms;
++    const char *threads_env = getenv("DBTEST_THREADS");
+ 
+-    if (argc < 5 || argc > 8) {
++    if (argc < 5 || argc > 10) {
+         fprintf(stderr, "usage: db_test <host> <port> <user> <database> "
+-                        "[sslmode] [async] [shares]\n");
++                        "[sslmode] [async] [shares] [stmt_timeout_ms] [hold_lock_ms]\n");
+         return 2;
+     }
+     if (argc >= 7) {
+@@ -41,6 +94,27 @@ int main(int argc, char **argv)
+             shares = 0;
+         }
+     }
++    if (threads_env != NULL) {
++        threads = atoi(threads_env);
++        if (threads < 0) {
++            threads = 0;
++        }
++        if (threads > MAX_STRESS_THREADS) {
++            threads = MAX_STRESS_THREADS;
++        }
++    }
++    if (argc >= 9) {
++        stmt_ms = atoi(argv[8]);
++        if (stmt_ms < 100) {
++            stmt_ms = 100;
++        }
++    }
++    if (argc >= 10) {
++        hold_ms = atoi(argv[9]);
++        if (hold_ms < 0) {
++            hold_ms = 0;
++        }
++    }
+     memset(&cfg, 0, sizeof(cfg));
+     cfg.enabled = 1;
+     snprintf(cfg.host, sizeof(cfg.host), "%s", argv[1]);
+@@ -48,7 +122,7 @@ int main(int argc, char **argv)
+     snprintf(cfg.user, sizeof(cfg.user), "%s", argv[3]);
+     snprintf(cfg.database, sizeof(cfg.database), "%s", argv[4]);
+     snprintf(cfg.sslmode, sizeof(cfg.sslmode), "%s", argc >= 6 ? argv[5] : "disable");
+-    cfg.statement_timeout_ms = 5000;
++    cfg.statement_timeout_ms = stmt_ms;
+     cfg.max_connections = 2;
+     cfg.async = async;
+     cfg.queue_size = 4096;
+@@ -71,8 +145,89 @@ int main(int argc, char **argv)
+     rc |= sp_db_upsert_miner(db, "xec_test", "miner1");
+     rc |= sp_db_upsert_miner(db, "xec_test", "miner1");
+     rc |= sp_db_record_poolstats(db, "xec_test", 1, 1000.0, 0.5, 0.0000000004, 100);
++    /* Blocks table without the coin column: the second write must not probe
++     * the missing column again (the cache remembers it is absent). */
++    rc |= sp_db_record_block(db, "xec_nocoin_test", "XEC", 200, 0.5, "miner1",
++                             "pending", 0.0, "cd");
++    rc |= sp_db_record_block(db, "xec_nocoin_test", "XEC", 201, 0.5, "miner1",
++                             "pending", 0.0, "ce");
+ 
+-    {
++    /* Optional: hold a lock on the shares table for hold_ms so the next
++     * INSERT is slow but alive; sp_db_flush must wait for it, not abandon. */
++    pthread_t lock_thread;
++    int have_lock = 0;
++    struct lock_ctx lctx;
++
++    if (hold_ms > 0) {
++        char portstr[8];
++        PGconn *lc;
++        PGresult *lres;
++
++        snprintf(portstr, sizeof(portstr), "%u", (unsigned)cfg.port);
++        lc = PQsetdbLogin(cfg.host, portstr, NULL, NULL, cfg.database, cfg.user, "");
++        if (lc == NULL || PQstatus(lc) != CONNECTION_OK) {
++            fprintf(stderr, "db_test: cannot open the lock connection\n");
++            if (lc != NULL) {
++                PQfinish(lc);
++            }
++            rc |= 1;
++        } else {
++            lres = PQexec(lc, "BEGIN; LOCK TABLE shares_xec_test IN ACCESS EXCLUSIVE MODE");
++            if (lres == NULL || PQresultStatus(lres) != PGRES_COMMAND_OK) {
++                fprintf(stderr, "db_test: cannot lock shares_xec_test: %s\n",
++                        lres != NULL ? PQresultErrorMessage(lres) : "no result");
++                PQclear(lres);
++                PQfinish(lc);
++                rc |= 1;
++            } else {
++                PQclear(lres);
++                lctx.conn = lc;
++                lctx.hold_ms = hold_ms;
++                if (pthread_create(&lock_thread, NULL, lock_releaser, &lctx) == 0) {
++                    have_lock = 1;
++                } else {
++                    (void)PQexec(lc, "ROLLBACK");
++                    PQfinish(lc);
++                    rc |= 1;
++                }
++            }
++        }
++    }
++
++    if (async && threads > 0) {
++        pthread_t tids[MAX_STRESS_THREADS];
++        struct prod_ctx ctx[MAX_STRESS_THREADS];
++        int running = threads;
++        int started = 0;
++        double t0 = now_ms();
++
++        for (int i = 0; i < threads; i++) {
++            int ops = shares / threads + (i < shares % threads ? 1 : 0);
++
++            ctx[i].db = db;
++            ctx[i].ops = ops;
++            ctx[i].base = 1000000 + (uint64_t)i * 100000;
++            ctx[i].running = &running;
++            if (pthread_create(&tids[i], NULL, producer_main, &ctx[i]) != 0) {
++                __atomic_sub_fetch(&running, 1, __ATOMIC_RELEASE);
++                break;
++            }
++            started++;
++        }
++        /* Flush concurrently with the producers, like a shutdown or metrics
++         * caller would; a timeout here is expected and ignored. */
++        while (__atomic_load_n(&running, __ATOMIC_ACQUIRE) > 0) {
++            (void)sp_db_flush(db);
++            struct timespec ts = {.tv_sec = 0, .tv_nsec = 2000000};
++            nanosleep(&ts, NULL);
++        }
++        for (int i = 0; i < started; i++) {
++            pthread_join(tids[i], NULL);
++        }
++        session_ms = now_ms() - t0;
++        printf("db_test: stress threads=%d ops=%d elapsed_ms=%.2f\n", started,
++               shares, session_ms);
++    } else {
+         double t0 = now_ms();
+         for (int i = 0; i < shares; i++) {
+             /* Two pools in async mode exercise the per-pool grouping of the
+@@ -86,6 +241,11 @@ int main(int argc, char **argv)
+         }
+         session_ms = now_ms() - t0;
+     }
++    /* Invalid UTF-8 from a miner must not poison the transaction: it is
++     * sanitized ("bad??") before reaching PostgreSQL (UTF8 database). */
++    rc |= sp_db_record_share(db, "xec2_test", "XEC", 9000, 1.5, 2.5,
++                             0.0000000004, "miner1", "bad\xff\xfe", "test/1.0",
++                             "127.0.0.1", "stratum", "00fc");
+     if (async) {
+         struct sp_db_metrics m;
+         double t0 = now_ms();
+@@ -108,8 +268,27 @@ int main(int argc, char **argv)
+             fprintf(stderr, "db_test: async flush check failed\n");
+             rc |= 1;
+         }
++        if (hold_ms > 0 && (frc != 0 || drain_ms < (double)hold_ms - 500.0)) {
++            fprintf(stderr,
++                    "db_test: slow-lock drain check failed (rc=%d drain_ms=%.1f "
++                    "hold_ms=%d)\n", frc, drain_ms, hold_ms);
++            rc |= 1;
++        }
++        if (threads > 0 &&
++            (m.written != m.enqueued || m.pending != 0 ||
++             m.failed != 0 || m.dropped != 0)) {
++            fprintf(stderr,
++                    "db_test: stress invariant failed (enqueued=%llu written=%llu "
++                    "pending=%llu failed=%llu dropped=%llu)\n",
++                    (unsigned long long)m.enqueued,
++                    (unsigned long long)m.written,
++                    (unsigned long long)m.pending,
++                    (unsigned long long)m.failed,
++                    (unsigned long long)m.dropped);
++            rc |= 1;
++        }
+         /* Leave a tail queued on purpose: sp_db_close must drain it. */
+-        for (int i = 0; i < 50; i++) {
++        for (int i = 0; i < 50 && threads == 0; i++) {
+             const char *pool = (i % 2) ? "xec2_test" : "xec_test";
+ 
+             if (sp_db_record_share(db, pool, "XEC", 5000 + (uint64_t)i, 1.5,
+@@ -125,6 +304,9 @@ int main(int argc, char **argv)
+                shares, session_ms,
+                session_ms > 0.0 ? (double)shares * 1000.0 / session_ms : 0.0);
+     }
++    if (have_lock) {
++        pthread_join(lock_thread, NULL);
++    }
+ 
+     {
+         struct sp_db_block blocks[8];
+diff --git a/tests/db_test.sh b/tests/db_test.sh
+index 88f32b2..2d430c9 100755
+--- a/tests/db_test.sh
++++ b/tests/db_test.sh
+@@ -70,6 +70,8 @@ CREATE TABLE shares_xec_test (
+     created             TIMESTAMP NOT NULL DEFAULT NOW()
+ );
+ CREATE TABLE shares_xec2_test (LIKE shares_xec_test INCLUDING ALL);
++CREATE TABLE shares_xec_thr_test (LIKE shares_xec_test INCLUDING ALL);
++CREATE TABLE shares_xec2_thr_test (LIKE shares_xec2_test INCLUDING ALL);
+ CREATE TABLE blocks_xec_test (
+     id                          BIGSERIAL PRIMARY KEY,
+     poolid                      VARCHAR(64) NOT NULL,
+@@ -87,6 +89,8 @@ CREATE TABLE blocks_xec_test (
+     coin                        VARCHAR(10) NOT NULL DEFAULT 'XEC',
+     created                     TIMESTAMP NOT NULL DEFAULT NOW()
+ );
++CREATE TABLE blocks_xec_nocoin_test (LIKE blocks_xec_test INCLUDING ALL);
++ALTER TABLE blocks_xec_nocoin_test DROP COLUMN coin;
+ CREATE TABLE miners (
+     id              BIGSERIAL PRIMARY KEY,
+     poolid          VARCHAR(64) NOT NULL,
+@@ -120,6 +124,12 @@ run_db "$DBTEST" "$ROOT" "$PORT" sp_test spiral_test disable 0 2
+ run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 0 1000
+ run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 1 1000
+ 
++# Multi-producer stress with a concurrent sp_db_flush (all 4000 ops must land).
++DBTEST_THREADS=8
++export DBTEST_THREADS
++run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 1 4000
++unset DBTEST_THREADS
++
+ SHARES=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+     "SELECT count(*) FROM shares_xec_test")
+ SHARES2=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+@@ -132,13 +142,38 @@ STATS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+     "SELECT count(*) FROM poolstats")
+ WORKERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+     "SELECT count(DISTINCT worker) FROM shares_xec_test")
++THR=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
++    "SELECT count(*) FROM shares_xec_thr_test")
++THR2=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
++    "SELECT count(*) FROM shares_xec2_thr_test")
++BAD=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
++    "SELECT count(*) FROM shares_xec2_test WHERE worker = 'bad??'")
++NOCOIN=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
++    "SELECT count(*) FROM blocks_xec_nocoin_test")
+ 
+ # The async run leaves 50 shares queued on purpose: sp_db_close drains them,
+ # so a mismatch here means the shutdown flush is broken. The async run also
+ # splits shares between two pools to exercise per-pool batch grouping.
+-if [ "$SHARES" != "1529" ] || [ "$SHARES2" != "525" ] || [ "$BLOCKS" != "4" ] || \
+-   [ "$MINERS" != "1" ] || [ "$STATS" != "4" ] || [ "$WORKERS" != "2" ]; then
+-    echo "FAIL db test: rows shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS stats=$STATS workers=$WORKERS"
++if [ "$SHARES" != "1529" ] || [ "$SHARES2" != "530" ] || [ "$BLOCKS" != "5" ] || \
++   [ "$MINERS" != "1" ] || [ "$STATS" != "5" ] || [ "$WORKERS" != "2" ] || \
++   [ "$THR" != "2000" ] || [ "$THR2" != "2000" ] || [ "$BAD" != "5" ] || \
++   [ "$NOCOIN" != "10" ]; then
++    echo "FAIL db test: rows shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS stats=$STATS workers=$WORKERS thr=$THR/$THR2 bad_utf8=$BAD nocoin=$NOCOIN"
++    exit 1
++fi
++
++# Slow but alive database: the shares INSERT waits 6 s on a table lock with a
++# 10 s statement timeout. sp_db_flush must observe the progress and wait, not
++# abandon the batch after its old fixed 5 s watchdog. The same run probes the
++# missing coin column of the blocks table exactly once (cached after the
++# first failure); the probe is visible as a server-side ERROR statement.
++BEFORE=$(wc -l < "$ROOT/pg.log")
++run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 1 2 10000 6000 \
++    >"$ROOT/slowlock.log" 2>&1
++PROBES=$(tail -n +"$((BEFORE + 1))" "$ROOT/pg.log" | \
++    grep -c 'STATEMENT:.*INSERT INTO blocks_xec_nocoin_test' || true)
++if [ "$PROBES" != "1" ]; then
++    echo "FAIL db test: coin-column probes=$PROBES (expected 1, cache not honored)"
+     exit 1
+ fi
+-echo "db test: OK TCP+Unix socket+async (shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS poolstats=$STATS)"
++echo "db test: OK TCP+Unix socket+async (shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS poolstats=$STATS stress=$((THR + THR2)))"
+diff --git a/tests/dbq_test.c b/tests/dbq_test.c
+index 53f9eb7..a5658a3 100644
+--- a/tests/dbq_test.c
++++ b/tests/dbq_test.c
+@@ -111,6 +111,26 @@ static void test_batch_window(void)
+     sp_dbq_destroy(q);
+ }
+ 
++static void test_full_batch_no_wait(void)
++{
++    struct sp_dbq *q = NULL;
++    struct sp_dbq_op ops[8];
++    double t0;
++    double elapsed;
++
++    CHECK(sp_dbq_init(&q, 64, 4, 250) == 0);
++    for (uint64_t i = 0; i < 4; i++) {
++        struct sp_dbq_op op = share_op(i);
++        CHECK(sp_dbq_push(q, &op) == 0);
++    }
++    t0 = now_ms();
++    CHECK(sp_dbq_pop_batch(q, ops, 4, 1000) == 4);
++    elapsed = now_ms() - t0;
++    /* A batch that is already full must not keep waiting for its window. */
++    CHECK(elapsed < 100.0);
++    sp_dbq_destroy(q);
++}
++
+ static void test_stop_drain(void)
+ {
+     struct sp_dbq *q = NULL;
+@@ -269,6 +289,7 @@ int main(void)
+ {
+     test_fifo_and_drop();
+     test_batch_window();
++    test_full_batch_no_wait();
+     test_stop_drain();
+     test_concurrent();
+     test_invalid_args();
+diff --git a/tests/unit.c b/tests/unit.c
+index eaf8e66..d2496da 100644
+--- a/tests/unit.c
++++ b/tests/unit.c
+@@ -538,6 +538,22 @@ static void test_log_sanitize(void)
+     CHECK(strstr(buf, "worker") != NULL);
+ }
+ 
++static void test_utf8_sanitize(void)
++{
++    char buf[64];
++
++    /* Valid sequences are preserved (2, 3 and 4 byte forms). */
++    snprintf(buf, sizeof(buf), "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80");
++    CHECK(sp_utf8_sanitize(buf) == strlen("caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80"));
++    CHECK(strcmp(buf, "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80") == 0);
++
++    /* Lone continuation, overlong, surrogate, >U+10FFFF, truncated, 0xFF. */
++    snprintf(buf, sizeof(buf), "a\x80""b\xc0\x80""c\xed\xa0\x80""d\xf4\x90\x80\x80"
++                              "e\xe2\x82""f\xff");
++    (void)sp_utf8_sanitize(buf);
++    CHECK(strcmp(buf, "a?b??c???d????e??f?") == 0);
++}
++
+ static void test_prevhash(void)
+ {
+     uint8_t display[32], stratum[32], header[32];
+@@ -633,6 +649,7 @@ static void test_config(void)
+     CHECK(cfg->coins[0].test_template.nbits == 0x207fffffu);
+     CHECK(cfg->coins[0].test_template.merkle_count == 1);
+     CHECK(cfg->global.log_level == SP_LOG_DEBUG);
++    CHECK(cfg->db.async == 1); /* C extension default: async writer on */
+     unlink(path);
+ 
+     {
+@@ -697,6 +714,14 @@ static void test_config_db_compat(void)
+     CHECK(strcmp(cfg->db.sslmode, "verify-full") == 0);
+     CHECK(strcmp(cfg->db.sslrootcert, "/etc/ssl/root.crt") == 0);
+     CHECK(cfg->db.max_connections == 1000);
++    CHECK(cfg->db.async == 1); /* absent key keeps the documented default on */
++    unlink(path);
++
++    /* async is a C extension defaulting to on; an explicit false wins. */
++    CHECK(write_config_with_db("  host: h\n  user: u\n  database: d\n"
++                               "  async: false\n", path, sizeof(path)) == 0);
++    CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
++    CHECK(cfg->db.async == 0);
+     unlink(path);
+ 
+     /* Go default when no SSL key is present: require. */
+@@ -734,6 +759,31 @@ static void test_config_db_compat(void)
+     free(cfg);
+ }
+ 
++static void test_config_ports(void)
++{
++    struct sp_config *cfg = calloc(1, sizeof(*cfg));
++    char err[256];
++
++    CHECK(cfg != NULL);
++    if (cfg == NULL) {
++        return;
++    }
++    /* A Stratum V2-only coin is a valid listener configuration. */
++    sp_config_test_defaults(cfg);
++    cfg->coins[0].stratum_port = 0;
++    cfg->coins[0].stratum_v2_port = 6333;
++    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
++
++    /* The HTTP API port must not collide with a stratum listener: the pool
++     * would start and then fail to bind the API. */
++    cfg->global.api_enabled = 1;
++    cfg->global.api_port = 6333;
++    CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
++    cfg->global.api_port = 8090;
++    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
++    free(cfg);
++}
++
+ static void test_share_validation(void)
+ {
+     struct sp_config *cfg = calloc(1, sizeof(*cfg));
+@@ -876,8 +926,10 @@ int main(void)
+     test_authority_token();
+     test_sv2_encoding();
+     test_log_sanitize();
++    test_utf8_sanitize();
+     test_config();
+     test_config_db_compat();
++    test_config_ports();
+     test_share_validation();
+     test_version_rolling();
+     test_submitblock_result();

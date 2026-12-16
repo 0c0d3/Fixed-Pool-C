@@ -28,6 +28,11 @@ const char *sp_log_level_name(enum sp_log_level level);
 /* Replace control bytes so untrusted strings cannot inject log lines. */
 void sp_log_sanitize(char *s);
 
+/* Replace every byte that is not part of a valid UTF-8 sequence with '?'.
+ * json-c (unlike Go's encoding/json) accepts invalid UTF-8 inside strings and
+ * re-emits it verbatim; PostgreSQL rejects such bytes in a UTF8 database. */
+size_t sp_utf8_sanitize(char *s);
+
 #define SP_LOGD(lg, ...) sp_log((lg), SP_LOG_DEBUG, __VA_ARGS__)
 #define SP_LOGI(lg, ...) sp_log((lg), SP_LOG_INFO, __VA_ARGS__)
 #define SP_LOGW(lg, ...) sp_log((lg), SP_LOG_WARN, __VA_ARGS__)

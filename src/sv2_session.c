@@ -187,7 +187,9 @@ static void split_identity(const char *identity, char *address, size_t addr_cap,
 
 static struct sv2_channel *find_channel(struct sv2_session *s, uint32_t id)
 {
-    for (size_t i = 0; i < s->channel_count; i++) {
+    /* Slots are sparse after a CloseChannel: channel_count is only the number
+     * of live channels, not the highest used slot. Scan the whole table. */
+    for (size_t i = 0; i < SP_SV2_MAX_CHANNELS; i++) {
         if (s->channels[i].used && s->channels[i].id == id) {
             return &s->channels[i];
         }
@@ -590,6 +592,7 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
     char vbits_hex[9];
     uint32_t mask;
     uint32_t bits;
+    double share_diff;
     int rc;
 
     if (extended) {
@@ -636,6 +639,9 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
         send_share_error(s, channel_id, seq, SP_SV2_ERR_INVALID_JOB_ID);
         return;
     }
+    /* Snapshot the per-job difficulty: retarget/vardiff below can evict this
+     * job entry from the channel's ring before the success message is built. */
+    share_diff = ref->difficulty;
     if (sp_job_manager_snapshot(&s->pool->job, &j) != 0 ||
         strcmp(j.id, ref->pool_job_id) != 0) {
         SP_LOGW(s->pool->log, "sv2 share rejected channel=%u seq=%u job=%u reason=stale", channel_id, seq, job_id);
@@ -729,7 +735,7 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
         size_t out_len = 0;
         if (sp_sv2_encode_submit_success(s->outbuf, SP_SV2_SESSION_MAX_MSG, &out_len,
                                         channel_id, seq, 1,
-                                        share_sum(ref->difficulty)) == 0) {
+                                        share_sum(share_diff)) == 0) {
             (void)sv2_send_logged(s, out_len);
         }
     }
@@ -895,7 +901,6 @@ static void handle_set_custom_target(struct sv2_session *s, const uint8_t *paylo
     }
     /* Only an honored request pins the channel difficulty; an ignored one
      * must not silently disable vardiff. */
-    ch->manual_diff = 1;
     {
         struct sp_target t;
         u256_le_to_target_be(m.max_target, &t);
@@ -903,6 +908,7 @@ static void handle_set_custom_target(struct sv2_session *s, const uint8_t *paylo
             return;
         }
     }
+    ch->manual_diff = 1;
     if (d < 0.001) {
         d = 0.001;
     }
@@ -1025,6 +1031,8 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
     char err[256];
     int rc = -1;
     unsigned pre_setup = 0;
+    time_t last_activity;
+    time_t setup_started;
 
     if (pool == NULL || !pool->sv2_keys_ok) {
         return -1;
@@ -1055,9 +1063,29 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
     }
     set_socket_timeouts(fd, 60, 10);
 
+    last_activity = time(NULL);
+    setup_started = last_activity;
     while (!__atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, 1000);
+        int pr;
+        time_t now = time(NULL);
+
+        /* Deadlines mirroring the Go V2 server (PreSetupTimeout 10s,
+         * ReadTimeout afterwards) and the V1 idle timeout. Without them an
+         * idle or slowloris connection pins a session slot forever: the
+         * poll() below never calls recv(), so SO_RCVTIMEO cannot fire. */
+        if (!s->setup_done) {
+            if (now - setup_started >= 10) {
+                SP_LOGW(pool->log, "sv2 pre-setup timeout coin=%s",
+                        pool->coin->symbol);
+                break;
+            }
+        } else if (pool->coin->conn_timeout_s > 0 &&
+                   now - last_activity >= pool->coin->conn_timeout_s) {
+            SP_LOGW(pool->log, "sv2 idle timeout coin=%s", pool->coin->symbol);
+            break;
+        }
+        pr = poll(&pfd, 1, 1000);
 
         if (pr < 0 && errno != EINTR) {
             break;
@@ -1078,6 +1106,7 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
                     break;
                 }
             }
+            last_activity = time(NULL);
             if (sp_sv2_decode_header(s->inbuf, &ext, &msg_type, &msg_len) != 0 ||
                 frame_len != SP_SV2_HEADER_SIZE + (size_t)msg_len) {
                 SP_LOGW(pool->log, "sv2 invalid header coin=%s; closing",

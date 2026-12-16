@@ -101,15 +101,22 @@ static int aead_decrypt(const uint8_t key[32], uint64_t counter, const uint8_t *
 /* Raw fd I/O                                                          */
 /* ------------------------------------------------------------------ */
 
+/* A peer that stops reading (or trickles bytes) must not pin the session
+ * thread forever: give up after this many seconds without progress, like the
+ * V1 write path does. */
+#define SP_NOISE_IO_STALL_LIMIT 30
+
 static int read_full(int fd, void *buf, size_t len)
 {
     uint8_t *p = buf;
     size_t done = 0;
+    time_t last_progress = time(NULL);
 
     while (done < len) {
         ssize_t n = recv(fd, p + done, len - done, 0);
         if (n > 0) {
             done += (size_t)n;
+            last_progress = time(NULL);
             continue;
         }
         if (n == 0) {
@@ -120,7 +127,8 @@ static int read_full(int fd, void *buf, size_t len)
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             struct pollfd pfd = {.fd = fd, .events = POLLIN};
-            if (poll(&pfd, 1, 10000) <= 0) {
+            if (poll(&pfd, 1, 10000) <= 0 ||
+                time(NULL) - last_progress > SP_NOISE_IO_STALL_LIMIT) {
                 return -1;
             }
             continue;
@@ -134,11 +142,13 @@ static int write_full(int fd, const void *buf, size_t len)
 {
     const uint8_t *p = buf;
     size_t done = 0;
+    time_t last_progress = time(NULL);
 
     while (done < len) {
         ssize_t n = send(fd, p + done, len - done, MSG_NOSIGNAL);
         if (n > 0) {
             done += (size_t)n;
+            last_progress = time(NULL);
             continue;
         }
         if (n == 0) {
@@ -149,7 +159,8 @@ static int write_full(int fd, const void *buf, size_t len)
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-            if (poll(&pfd, 1, 10000) <= 0) {
+            if (poll(&pfd, 1, 10000) <= 0 ||
+                time(NULL) - last_progress > SP_NOISE_IO_STALL_LIMIT) {
                 return -1;
             }
             continue;

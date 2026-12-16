@@ -447,3 +447,282 @@ El harness existe completo, exige sudo solo para leer el config root-only, redac
 ## Veredicto Ronda 7: **OK**
 
 Investigación cerrada con causa raíz bien evidenciada (bloque válido que perdió la carrera; `inconclusive` mal clasificado como fallo → PENDING), hipótesis alternativas descartadas con evidencia, fix commiteado con tests unitarios/mock y documentación en `RESULT.md`. Pendiente menor: correr la suite completa sobre el commit y actualizar `evidence/test.log` (el actual es previo al fix). La fila PENDING histórica queda visible como `orphan` por reconciliación del panel; no se evidenció corrección directa en la DB de producción.
+
+---
+
+# Ronda 8 — Auditoría profunda de bugs del pool C + fixes
+
+- Ventana: 2026-12-15 13:43 → 14:20 (-03:00), 13 snapshots cada ~3 min. Solo lectura: no compilé, no ejecuté tests, no usé sudo, no edité código.
+- Estado de partida: HEAD `5f9fb73`; el binario en producción corresponde a `8514a4c` ("Fix 10 bugs found in deep review…", presente en la historia). 4 procesos del pool C en producción desde 08:16 (`/etc/spiral-pool-c/{dgb,btc,bch,xec}.yaml`). Árbol git limpio. Disco 26 G libres (77 %).
+
+## Snapshots (fechados)
+
+| Hora (-03:00) | Estado observado |
+|---|---|
+| 13:43:21 | T0: árbol limpio, HEAD `5f9fb73` (con `8514a4c` en historia). Producción: 4 procesos C desde 08:16. Disco 26 G (77 %). |
+| 13:46:38 | Sin cambios. |
+| 13:49:45 | Sin cambios. |
+| 13:52:51 | Corre `make test` baseline (salida a `/tmp/opencode/baseline-test.log`, fuera del proyecto). |
+| 13:56:00 | Baseline terminado OK (`db test: OK TCP+Unix socket`); evidencia regenerada 13:53:31-48 (real-node, sv2-interop, dgb-parallel, cutover dry-run). |
+| 13:59:07 | Sin cambios. |
+| 14:02:16 | Sin cambios. |
+| 14:05:24 | Sin cambios (último toque de archivos: 13:53:48; hueco posterior de 14 min 23 s, bajo el umbral de 15 min). |
+| 14:08:31 | Arrancan los fixes: `src/share.c` 14:08:11 y `src/stratum.c` 14:08:28 (`git status`: 2 archivos M). |
+| 14:10:51 | `stratum.c` 14:08:48; `src/job.c` 14:10:34. |
+| 14:14:03 | `job.c` 14:11:03, `sv2_noise.c` 14:11:49, `sv2_session.c`/`api.c`/`stratum.c` 14:12:30; evidencia regenerada 14:13:18-34. 6 módulos M. |
+| 14:17:10 | `tests/rpc_mock_test.py` 14:17:01. Sin commit. |
+| 14:20:17 | `rpc_mock_test.py` 14:19:42; los 6 archivos de `src/` re-tocados 14:20:09. Cierre con **7 archivos M sin commitear**. Disco 26 G (77 %). |
+
+## Gates
+
+### Auditoría
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Bugs reales encontrados con archivo:línea e impacto? | **SÍ, varios en curso (ventana incompleta)** | Revisados en el diff: (1) version rolling con clear-then-set borraba bits del daemon dentro de la máscara → shares rolled rechazadas y bloque con versión inválida (`src/share.c`, diff de `sp_share_validate`; ahora OR como los mineros y el Go). (2) La máscara anunciada podía incluir bits ya fijados por el daemon (DGB v9.26.3 `0x00800000`) → ahora `effective &= ~base.version` (`src/stratum.c`, handle_configure). (3) El rebroadcast periódico mandaba `clean_jobs=true` aunque el template no cambiara → mineros descartaban trabajo en cada intervalo (`src/stratum.c`, `sp_pool_refresh_job`). (4) Noise NX: un act3 fragmentado de 80 B se tomaba como "sin act3" y los bytes sobrantes rompían el frame reader → conexión muerta; ahora acumula hasta 80 B con tope de 1 s (`src/sv2_noise.c`). (5) API usaba `"orphan"` en vez de `"orphaned"` (`src/api.c`). Además `src/job.c` tiene un rework grande (266 líneas, +varint/serialización) que no revisé línea por línea. |
+| ¿Confirmados con test/razonamiento? | **Razonamiento sí; test pendiente** | Cada diff trae justificación técnica concreta (p. ej. `sv2_noise.c`: "Stopping at 48 bytes made a fragmented 80-byte act3 look like 'no act3'"). Los tests se están actualizando (`rpc_mock_test.py` +241 líneas en el diff), pero al cierre **no se observó una corrida nueva** de unit/test sobre estos cambios. |
+| ¿Fixes aplicados con regresión? | **Aplicados; regresión NO verificada** | Fixes en el árbol (7 archivos M) pero sin build/test posterior observado en la ventana. |
+| ¿Cuántos quedan abiertos y por qué? | **No determinable aún** | No hay documento de auditoría publicado (ni `docs/AUDIT*.md` ni commit). El frente seguía trabajando al cierre. |
+
+### Énfasis: camino del bloque completo
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| Coinbase witness / merkle / versión / submitblock | **Parcialmente revisado** | Versión: bug real corregido en `share.c` y `stratum.c` (ver arriba). `job.c` rework de 266 líneas (serialización/varint) en curso. El witness commitment ya existía de la Ronda 6 (`job.c` coinb2 + `sp_coinbase_to_witness`). No verifiqué el diff completo de `job.c`. |
+| Coherencia job validado vs bloque enviado | **En foco, sin cierre** | Los fixes de versión apuntan justo a esa coherencia (header hasheado = header enviado). Sin test final observado. |
+
+### Concurrencia
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿TSan corrido con stress? | **NO en esta ventana** | No se observaron builds/procesos TSan ni logs nuevos; la evidencia regenerada (13:53/14:13) fue de harness real-node/sv2-interop/dgb-parallel/cutover, no de TSan. |
+
+### Honestidad
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Se afirma un bug sin evidencia? | **NO en lo revisado** | Los comentarios de los diffs citan causa concreta y contexto (BIP320, Go reference, act3 fragmentado). |
+| ¿Se afirma "libre de bugs"? | **NO observado** | No hay declaración publicada aún (sin documento final ni commit). |
+
+### Repo
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Commit local con fixes y documentación? | **NO al cierre de la ventana** | `git log`: último commit `5f9fb73`; `git status`: `M src/api.c job.c share.c stratum.c sv2_noise.c sv2_session.c tests/rpc_mock_test.py`. |
+| ¿Sin secretos? | **Sin secretos observados** | En los diffs revisados no aparecen credenciales ni claves. |
+
+### Transversal
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| Pool de producción intacto | **SÍ en lo observado** | 4 procesos C de producción (desde 08:16) siguieron corriendo; no se tocaron. No hubo cutover de los fixes en esta ventana. |
+| Sin sudo por el agente | **SÍ** | Yo no usé sudo; no se observaron procesos sudo del frente. |
+| Espacio en disco | **OK** | 26 G libres (77 %). |
+
+## ATASCADO
+
+**No.** Hueco máximo sin archivos tocados: 13:53:48 → 14:08:11 = 14 min 23 s (< 15 min). Sin errores repetidos.
+
+## Veredicto Ronda 8: **EN CURSO**
+
+La auditoría profunda está encontrando bugs reales de impacto (version rolling/BIP320 en el camino del bloque, `clean_jobs` en rebroadcast, act3 fragmentado en Noise NX, status de API) y aplicándolos en el árbol, pero al cierre de la ventana **no había commit, ni documento de auditoría, ni corrida de tests/TSan sobre los cambios**: no es posible aún contar abiertos ni confirmar regresiones. Se recomienda revisar el commit final, su documentación y la evidencia de test/TSan cuando el frente cierre.
+
+---
+
+# Ronda 9 — Auditoría profunda (cierre) + FF-DBASYNC (escritura asíncrona a Postgres)
+
+- Ventana: 2026-12-15 14:31 → 15:04 (-03:00), 12 snapshots cada ~3 min. Solo lectura: no compilé, no ejecuté tests, no usé sudo, no edité código.
+- Producción: 4 procesos del pool C corriendo (`/etc/spiral-pool-c/*.yaml`); `spiralpool.service` (Go) `inactive`, mismo estado al inicio y al cierre. No se tocó.
+
+## Snapshots (fechados)
+
+| Hora (-03:00) | Estado observado |
+|---|---|
+| 14:31:46 | Auditoría en curso (sin commit): `tests/unit.c` 14:21, `sv2_interop_local_test.py` 14:23, `rpc_mock_test.py` 14:24, `job.c` 14:25, `sv2_session.c` 14:27, `stratum.c` 14:30. `make test` corriendo. Sin archivos dbasync. Disco 26 G (77 %). |
+| 14:34:54 | Auditoría sigue: `api.c` 14:32, `sv2_session.c` 14:33, `job.c` 14:34; evidencia regenerada 14:33-34. |
+| 14:37:59 | `BUG-HUNT-REPORT.md` 14:36:07 y `RESULT.md` 14:36:32 actualizados. Sin commit. |
+| 14:41:16 | Verificado `evidence/bughunt-2026-12-15/` (make/test/test-asan/tsan/fuzz, 07:54-07:57). **FF-DBASYNC arranca**: `src/dbq.h` 14:40:12, `src/dbq.c` 14:40:50. `BUG-HUNT-REPORT.md` 14:41:14. |
+| 14:44:33 | Buighunt: TSan 0 warnings y fuzz 100k crashes=0 en sus logs. DBASYNC integra `dbq` en `db.h`/`config.{h,c}`/`stratum.c` (14:42-14:43). |
+| 14:47:44 | **Commit de la auditoría: `117c775`** "Deep audit of production paths: version rolling, coinbase outputs, SV2" (14:47:19). DBASYNC: `db.c` 14:46 con cola/hilo escritor, `tests/dbq_test.c` 14:47. |
+| 14:50:56 | DBASYNC: `db_test.{c,sh}` 14:48-14:49, `Makefile` 14:50. |
+| 14:54:06 | `evidence/async-db-2026-12-15/` creado: `build.log` 14:52, `make test` corriendo, `config.example.yaml` 14:52, `db.c` 14:53. |
+| 14:57:13 | Evidencia: `test.log` (writer `queue=4096 batch=128`; `enqueued=1053 written=1053 dropped=0`; db_test async `shares=1000 session_ms=1.35 drain_ms=73.81`), `build-final.log`, `test-final.log`, `test-asan.log` 14:57, `DESIGN.md` 14:55, `dbq.c` 14:56. |
+| 15:00:23 | `tsan.log` 14:57 (0 warnings), `fuzz.log` 14:57 (100k, crashes=0), `bench.log` 14:57, `RESULT.md` 14:58 con sección DBASYNC y mediciones, `db.c` 14:59:54, `db_test.c` 15:00. |
+| 15:03:46 | Cierre: `evidence/async-db-2026-12-15/README.md` 15:01, `build-final.log` 15:01, `test-final.log` 15:03:40. **Sin commit de DBASYNC** (árbol con 11 M + 4 ??). Producción igual; disco 26 G (77 %). |
+
+## Gates
+
+### Auditoría (frente 1)
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Cerró con commit y documento? | **SÍ** | Commit `117c775` (14:47:19, autor 0c0d3) con mensaje de causa por fix; documento `BUG-HUNT-REPORT.md` (pasada 1: SP-01..SP-10 con base `d6b70eb`; pasada 2: SP-11..SP-22 con base `5f9fb73`) y `RESULT.md`. |
+| ¿Bugs confirmados con evidencia? | **SÍ (22 bugs, todos FIXED declarados)** | `BUG-HUNT-REPORT.md:11-111` (pasada 1) y `:160-173` (pasada 2). Verificado por mí en los diffs/commits: SP-01 (cuerpo RPC de 64 KiB → bloque grande no submitable, `rpc.c`), SP-11 (version rolling OR en `share.c`), SP-12 (`mask &= ~job.version` en `stratum.c`), SP-13 (`clean_jobs`/cadencia en `job.c`+`stratum.c`), SP-14 (salidas MinerFund/StakingRewards de XEC), SP-15 (oracle commitment DGB), SP-16 (act3 fragmentado), SP-19 (`orphaned`). |
+| ¿Fixes aplicados con regresión? | **SÍ, declarado** | `BUG-HUNT-REPORT.md:204-205`: "Every regression was run against the pre-fix sources first (temporary git stash…) and fails there, passes with the fix". Muestreo: tests actualizados (`unit.c`, `rpc_mock_test.py`, `sv2_interop_local_test.py`). No re-ejecuté nada. |
+| ¿Cuántos quedan abiertos y por qué? | **0 abiertos de los 22; 12 riesgos residuales declarados** | `BUG-HUNT-REPORT.md:113-136` y `:175-189`: p. ej. refresh no rebroadcast si solo cambian txs/coinbasevalue, `strtoul` de 32 bits, base58 mainnet-only, decoders sin chequeo de HRP, act3 espera hasta 2 s, clasificación de bloques con 1 RPC por fila, config de exactamente 4 MiB rechazado. |
+| ¿Tests/TSan post-fix? | **SÍ** | `evidence/bughunt-2026-12-15/`: make/test/test-asan/tsan/fuzz (07:54-07:57). `tsan.log`: **0** warnings TSan; `fuzz.log`: 100k, crashes=0. El reporte cita 224 PASS/0 FAIL en test y 149 PASS/0 FAIL en ASan (`BUG-HUNT-REPORT.md:143-147`). |
+
+### FF-DBASYNC (frente 2)
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Cola acotada y hilo escritor? | **SÍ** | `src/dbq.h` (cola MPSC acotada, operaciones por valor), `src/dbq.c`, hilo escritor en `src/db.c:56-58`; log real: `async writer started queue=4096 batch=128 ops/5 ms` y `writer stopped enqueued=1053 written=1053 dropped=0 failed=0 batches=9 max_batch=128 drain_ms=5.44` (`evidence/async-db-2026-12-15/test.log`). |
+| ¿ACK antes de encolar (sin cambio)? | **SÍ por diseño declarado** | `RESULT.md:417-418`: el ACK al minero se manda antes del INSERT; en async se encola después del ACK. (No recorrí todo el call site; verificado el orden declarado y el no-bloqueo de productores.) |
+| ¿Backpressure/drop declarado (no silencioso)? | **SÍ** | `dbq.h:48-50`: `push` nunca bloquea y devuelve 1 si se descarta ("the caller must report it"); `db.c:555-575`: incrementa `m_dropped`, llama `db_warn_drop` (rate-limited) y devuelve error; comentario de política en `db.c:550-554`. |
+| ¿Flush al shutdown? | **SÍ** | `sp_db_flush()`/`sp_db_close()` drenan; evidencia de drenado (`drain_ms=5.44`, pending=0) y `db_test` valida que un tail de 50 shares sin flush explícito se drena en close (`RESULT.md:486-488`). |
+| ¿Bloques síncronos? | **SÍ** | `sp_db_record_block` → `record_block_sync` (`src/db.c:1120-1129`); declarado en `RESULT.md:433-434`. |
+| ¿Tests (unit + Postgres efímero)? | **SÍ** | `tests/dbq_test.c` (política de cola sin DB), `tests/db_test.{c,sh}` extendidos: TCP+Unix+async con Postgres efímero (`db test: OK TCP+Unix socket+async (shares=2054 blocks=4 miners=1 poolstats=4)`). |
+| ¿Medición antes/después? | **SÍ** | `RESULT.md:466`: encolado 1.34 ms → ~746k shares/s; persistencia 76.10 ms → ~13.2k ops/s; lote 8 (máx 128). Drenado de shutdown con 50 pendientes: 5.18 ms (`RESULT.md:468-470`). Bench síncrono vs async (`RESULT.md:488`); `bench.log` del frente: 148204 shares/s de validación. |
+| ¿ASan/TSan? | **SÍ** | `evidence/async-db-2026-12-15/test-asan.log` y `tsan.log` (0 warnings; el hilo escritor real corre bajo TSan contra Postgres efímero, `RESULT.md:489-490`). `fuzz.log`: 100k, crashes=0. |
+| ¿Commit? | **NO al cierre** | A las 15:03:46 el árbol seguía sucio (`src/dbq.{c,h}`, `tests/dbq_test.c` sin trackear; `db.c`, `db.h`, `config`, `Makefile`, `docs/DESIGN.md`, `RESULT.md`, tests M). Último commit: `117c775`. |
+
+### Honestidad
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Se afirma mejora sin medir? | **NO** | DBASYNC tiene medición antes/después (`RESULT.md:466`) y aclara cuándo conviene (`:472`); también declara costos y el caso de pocos mineros. |
+| ¿Se afirma "libre de bugs"? | **NO** | `BUG-HUNT-REPORT.md` lista 12 riesgos residuales y no declara ausencia de bugs; el commit dice "Deep audit", no "bug-free". |
+
+### Transversal
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| Pool de producción intacto | **SÍ en lo observado** | 4 procesos C (`/etc/spiral-pool-c/`) siguieron corriendo; `spiralpool.service` (Go) `inactive` igual que al inicio; no se reinició ni modificó nada. |
+| Sin sudo por el agente | **SÍ** | No ejecuté sudo; no se observaron procesos sudo de los frentes. |
+| Espacio en disco | **OK** | 26 G libres (77 %). |
+
+## ATASCADO
+
+**No.** Hueco máximo sin archivos tocados en la ventana: 14:37:59 → 14:41:16 ≈ 3 min 17 s (y en la Ronda 8 el máximo fue 14 min 23 s). Sin errores repetidos.
+
+## Veredicto Ronda 9
+
+- **Auditoría profunda: OK.** Cerró con documento (`BUG-HUNT-REPORT.md`), commit `117c775`, 22 bugs corregidos con evidencia y regresiones declaradas, 12 riesgos residuales explícitos, y logs post-fix de test/ASan/TSan/fuzz (TSan 0 reports, fuzz 100k crashes=0).
+- **FF-DBASYNC: EN CURSO.** La implementación está completa en lo observado: cola acotada con drop reportado, hilo escritor con batching, bloques síncronos, flush al shutdown, tests de política y con Postgres efímero, ASan/TSan limpios y medición antes/después documentada. Al cierre de la ventana **faltaba el commit** (árbol sucio) y una última re-corrida terminó a las 15:03:40; falta confirmar el commit y que la evidencia final corresponda a él.
+
+> Seguimiento: el commit pendiente de la Ronda 9 se completó después de esa ventana: `e8455e8` "DB: async batched PostgreSQL writes from the pool C" (15:08:32). Es el HEAD al inicio de la Ronda 10.
+
+---
+
+# Ronda 10 — Auditoría fina final (residuales, async, regresiones, differential C vs Go)
+
+- Ventana: 2026-12-15 15:36 → 16:12 (-03:00), 13 snapshots cada ~3 min. Solo lectura: no compilé, no ejecuté tests, no usé sudo, no edité código.
+- HEAD al inicio: `e8455e8` (desplegado en las 4 pools según la orden). Producción: 4 procesos del pool C (`/etc/spiral-pool-c/*.yaml`); `spiralpool.service` (Go) `inactive`. Disco 26 G libres (77 %).
+
+## Snapshots (fechados)
+
+| Hora (-03:00) | Estado observado |
+|---|---|
+| 15:36:54 | Árbol limpio (solo `SUPERVISOR.md` M); sin actividad en 30 min; HEAD `e8455e8`. |
+| 15:40:01 | Sin cambios. |
+| 15:43:05 | Sin cambios. |
+| 15:46:11 | Sin cambios. |
+| 15:49:17 | `src/job.c` 15:47:13: entry point test-only `sp_job_build_from_template` bajo `#ifdef SP_TEST_BUILD` para el harness diferencial (no entra al binario de producción). |
+| 15:52:30 | Harness diferencial creado: `tests/diff_harness.c` (18 KB), `tests/diff_compare.py`, `tests/diff_test.sh`, target en `Makefile` (15:50-15:52). |
+| 15:55:46 | `src/crypto.{h,c}` 15:55:32 y `tests/unit.c` 15:55:41: fix BIP34/CScriptNum (`OP_0`/`OP_1..OP_16` para alturas ≤16; Core compara el prefijo byte a byte). |
+| 15:58:58 | Overlay Go `tests/go_diff/` completo (README, `zz_diffharness.go` de jobs y shares, `cmd/diffharness/main.go`); property test `tests/prop_test.c`; `Makefile` 15:58:58. |
+| 16:02:05 | Más fixes: `config.c` 16:00, `job.c` 16:01, `stratum.c` 16:01, `dbq_test.c` 16:01. |
+| 16:05:11 | Evidencia regenerada (real-node, sv2-interop, dgb-parallel, cutover dry-run). |
+| 16:08:17 | `prop_test.c` 16:05:32, `crypto.c` 16:05:47, overlay Go re-tocado 16:07:37. Fase de gates: `make test` → `/tmp/opencode/gate_test_final.log` y `make diff-asan DIFF_COUNT=200 DIFF_SEED=3` → `/tmp/opencode/gate_diff_asan.log`. |
+| 16:11:24 | Gates: `make test` OK (`db test: OK TCP+Unix socket+async`); **diff-asan: `cases=200 mismatching_fields=0`**. Evidencia en `evidence/final-audit-2026-12-15/`: `test.log`, `test-asan.log`, `tsan.log`, `fuzz.log`, `bench.log`, `diff-asan.log`, `diff-seed-{1,7,23,42}.log` (16:10:09-12). |
+| 16:11:56 | Cierre: `tsan.log` 0 warnings; `fuzz.log` 100k crashes=0; `bench.log` 149225 shares/s; seeds 1/7/23/42/99 con 400 casos cada uno y 0 mismatches. **Sin commit** (árbol con 9 M + 5 ??). `dgbstratum-ui` **inactive** (el test del log registró "active=1 restored"). Disco 26 G (77 %). |
+
+## Gates
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Se revisaron los riesgos residuales y el código async? | **SÍ en lo observado (parcial)** | `dbq_test.c` extendido (16:01) y gates finales con Postgres efímero async; los residuales del `BUG-HUNT-REPORT.md` no se actualizaron en esta ventana (no hay documento nuevo aún). La corrección de `sp_script_num_push` (crypto) es uno de los residuales BIP34 documentados. |
+| ¿Hay harness diferencial C vs Go con evidencia? | **SÍ** | `tests/diff_harness.c` + `diff_test.sh:19-25` + `diff_compare.py:43-62` + overlay Go `tests/go_diff/` (`go run -tags diffharness`, `GOPROXY=off`). Evidencia: `evidence/final-audit-2026-12-15/diff-asan.log` (`cases=200 mismatching_fields=0`) y `diff-seed-{1,7,23,42}.log` (`cases=400 mismatching_fields=0` cada uno). |
+| ¿Diferencias encontradas y corregidas? | **SÍ** | BIP34/CScriptNum: `sp_script_num_push` sin `OP_0`/`OP_1..OP_16` (`src/crypto.c` diff, verificado por mí); además fixes en `config.c`, `job.c`, `stratum.c`, `crypto.c` (16:00-16:05). |
+| ¿Bugs nuevos con archivo:línea y test? | **SÍ (muestra verificada)** | `crypto.c` (`sp_script_num_push`) + `tests/unit.c` actualizado (15:55). El resto de los fixes no los inspeccioné línea por línea. |
+| ¿Gates completos (test/asan/tsan/fuzz/bench)? | **SÍ** | `evidence/final-audit-2026-12-15/`: `test.log` OK (el único `FAIL` es de un test negativo esperado: "PASS unhealthy coin API fails the check", `test.log:544`), `test-asan.log` 0 FAIL, `tsan.log` 0 warnings, `fuzz.log` 100k crashes=0, `bench.log` 149225 shares/s. |
+| ¿Commit local? | **NO al cierre** | `git log`: HEAD sigue `e8455e8`; `git status`: `M Makefile config.c crypto.{c,h} job.c stratum.c dbq_test.c unit.c` + `?? diff_compare.py diff_harness.c diff_test.sh go_diff/ prop_test.c`. |
+
+### Honestidad
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Se afirma "libre de bugs"? | **NO observado** | Sin documento final ni declaración de ese tipo; el `BUG-HUNT-REPORT.md` previo lista 12 riesgos residuales. |
+| ¿Evidencia real o supuesta? | **REAL en los gates** | Los logs contienen salidas concretas y reproducibles (`cases=N mismatching_fields=0`, `fuzz iterations=100000 crashes=0`, TSan 0). La documentación narrativa de esta ronda aún no existe (sin commit). |
+
+### Transversal
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| Pool de producción intacto (4 unidades) | **4 procesos C corriendo; UI inactiva** | 4 procesos `spiral-pool -config /etc/spiral-pool-c/*.yaml` (PIDs 3383504/3383514/3383526/3383540, reiniciados respecto de la ronda previa). `spiralpool` (Go) `inactive` como antes. **`dgbstratum-ui` está `inactive`** pese a que `test.log` registra "ui check: state saved and restored (active=1)" y "UI unit active state restored" - discrepancia que el usuario debería revisar. Yo no toqué servicios. |
+| Sin sudo por el agente | **SÍ** | No ejecuté sudo; no se observaron procesos sudo del frente. |
+| Espacio en disco | **OK** | 26 G libres (77 %). |
+
+## ATASCADO
+
+**No.** Hueco máximo sin archivos tocados: 15:36:54 → 15:47:13 = 10 min 19 s (< 15 min). Sin errores repetidos.
+
+## Veredicto Ronda 10: **EN CURSO** (gates técnicos verdes, commit pendiente)
+
+El frente entregó un harness diferencial C vs Go genuino con 0 mismatches en 200 casos ASan + 5 seeds de 400 casos, encontró y corrigió al menos un bug real (BIP34/CScriptNum) más fixes en config/job/stratum, y todos los gates finales están verdes y publicados en `evidence/final-audit-2026-12-15/` (test, test-asan, TSan 0 warnings, fuzz 100k, bench, diff). Al cierre **no había commit local** con estos cambios ni documento narrativo, y queda la discrepancia de `dgbstratum-ui` inactiva.
+
+---
+
+# Ronda 11 (interrumpida) — Tres auditores por sector
+
+- Ventana observada: 2026-12-16 01:37 → 01:43 (interrumpida a los ~7 min por el pedido de Ronda 12), con re-chequeos hasta 02:15.
+- Worktrees confirmados: `/tmp/opencode/audit-sector1`, `audit-sector2`, `audit-sector3` (detached en `7bc211b`) + `/tmp/spiral-deploy` (`adf83b7`).
+- Observado: sector3 compilando y corriendo `make tsan` (01:43-01:50). **No se observaron entregables**: ni `docs/AUDIT-SECTOR-{1,2,3}-*.md` ni `patches/audit-sector-*.patch` en ninguno de los tres worktrees hasta 02:15:08. El árbol compartido no fue tocado (HEAD `7bc211b` sin cambios; solo `SUPERVISOR.md` del supervisor).
+- Veredicto: **EN CURSO / no verificable** — ventana truncada antes de que los auditores entregaran; sin evidencia de solapamiento entre worktrees ni de bugs/fixes confirmados.
+
+---
+
+# Ronda 12 — Escalado EH/s (spiral-c-ehs): epoll, midstate, sharding, backpressure
+
+- Ventana: 2026-12-16 01:44 → 02:15 (-03:00), 10 snapshots cada ~3 min. Solo lectura: no compilé, no ejecuté nada, no usé sudo, no edité código.
+- Worktree del frente: `/tmp/opencode/audit-ehs` (detached en `7bc211b`, creado 01:43). El árbol compartido no se tocó (verificado: HEAD `7bc211b`; solo `SUPERVISOR.md` modificado por mí).
+- Producción durante la ventana: 4 procesos `spiral-pool-c -config /etc/spiral-pool-c/{dgb,btc,bch,xec}.yaml` corriendo como usuario `spiralpool` (PIDs 3409747/3409750/3409753/3409757). Las units consultadas por nombre (`spiralpool`, `dgb-pool-c`, …) responden `inactive`; los procesos reales son los 4 del pool C. Disco: 24-25 G libres (79 %).
+
+## Snapshots (fechados)
+
+| Hora (-03:00) | Estado observado |
+|---|---|
+| 01:44:10 | T0: worktree `audit-ehs` recién creado (01:43:06); sin entregables EHS; sin `epoll` en `src/`. |
+| 01:47:18 | Sin cambios. |
+| 01:50:24 | Sin cambios en `audit-ehs`; `audit-sector3` corriendo `make tsan` (01:50). |
+| 01:53:31 | `tests/loadgen.c` (01:52:01, 21 KB). |
+| 01:56:40 | `loadgen.c` revisado (01:55:34), `tests/load_test.py` (01:55:16), `Makefile` (01:55:27). Diseño: mina shares reales validándolas con la matemática del propio pool (`loadgen.c:4-10`), flags `--conns/--rate/--duration`, soak por defecto 60 s (`:602`), buffers de latencia. |
+| 01:59:49 | Corrida corta del loadgen: 16 conexiones, 800 shares/s, 8 s (`/tmp/opencode/audit-ehs/build/loadgen --port 58005 …`). |
+| 02:02:56 | `loadgen.c` (02:00:32). Sin `epoll` en `src/`. |
+| 02:06:02 | `loadgen.c` (02:03:08), `tests/bench.c` (02:04:54). |
+| 02:09:12 | `load_test.pyc` y `gmon.out` (profiling de la corrida). |
+| 02:12:22 | `src/crypto.{c,h}` y `src/share.h` (02:11-02:12). |
+| 02:15:00 | Midstate implementado: `sp_sha256_midstate_init` / `sp_sha256d_from_midstate` (`src/crypto.h:23-28`, `src/crypto.c:26-46`) y uso en `src/share.c` (02:13:57); `src/sv2_session.c` (02:14:25), `src/stratum.c` (02:14:49). |
+| 02:15:08 | Cierre: **sin `epoll` en `src/`**, sin `patches/epoll-ehs.patch` ni `docs/EHS-DESIGN.md`. Disco 24 G (79 %). |
+
+## Gates
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Epoll event-driven real? | **NO observado aún** | `grep -rln epoll src/` en el worktree: sin coincidencias a las 02:15:08. |
+| ¿Midstate? | **PARCIAL (primitivas implementadas)** | `struct sp_sha256_midstate` y funciones (`src/crypto.h:23-28`, `src/crypto.c:26-46`); aplicado en `share.c` (02:13:57). No verifiqué aún el uso "por job" en el dispatch. |
+| ¿Sharding/atomics? | **NO observado aún** | Sin cambios en `stratum.h`/stats hasta el cierre. |
+| ¿Backpressure con métricas? | **NO observado aún** | Sin archivos ni métricas publicadas hasta el cierre. |
+| ¿Generador de carga con soak ≥ 60 s y ≥ 1 EH/s equivalente? | **Generador creado; medición EH/s NO demostrada** | `tests/loadgen.c` existe y corre (corrida de 8 s a 800 shares/s, 01:59; soak por defecto 60 s `:602`), pero no hay corrida de soak ni cálculo de shares/s equivalente a ≥1 EH/s publicado. La equivalencia `shares/s = H/s /(diff*2^32)` no la vi documentada todavía. |
+| ¿CPU/memoria acotadas? ¿Latencia p50/p99? | **NO VERIFICADO** | Hay `gmon.out` (profiling) y buffers de latencia en el loadgen, pero sin resultados p50/p99 publicados. |
+| ¿Suite funcional completa en verde (V1, d=, vardiff, duplicados, baneo)? | **NO evidenciada para este worktree** | No hay logs de test/asan/tsan/fuzz del worktree `audit-ehs` publicados en la ventana. (El `make tsan` observado fue de `audit-sector3`.) |
+| ¿Patch y docs entregados? | **NO al cierre** | `patches/` y `docs/` sin `epoll-ehs.patch` ni `EHS-DESIGN.md`; `RESULT.md` del worktree no se actualizó en la ventana. |
+| ¿No tocó el árbol compartido ni producción? | **SÍ (correcto)** | Todo el trabajo en `/tmp/opencode/audit-ehs`; HEAD del árbol principal sigue `7bc211b`; producción no se tocó. |
+| Honestidad: ¿se afirma 1 EH/s sin medición? ¿extrapolación sin declarar? | **NO observado (sin afirmaciones aún)** | No hay documento de diseño ni RESULT con afirmaciones de rendimiento en la ventana; nada que sobrevenda. |
+
+### Transversal
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| Producción intacta (4 units como spiralpool, APIs) | **4 procesos C corriendo como `spiralpool`** | PIDs 3409747/3409750/3409753/3409757 (`/usr/local/bin/spiral-pool-c`). No toqué nada. Las APIs no las probé (no sondeé puertos de producción sin necesidad). |
+| Sin sudo por los agentes | **SÍ** | Yo no usé sudo; no se observaron procesos sudo en la ventana. |
+| Sin solapamiento entre worktrees | **SÍ en lo observado** | `audit-ehs` es worktree separado; los sectores 1-3 también; el árbol principal no cambió. |
+| Espacio en disco | **OK con tendencia** | 24-25 G libres (79 %); bajó desde 26 G en rondas previas. |
+
+## ATASCADO
+
+**No.** Hueco máximo sin archivos tocados en `audit-ehs`: 01:44:10 → 01:52:01 ≈ 8 min (< 15 min). Sin errores repetidos observados.
+
+## Veredicto Ronda 12: **EN CURSO**
+
+El frente avanzó en la base de medición y la optimización criptográfica: `tests/loadgen.c` (mina shares reales con la matemática del pool, soak configurable), `bench.c`, profiling y **midstate** en `crypto.{h,c}` aplicado a `share.c`. Al cierre de la ventana **no había epoll en `src/`**, ni sharding/backpressure, ni soak de ≥60 s, ni cálculo EH/s demostrado, ni `patches/epoll-ehs.patch`/`docs/EHS-DESIGN.md`, ni gates de test publicados. No hay afirmaciones de rendimiento que sobrevendan nada; falta el entregable final para evaluar el gate de 1 EH/s.

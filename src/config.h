@@ -60,7 +60,7 @@ struct sp_coin {
     char coinbase_script_hex[513]; /* optional output-script override */
     uint16_t stratum_port;
     uint16_t stratum_tls_port;
-    uint16_t stratum_v2_port; /* parsed; Stratum V2 not implemented */
+    uint16_t stratum_v2_port; /* SV2 listener port (Noise NX) */
     int extranonce2_size;
     struct sp_tls_config tls;
     double initial_difficulty;

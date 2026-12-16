@@ -52,6 +52,66 @@ void sp_log_sanitize(char *s)
     }
 }
 
+size_t sp_utf8_sanitize(char *s)
+{
+    size_t r = 0;
+    size_t w = 0;
+
+    if (s == NULL) {
+        return 0;
+    }
+    while (s[r] != '\0') {
+        unsigned char c = (unsigned char)s[r];
+        size_t len = 0;
+
+        if (c < 0x80) {
+            len = 1;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            len = 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            len = 3;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            len = 4;
+        }
+        if (len > 1) {
+            size_t k;
+            int ok = 1;
+
+            for (k = 1; k < len; k++) {
+                if (((unsigned char)s[r + k] & 0xC0) != 0x80) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok && len == 3) {
+                unsigned char c1 = (unsigned char)s[r + 1];
+                /* Reject overlongs, surrogates and > U+10FFFF. */
+                if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 > 0x9F)) {
+                    ok = 0;
+                }
+            } else if (ok && len == 4) {
+                unsigned char c1 = (unsigned char)s[r + 1];
+                if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 > 0x8F)) {
+                    ok = 0;
+                }
+            }
+            if (ok) {
+                for (k = 0; k < len; k++) {
+                    s[w++] = s[r++];
+                }
+                continue;
+            }
+        } else if (len == 1) {
+            s[w++] = s[r++];
+            continue;
+        }
+        s[w++] = '?';
+        r++;
+    }
+    s[w] = '\0';
+    return w;
+}
+
 int sp_logger_init(struct sp_logger *lg, enum sp_log_level level, int json)
 {
     if (lg == NULL) {

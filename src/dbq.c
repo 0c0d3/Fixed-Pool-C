@@ -146,7 +146,8 @@ size_t sp_dbq_pop_batch(struct sp_dbq *q, struct sp_dbq_op *out, size_t max,
     }
     deadline_after(&batch_deadline, q->batch_ms);
     for (;;) {
-        while (q->count == 0 && !q->stopped && !deadline_passed(&batch_deadline)) {
+        while (n < max && q->count == 0 && !q->stopped &&
+               !deadline_passed(&batch_deadline)) {
             pthread_cond_timedwait(&q->not_empty, &q->lock, &batch_deadline);
         }
         if (q->count == 0 || n >= max) {

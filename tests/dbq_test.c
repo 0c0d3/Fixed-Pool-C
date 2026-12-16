@@ -111,6 +111,26 @@ static void test_batch_window(void)
     sp_dbq_destroy(q);
 }
 
+static void test_full_batch_no_wait(void)
+{
+    struct sp_dbq *q = NULL;
+    struct sp_dbq_op ops[8];
+    double t0;
+    double elapsed;
+
+    CHECK(sp_dbq_init(&q, 64, 4, 250) == 0);
+    for (uint64_t i = 0; i < 4; i++) {
+        struct sp_dbq_op op = share_op(i);
+        CHECK(sp_dbq_push(q, &op) == 0);
+    }
+    t0 = now_ms();
+    CHECK(sp_dbq_pop_batch(q, ops, 4, 1000) == 4);
+    elapsed = now_ms() - t0;
+    /* A batch that is already full must not keep waiting for its window. */
+    CHECK(elapsed < 100.0);
+    sp_dbq_destroy(q);
+}
+
 static void test_stop_drain(void)
 {
     struct sp_dbq *q = NULL;
@@ -269,6 +289,7 @@ int main(void)
 {
     test_fifo_and_drop();
     test_batch_window();
+    test_full_batch_no_wait();
     test_stop_drain();
     test_concurrent();
     test_invalid_args();

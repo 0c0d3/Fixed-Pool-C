@@ -906,9 +906,12 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
             __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
             sp_pool_stat_inc(s->pool, 5);
             SP_LOGW(s->pool->log,
-                    "share duplicate coin=%s session=%llu id=%lld worker=%s job=%s nonce=%s (acked, not credited)",
-                    s->pool->coin->symbol, (unsigned long long)s->id, (long long)id, my_worker,
-                    job_id, nonce);
+                    "share duplicate coin=%s session=%llu id=%s worker=%s job=%s nonce=%s (acked, not credited)",
+                    s->pool->coin->symbol, (unsigned long long)s->id,
+                    id != NULL ? json_object_to_json_string_ext(
+                                     id, JSON_C_TO_STRING_PLAIN)
+                               : "null",
+                    my_worker, job_id, nonce);
             /* Same as the Go pool: acknowledge duplicates so miners that retry
                on error stop resubmitting, but never credit them twice. */
             send_result_bool(s, id, 1);
@@ -1245,6 +1248,13 @@ static void session_feed(struct sp_session *s, const char *data, size_t len)
             size_t n = s->line_len;
             if (n > 0 && s->line[n - 1] == '\r') {
                 n--;
+            }
+            if (n == 0) {
+                /* Empty message: the Go reference read loop skips it instead
+                 * of treating it as a parse error. Miners send bare newlines
+                 * as keepalives and must not be banned for that. */
+                s->line_len = 0;
+                continue;
             }
             s->line[n] = '\0';
             session_handle_line(s, s->line, n);
@@ -2254,7 +2264,7 @@ int sp_stratum_fuzz(struct sp_pool *pool, unsigned iterations, uint64_t seed)
              * (larger than buf) length into session_feed. */
             len = (n > 0 && (size_t)n < sizeof(buf)) ? (size_t)n : 0;
         }
-        if (mode < 90 && len < sizeof(buf) - 1) {
+        if (len < sizeof(buf) - 1) {
             buf[len++] = '\n';
         }
         session_feed(s, buf, len);

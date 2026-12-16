@@ -378,6 +378,21 @@ def main():
         parse_err = c.read_until(lambda m: m.get("error") is not None)
         check(parse_err["error"][0] == -32700, "malformed JSON -> -32700")
 
+        # Bare newlines are keepalives: the Go read loop skips empty messages.
+        # They must not be answered with parse errors nor count towards a ban.
+        c3 = Client("127.0.0.1", port)
+        c3.send_raw(b"\n\r\n\n" * 4)
+        c3.send({"id": 1, "method": "mining.subscribe", "params": ["keepalive"]})
+        unexpected = []
+        while True:
+            m = c3.read_line()
+            if m.get("id") == 1:
+                break
+            unexpected.append(m)
+        check(not any(m.get("error") for m in unexpected),
+              "empty keepalive lines are ignored")
+        c3.close()
+
         c.close()
 
         # overlong line: server must answer with an error and close

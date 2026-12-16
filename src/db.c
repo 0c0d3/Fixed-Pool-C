@@ -63,6 +63,8 @@ struct sp_db {
     pthread_mutex_t flush_lock;
     pthread_cond_t flush_cond;
     uint64_t pending;
+    uint64_t progress; /* statements completed, observed by sp_db_flush */
+    int stmt_timeout_ms;
     int abandon; /* set when the shutdown drain deadline expires */
 
     uint64_t m_enqueued;
@@ -359,6 +361,9 @@ static int record_block_sync(struct sp_db *db, const char *pool_id,
             n--;
         } else {
             int rc = result_ok(db, res, "record_block");
+            if (rc == 0) {
+                __atomic_store_n(&db->block_coin_column, 1, __ATOMIC_RELAXED);
+            }
             db_release(db, conn);
             return rc;
         }
@@ -369,11 +374,13 @@ static int record_block_sync(struct sp_db *db, const char *pool_id,
              "($1,$2,$3::double precision,$4,$5,$6::numeric,$7,$8)",
              table);
     res = PQexecParams(conn, sql, n, NULL, vals, NULL, NULL, 0);
-    if (res != NULL && PQresultStatus(res) == PGRES_COMMAND_OK) {
-        __atomic_store_n(&db->block_coin_column, 1, __ATOMIC_RELAXED);
-    }
     {
         int rc = result_ok(db, res, "record_block");
+        /* This statement has no coin column: cache that fact so the next
+         * block row does not retry the doomed variant first. */
+        if (rc == 0) {
+            __atomic_store_n(&db->block_coin_column, 0, __ATOMIC_RELAXED);
+        }
         db_release(db, conn);
         return rc;
     }
@@ -482,6 +489,17 @@ static void copy_str(char *dst, size_t cap, const char *src)
     snprintf(dst, cap, "%s", src != NULL ? src : "");
 }
 
+/* Copy a string that may come from a miner/node and make it valid UTF-8:
+ * PostgreSQL rejects invalid byte sequences in a UTF8 database (which would
+ * fail the whole batched INSERT, losing every share in the batch) and the
+ * JSON API must not emit them either. */
+static const char *clean_str(char *dst, size_t cap, const char *src)
+{
+    snprintf(dst, cap, "%s", src != NULL ? src : "");
+    sp_utf8_sanitize(dst);
+    return dst;
+}
+
 static void wctx_free(struct db_wctx *w)
 {
     free(w->batch);
@@ -524,6 +542,14 @@ static void pending_add(struct sp_db *db)
     pthread_mutex_lock(&db->flush_lock);
     db->pending++;
     pthread_mutex_unlock(&db->flush_lock);
+}
+
+/* Each completed libpq statement is progress: a batch can legitimately take
+ * longer than the watchdog without being stuck (locks, big inserts), and
+ * pending only decreases once the whole batch is done. */
+static void db_note_progress(struct sp_db *db)
+{
+    __atomic_add_fetch(&db->progress, 1, __ATOMIC_RELAXED);
 }
 
 static void pending_done(struct sp_db *db, size_t n, double batch_ms,
@@ -731,6 +757,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
         res = PQexec(conn, "BEGIN");
         ok = res != NULL && PQresultStatus(res) == PGRES_COMMAND_OK;
         PQclear(res);
+        db_note_progress(db);
         if (ok) {
             memset(w->done, 0, n);
             for (size_t k = 0; k < n && ok; k++) {
@@ -747,6 +774,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
                     }
                 }
                 ok = exec_share_run(db, conn, w->group, g, &undefined_coin) == 0;
+                db_note_progress(db);
             }
         }
         for (size_t k = 0; k < n && ok; k++) {
@@ -754,6 +782,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
                 continue;
             }
             ok = exec_single(db, conn, &ops[k]) == 0;
+            db_note_progress(db);
         }
         if (ok) {
             res = PQexec(conn, "COMMIT");
@@ -763,6 +792,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
                         res != NULL ? PQresultErrorMessage(res) : "no result");
             }
             PQclear(res);
+            db_note_progress(db);
             if (ok) {
                 rc = 0;
             }
@@ -771,6 +801,7 @@ static int flush_batch(struct sp_db *db, const struct sp_dbq_op *ops, size_t n)
         }
         res = PQexec(conn, "ROLLBACK");
         PQclear(res);
+        db_note_progress(db);
         if (undefined_coin && attempt == 0 &&
             __atomic_load_n(&db->coin_column, __ATOMIC_RELAXED) != 0) {
             __atomic_store_n(&db->coin_column, 0, __ATOMIC_RELAXED);
@@ -942,6 +973,8 @@ int sp_db_open(struct sp_db **out, const struct sp_db_config *cfg,
     db->log = log;
     db->coin_column = -1;
     db->block_coin_column = -1;
+    db->stmt_timeout_ms =
+        cfg->statement_timeout_ms > 0 ? cfg->statement_timeout_ms : 5000;
     if (pthread_mutex_init(&db->lock, NULL) != 0) {
         free(db);
         return -1;
@@ -1004,6 +1037,8 @@ int sp_db_flush(struct sp_db *db)
     double t0;
     double last_progress;
     uint64_t seen;
+    uint64_t seen_progress;
+    int watchdog_ms;
     int rc = 0;
 
     if (db == NULL || db->queue == NULL) {
@@ -1012,20 +1047,33 @@ int sp_db_flush(struct sp_db *db)
     t0 = now_ms();
     last_progress = t0;
     seen = UINT64_MAX;
+    seen_progress = __atomic_load_n(&db->progress, __ATOMIC_RELAXED);
+    /* A single statement is bounded by statement_timeout; give it a margin
+     * so a slow (but live) statement is not mistaken for a stuck database. */
+    watchdog_ms = db->stmt_timeout_ms + 2000;
+    if (watchdog_ms < SP_DB_DRAIN_TIMEOUT_MS) {
+        watchdog_ms = SP_DB_DRAIN_TIMEOUT_MS;
+    }
     pthread_mutex_lock(&db->flush_lock);
     for (;;) {
         struct timespec deadline;
+        uint64_t progress;
 
         if (db->pending == 0) {
             break;
         }
-        if (db->pending < seen) {
+        progress = __atomic_load_n(&db->progress, __ATOMIC_RELAXED);
+        if (progress != seen_progress) {
+            seen_progress = progress;
+            last_progress = now_ms();
+        } else if (db->pending < seen) {
             seen = db->pending;
             last_progress = now_ms();
         }
         /* Watchdog, not a total deadline: a large backlog still drains as
-         * long as the writer makes progress; only a stuck database aborts. */
-        if (now_ms() - last_progress >= SP_DB_DRAIN_TIMEOUT_MS) {
+         * long as the writer completes statements; only a stuck database
+         * aborts. */
+        if (now_ms() - last_progress >= (double)watchdog_ms) {
             rc = -1;
             break;
         }
@@ -1116,10 +1164,17 @@ int sp_db_record_share(struct sp_db *db, const char *pool_id, const char *coin,
                        const char *worker, const char *useragent, const char *ip,
                        const char *source, const char *hash)
 {
+    char sminer[256];
+    char sworker[256];
+    char sagent[256];
+
     (void)hash;
     if (db == NULL || !valid_identifier(pool_id)) {
         return -1;
     }
+    miner = clean_str(sminer, sizeof(sminer), miner);
+    worker = clean_str(sworker, sizeof(sworker), worker);
+    useragent = clean_str(sagent, sizeof(sagent), useragent);
     if (db->queue != NULL) {
         struct sp_dbq_op op;
 
@@ -1150,18 +1205,24 @@ int sp_db_record_block(struct sp_db *db, const char *pool_id, const char *coin,
                        uint64_t height, double network_difficulty, const char *miner,
                        const char *status, double reward, const char *hash)
 {
+    char sminer[256];
+
     if (db == NULL) {
         return -1;
     }
+    miner = clean_str(sminer, sizeof(sminer), miner);
     return record_block_sync(db, pool_id, coin, height, network_difficulty, miner,
                              status, reward, hash);
 }
 
 int sp_db_upsert_miner(struct sp_db *db, const char *pool_id, const char *address)
 {
+    char saddress[256];
+
     if (db == NULL || !valid_identifier(pool_id) || address == NULL) {
         return -1;
     }
+    address = clean_str(saddress, sizeof(saddress), address);
     if (db->queue != NULL) {
         struct sp_dbq_op op;
 

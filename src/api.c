@@ -17,6 +17,11 @@
 #include <unistd.h>
 
 #define SP_API_VERSION "0.1.0-m1"
+/* HTTP handlers can block on node RPC / PostgreSQL; a single polling thread
+ * would make one slow request stall every other client (including /health).
+ * The handler only touches locked pool getters and per-request objects, so a
+ * small worker pool is safe. */
+#define SP_API_THREADS 4
 
 struct sp_api {
     struct MHD_Daemon *daemon;
@@ -31,6 +36,35 @@ static const char *algorithm_for(const char *symbol)
 {
     (void)symbol;
     return "sha256d";
+}
+
+/* JSON strings must be valid UTF-8. json-c accepts invalid UTF-8 inside parsed
+ * strings and re-emits it verbatim (Go's encoder replaces it), so worker names,
+ * user agents and node subversions can otherwise produce invalid JSON. */
+static struct json_object *json_new_string(const char *s)
+{
+    char stack[256];
+    char *buf = stack;
+    size_t len;
+    struct json_object *o;
+
+    if (s == NULL) {
+        s = "";
+    }
+    len = strlen(s);
+    if (len >= sizeof(stack)) {
+        buf = malloc(len + 1);
+        if (buf == NULL) {
+            return json_object_new_string("");
+        }
+    }
+    memcpy(buf, s, len + 1);
+    sp_utf8_sanitize(buf);
+    o = json_object_new_string(buf);
+    if (buf != stack) {
+        free(buf);
+    }
+    return o;
 }
 
 static void format_hashrate(double h, char *out, size_t cap)
@@ -86,7 +120,7 @@ static json_object *pool_stats_json(struct sp_pool *pool)
     }
     json_object_object_add(o, "connectedMiners", json_object_new_int64((int64_t)st.connections));
     json_object_object_add(o, "poolHashrate", json_object_new_double(hashrate));
-    json_object_object_add(o, "poolHashrateFormatted", json_object_new_string(formatted));
+    json_object_object_add(o, "poolHashrateFormatted", json_new_string(formatted));
     json_object_object_add(o, "sharesPerSecond",
                            json_object_new_double(pool_shares_per_second(pool, &st)));
     json_object_object_add(o, "networkDifficulty",
@@ -124,9 +158,9 @@ static json_object *pool_info_json(struct sp_pool *pool)
         return NULL;
     }
 
-    json_object_object_add(o, "id", json_object_new_string(pool->coin->pool_id));
-    json_object_object_add(coin, "type", json_object_new_string(pool->coin->symbol));
-    json_object_object_add(coin, "algorithm", json_object_new_string(algorithm_for(pool->coin->symbol)));
+    json_object_object_add(o, "id", json_new_string(pool->coin->pool_id));
+    json_object_object_add(coin, "type", json_new_string(pool->coin->symbol));
+    json_object_object_add(coin, "algorithm", json_new_string(algorithm_for(pool->coin->symbol)));
     json_object_object_add(o, "coin", coin);
     json_object_object_add(ports, "stratum", json_object_new_int((int)pool->coin->stratum_port));
     if (pool->coin->stratum_tls_port != 0) {
@@ -135,9 +169,9 @@ static json_object *pool_info_json(struct sp_pool *pool)
     }
     json_object_object_add(o, "ports", ports);
     json_object_object_add(o, "poolStats", pool_stats_json(pool));
-    json_object_object_add(o, "address", json_object_new_string(pool->coin->address));
+    json_object_object_add(o, "address", json_new_string(pool->coin->address));
     json_object_object_add(pay, "enabled", json_object_new_boolean(1));
-    json_object_object_add(pay, "payoutScheme", json_object_new_string("SOLO"));
+    json_object_object_add(pay, "payoutScheme", json_new_string("SOLO"));
     json_object_object_add(pay, "minimumPayment", json_object_new_double(0));
     json_object_object_add(o, "paymentProcessing", pay);
     return o;
@@ -200,53 +234,54 @@ static void block_entry(json_object *arr, uint64_t height, const char *hash,
     json_object_object_add(b, "height", json_object_new_int64((int64_t)height));
     json_object_object_add(b, "block_height",
                            json_object_new_int64((int64_t)height));
-    json_object_object_add(b, "hash", json_object_new_string(hash != NULL ? hash : ""));
+    json_object_object_add(b, "hash", json_new_string(hash != NULL ? hash : ""));
     json_object_object_add(b, "worker",
-                           json_object_new_string(miner != NULL ? miner : ""));
+                           json_new_string(miner != NULL ? miner : ""));
     json_object_object_add(b, "miner",
-                           json_object_new_string(miner != NULL ? miner : ""));
+                           json_new_string(miner != NULL ? miner : ""));
     json_object_object_add(b, "time", json_object_new_int64(when));
     json_object_object_add(b, "timestamp", json_object_new_int64(when));
     json_object_object_add(b, "status",
-                           json_object_new_string(status != NULL ? status
-                                                                 : "pending"));
+                           json_new_string(status != NULL ? status : "pending"));
     json_object_object_add(b, "confirmation", json_object_new_int(0));
     json_object_object_add(b, "confirmations", json_object_new_int(0));
-    json_object_object_add(b, "coinbase", json_object_new_string(""));
+    json_object_object_add(b, "coinbase", json_new_string(""));
     json_object_array_add(arr, b);
 }
 
 /* A pending/submitted block may never have reached the chain (orphan or
  * stale). Ask the node for the canonical hash at that height: if it differs,
- * the recorded block is not in the chain. */
-static const char *classified_block_status(struct sp_pool *pool,
-                                           const char *status, uint64_t height,
-                                           const char *hash)
+ * the recorded block is not in the chain. `out` is caller-owned: the HTTP
+ * handler runs on a libmicrohttpd worker, so no static buffer is allowed. */
+static void classified_block_status(struct sp_pool *pool,
+                                    const char *status, uint64_t height,
+                                    const char *hash, char *out, size_t out_cap)
 {
-    static char out[32];
     char params[48];
     char err[160];
     struct json_object *res;
     const char *node_hash;
 
-    if (status == NULL || hash == NULL || hash[0] == '\0' || height == 0 ||
-        !pool->rpc_ok) {
-        return status;
+    if (status == NULL) {
+        status = "";
+    }
+    snprintf(out, out_cap, "%s", status);
+    if (hash == NULL || hash[0] == '\0' || height == 0 || !pool->rpc_ok) {
+        return;
     }
     if (strcasecmp(status, "pending") != 0 && strcasecmp(status, "submitted") != 0) {
-        return status;
+        return;
     }
     snprintf(params, sizeof(params), "[%llu]", (unsigned long long)height);
     res = sp_rpc_call(&pool->rpc, "getblockhash", params, err, sizeof(err));
     if (res == NULL) {
-        return status; /* height unknown to the node yet, or RPC failed */
+        return; /* height unknown to the node yet, or RPC failed */
     }
     node_hash = json_object_get_string(res);
-    snprintf(out, sizeof(out), "%s",
+    snprintf(out, out_cap, "%s",
              (node_hash != NULL && strcasecmp(node_hash, hash) == 0) ? "confirmed"
                                                                     : "orphaned");
     json_object_put(res);
-    return out;
 }
 
 static json_object *blocks_array_json(struct sp_pool *pool)
@@ -263,10 +298,12 @@ static json_object *blocks_array_json(struct sp_pool *pool)
                                    &total);
         if (n > 0) {
             for (int i = 0; i < n; i++) {
+                char status[32];
+
+                classified_block_status(pool, rows[i].status, rows[i].height,
+                                        rows[i].hash, status, sizeof(status));
                 block_entry(arr, rows[i].height, rows[i].hash, rows[i].miner,
-                            rows[i].created,
-                            classified_block_status(pool, rows[i].status,
-                                                    rows[i].height, rows[i].hash));
+                            rows[i].created, status);
             }
             return arr;
         }
@@ -340,9 +377,8 @@ static json_object *panel_pool_json(struct sp_pool *pool)
             blocksfound = total;
             for (int i = 0; i < n; i++) {
                 char status[33];
-                snprintf(status, sizeof(status), "%s",
-                         classified_block_status(pool, rows[i].status,
-                                                 rows[i].height, rows[i].hash));
+                classified_block_status(pool, rows[i].status, rows[i].height,
+                                        rows[i].hash, status, sizeof(status));
                 for (char *q = status; *q != '\0'; q++) {
                     if (*q >= 'A' && *q <= 'Z') {
                         *q = (char)(*q - 'A' + 'a');
@@ -415,7 +451,7 @@ static json_object *panel_pool_json(struct sp_pool *pool)
     json_object_object_add(o, "networkhashps",
                            json_object_new_double(ni.networkhashps));
     json_object_object_add(o, "networkdiff", json_object_new_double(node_diff));
-    json_object_object_add(o, "version", json_object_new_string(subversion));
+    json_object_object_add(o, "version", json_new_string(subversion));
     json_object_object_add(o, "connections",
                            json_object_new_int64((int64_t)node_connections));
     json_object_object_add(o, "workers", json_object_new_int64((int64_t)nworkers));
@@ -440,15 +476,16 @@ static json_object *panel_pool_json(struct sp_pool *pool)
 
 static json_object *panel_stats_json(struct sp_api *api)
 {
-    struct sp_pool *pool = &api->pools[0];
+    struct sp_pool *pool;
     struct sp_pool_stats st;
     json_object *pool_obj;
     json_object *root;
     json_object *node;
 
-    if (api->pool_count == 0) {
+    if (api->pool_count == 0 || api->pools == NULL) {
         return NULL;
     }
+    pool = &api->pools[0];
     sp_pool_stats_get(pool, &st);
     pool_obj = panel_pool_json(pool);
     if (pool_obj == NULL) {
@@ -475,9 +512,9 @@ static json_object *panel_stats_json(struct sp_api *api)
                                                           ? ni.difficulty
                                                           : st.network_difficulty));
         json_object_object_add(node, "subversion",
-                               json_object_new_string(ni.subversion[0] != '\0'
-                                                          ? ni.subversion
-                                                          : SP_API_SOFTWARE_VERSION));
+                               json_new_string(ni.subversion[0] != '\0'
+                                                   ? ni.subversion
+                                                   : SP_API_SOFTWARE_VERSION));
         json_object_object_add(node, "connections",
                                json_object_new_int64(ni.connections));
     }
@@ -493,16 +530,17 @@ static json_object *panel_stats_json(struct sp_api *api)
 
 static json_object *panel_users_json(struct sp_api *api)
 {
-    struct sp_pool *pool = &api->pools[0];
+    struct sp_pool *pool;
     struct sp_worker_stat workers[256];
     size_t n;
     json_object *root;
     json_object *arr;
     time_t now = time(NULL);
 
-    if (api->pool_count == 0) {
+    if (api->pool_count == 0 || api->pools == NULL) {
         return NULL;
     }
+    pool = &api->pools[0];
     n = sp_pool_workers_get(pool, workers, 256);
     root = json_object_new_object();
     arr = json_object_new_array();
@@ -523,12 +561,12 @@ static json_object *panel_users_json(struct sp_api *api)
         if (w == NULL) {
             continue;
         }
-        json_object_object_add(w, "worker", json_object_new_string(workers[i].worker));
+        json_object_object_add(w, "worker", json_new_string(workers[i].worker));
         json_object_object_add(w, "workername",
-                               json_object_new_string(workers[i].worker));
-        json_object_object_add(w, "user", json_object_new_string(workers[i].worker));
+                               json_new_string(workers[i].worker));
+        json_object_object_add(w, "user", json_new_string(workers[i].worker));
         json_object_object_add(w, "username",
-                               json_object_new_string(workers[i].worker));
+                               json_new_string(workers[i].worker));
         json_object_object_add(w, "hashrate1m", json_object_new_double(hr));
         json_object_object_add(w, "hashrate5m", json_object_new_double(hr));
         json_object_object_add(w, "hashrate15m", json_object_new_double(hr));
@@ -573,7 +611,7 @@ static int not_found(struct sp_api *api, struct MHD_Connection *conn)
     if (o == NULL) {
         return MHD_NO;
     }
-    json_object_object_add(o, "error", json_object_new_string("not found"));
+    json_object_object_add(o, "error", json_new_string("not found"));
     return send_json(api, conn, MHD_HTTP_NOT_FOUND, o);
 }
 
@@ -591,9 +629,9 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
         for (size_t i = 0; i < api->pool_count; i++) {
             json_object_array_add(arr, pool_info_json(&api->pools[i]));
         }
-        json_object_object_add(root, "software", json_object_new_string("spiral-stratum"));
+        json_object_object_add(root, "software", json_new_string("spiral-stratum"));
         json_object_object_add(root, "version",
-                               json_object_new_string(SP_API_VERSION "-V2"));
+                               json_new_string(SP_API_VERSION "-V2"));
         json_object_object_add(root, "pools", arr);
         return send_json(api, conn, MHD_HTTP_OK, root);
     }
@@ -623,7 +661,7 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
             struct sp_pool_stats st;
             json_object *o = json_object_new_object();
             sp_pool_stats_get(pool, &st);
-            json_object_object_add(o, "coin", json_object_new_string(pool->coin->symbol));
+            json_object_object_add(o, "coin", json_new_string(pool->coin->symbol));
             json_object_object_add(o, "difficulty",
                                    json_object_new_double(st.network_difficulty));
             json_object_object_add(o, "height", json_object_new_int64((int64_t)st.height));
@@ -640,13 +678,13 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
                 json_object_object_add(w, "sessionId",
                                        json_object_new_int64((int64_t)workers[i].session_id));
                 json_object_object_add(w, "workerName",
-                                       json_object_new_string(workers[i].worker));
+                                       json_new_string(workers[i].worker));
                 json_object_object_add(w, "minerAddress",
-                                       json_object_new_string(pool->coin->address));
+                                       json_new_string(pool->coin->address));
                 json_object_object_add(w, "userAgent",
-                                       json_object_new_string(workers[i].useragent));
+                                       json_new_string(workers[i].useragent));
                 json_object_object_add(w, "remoteAddr",
-                                       json_object_new_string(workers[i].ip));
+                                       json_new_string(workers[i].ip));
                 json_object_object_add(w, "connectedAt",
                                        json_object_new_int64((int64_t)workers[i].connected_at));
                 json_object_object_add(w, "lastActivity",
@@ -659,8 +697,8 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
                 json_object_array_add(arr, w);
             }
             json_object_object_add(o, "poolId",
-                                   json_object_new_string(pool->coin->pool_id));
-            json_object_object_add(o, "coin", json_object_new_string(pool->coin->symbol));
+                                   json_new_string(pool->coin->pool_id));
+            json_object_object_add(o, "coin", json_new_string(pool->coin->symbol));
             json_object_object_add(o, "total", json_object_new_int64((int64_t)n));
             json_object_object_add(o, "connections", arr);
             return send_json(api, conn, MHD_HTTP_OK, o);
@@ -674,7 +712,7 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
                 json_object_object_add(b, "blockHeight",
                                        json_object_new_int64((int64_t)blocks[i].height));
                 json_object_object_add(b, "status",
-                                       json_object_new_string(blocks[i].submitted
+                                       json_new_string(blocks[i].submitted
                                                                   ? "submitted"
                                                                   : "pending"));
                 json_object_object_add(b, "confirmationProgress",
@@ -683,13 +721,13 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
                                        json_object_new_double(blocks[i].difficulty));
                 json_object_object_add(b, "effort", json_object_new_double(0));
                 json_object_object_add(b, "miner",
-                                       json_object_new_string(blocks[i].miner));
+                                       json_new_string(blocks[i].miner));
                 json_object_object_add(b, "reward", json_object_new_double(0));
-                json_object_object_add(b, "hash", json_object_new_string(blocks[i].hash));
+                json_object_object_add(b, "hash", json_new_string(blocks[i].hash));
                 json_object_object_add(b, "created",
                                        json_object_new_int64((int64_t)blocks[i].found));
                 json_object_object_add(b, "coin",
-                                       json_object_new_string(pool->coin->symbol));
+                                       json_new_string(pool->coin->symbol));
                 json_object_array_add(arr, b);
             }
             return send_json(api, conn, MHD_HTTP_OK, arr);
@@ -729,8 +767,8 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
     }
     if (strcmp(url, "/health") == 0) {
         json_object *o = json_object_new_object();
-        json_object_object_add(o, "status", json_object_new_string("ok"));
-        json_object_object_add(o, "version", json_object_new_string("V2"));
+        json_object_object_add(o, "status", json_new_string("ok"));
+        json_object_object_add(o, "version", json_new_string("V2"));
         json_object_object_add(o, "poolsOnline",
                                json_object_new_int64((int64_t)api->pool_count));
         return send_json(api, conn, MHD_HTTP_OK, o);
@@ -904,15 +942,9 @@ static enum MHD_Result answer(void *cls, struct MHD_Connection *conn, const char
     if (strcmp(method, "GET") != 0 && strcmp(method, "OPTIONS") != 0) {
         return MHD_NO;
     }
-    if (strncmp(url, "/api/", 5) == 0 && !token_ok(api, conn)) {
-        json_object *o = json_object_new_object();
-        if (o == NULL) {
-            return MHD_NO;
-        }
-        json_object_object_add(o, "error", json_object_new_string("unauthorized"));
-        rc = send_json(api, conn, MHD_HTTP_UNAUTHORIZED, o);
-        return (enum MHD_Result)rc;
-    }
+    /* CORS preflight carries no credentials by design (browsers never send
+     * Authorization/X-API-Key on OPTIONS), so it must be answered before the
+     * token check or a token-protected API is unusable from a browser. */
     if (strcmp(method, "OPTIONS") == 0) {
         struct MHD_Response *resp =
             MHD_create_response_from_buffer(0, NULL, MHD_RESPMEM_PERSISTENT);
@@ -928,6 +960,16 @@ static enum MHD_Result answer(void *cls, struct MHD_Connection *conn, const char
                                 "Content-Type, Authorization, X-API-Key");
         rc = MHD_queue_response(conn, MHD_HTTP_NO_CONTENT, resp);
         MHD_destroy_response(resp);
+        return (enum MHD_Result)rc;
+    }
+    if (strncmp(url, "/api", 4) == 0 && (url[4] == '\0' || url[4] == '/') &&
+        !token_ok(api, conn)) {
+        json_object *o = json_object_new_object();
+        if (o == NULL) {
+            return MHD_NO;
+        }
+        json_object_object_add(o, "error", json_new_string("unauthorized"));
+        rc = send_json(api, conn, MHD_HTTP_UNAUTHORIZED, o);
         return (enum MHD_Result)rc;
     }
 
@@ -991,10 +1033,12 @@ int sp_api_start(struct sp_api **out, struct sp_config *cfg, struct sp_pool *poo
     if (have_addr) {
         api->daemon = MHD_start_daemon(flags, cfg->global.api_port, NULL, NULL, &answer,
                                       api, MHD_OPTION_SOCK_ADDR, &addr,
+                                      MHD_OPTION_THREAD_POOL_SIZE, SP_API_THREADS,
                                       MHD_OPTION_END);
     } else {
         api->daemon = MHD_start_daemon(flags, cfg->global.api_port, NULL, NULL, &answer,
-                                      api, MHD_OPTION_END);
+                                      api, MHD_OPTION_THREAD_POOL_SIZE, SP_API_THREADS,
+                                      MHD_OPTION_END);
     }
     if (api->daemon == NULL) {
         snprintf(err, errcap, "cannot start HTTP API on port %u",

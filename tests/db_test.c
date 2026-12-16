@@ -1,11 +1,60 @@
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+#include <libpq-fe.h>
 
 #include "config.h"
 #include "db.h"
 #include "log.h"
+
+#define MAX_STRESS_THREADS 64
+
+struct prod_ctx {
+    struct sp_db *db;
+    int ops;
+    uint64_t base;
+    int *running; /* atomic: decremented when the producer is done */
+};
+
+static void *producer_main(void *arg)
+{
+    struct prod_ctx *p = arg;
+
+    for (int i = 0; i < p->ops; i++) {
+        const char *pool = (i % 2) ? "xec2_thr_test" : "xec_thr_test";
+        (void)sp_db_record_share(p->db, pool, "XEC", p->base + (uint64_t)i, 1.5,
+                                 2.5, 0.0000000004, "miner1",
+                                 (i % 2) ? "worker1" : "worker2", "test/1.0",
+                                 "127.0.0.1", "stratum", "00fd");
+    }
+    __atomic_sub_fetch(p->running, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Holds a table lock for hold_ms, then rolls back. Used to make one INSERT
+ * slow (but not stuck) while sp_db_flush watches it. */
+struct lock_ctx {
+    PGconn *conn;
+    int hold_ms;
+};
+
+static void *lock_releaser(void *arg)
+{
+    struct lock_ctx *l = arg;
+    struct timespec ts = {.tv_sec = l->hold_ms / 1000,
+                          .tv_nsec = (long)(l->hold_ms % 1000) * 1000000L};
+    PGresult *res;
+
+    nanosleep(&ts, NULL);
+    res = PQexec(l->conn, "ROLLBACK");
+    PQclear(res);
+    PQfinish(l->conn);
+    return NULL;
+}
 
 static double now_ms(void)
 {
@@ -25,11 +74,15 @@ int main(int argc, char **argv)
     int opened;
     int async = 0;
     int shares = 2;
+    int threads = 0;
+    int stmt_ms = 5000;
+    int hold_ms = 0;
     double session_ms;
+    const char *threads_env = getenv("DBTEST_THREADS");
 
-    if (argc < 5 || argc > 8) {
+    if (argc < 5 || argc > 10) {
         fprintf(stderr, "usage: db_test <host> <port> <user> <database> "
-                        "[sslmode] [async] [shares]\n");
+                        "[sslmode] [async] [shares] [stmt_timeout_ms] [hold_lock_ms]\n");
         return 2;
     }
     if (argc >= 7) {
@@ -41,6 +94,27 @@ int main(int argc, char **argv)
             shares = 0;
         }
     }
+    if (threads_env != NULL) {
+        threads = atoi(threads_env);
+        if (threads < 0) {
+            threads = 0;
+        }
+        if (threads > MAX_STRESS_THREADS) {
+            threads = MAX_STRESS_THREADS;
+        }
+    }
+    if (argc >= 9) {
+        stmt_ms = atoi(argv[8]);
+        if (stmt_ms < 100) {
+            stmt_ms = 100;
+        }
+    }
+    if (argc >= 10) {
+        hold_ms = atoi(argv[9]);
+        if (hold_ms < 0) {
+            hold_ms = 0;
+        }
+    }
     memset(&cfg, 0, sizeof(cfg));
     cfg.enabled = 1;
     snprintf(cfg.host, sizeof(cfg.host), "%s", argv[1]);
@@ -48,7 +122,7 @@ int main(int argc, char **argv)
     snprintf(cfg.user, sizeof(cfg.user), "%s", argv[3]);
     snprintf(cfg.database, sizeof(cfg.database), "%s", argv[4]);
     snprintf(cfg.sslmode, sizeof(cfg.sslmode), "%s", argc >= 6 ? argv[5] : "disable");
-    cfg.statement_timeout_ms = 5000;
+    cfg.statement_timeout_ms = stmt_ms;
     cfg.max_connections = 2;
     cfg.async = async;
     cfg.queue_size = 4096;
@@ -71,8 +145,89 @@ int main(int argc, char **argv)
     rc |= sp_db_upsert_miner(db, "xec_test", "miner1");
     rc |= sp_db_upsert_miner(db, "xec_test", "miner1");
     rc |= sp_db_record_poolstats(db, "xec_test", 1, 1000.0, 0.5, 0.0000000004, 100);
+    /* Blocks table without the coin column: the second write must not probe
+     * the missing column again (the cache remembers it is absent). */
+    rc |= sp_db_record_block(db, "xec_nocoin_test", "XEC", 200, 0.5, "miner1",
+                             "pending", 0.0, "cd");
+    rc |= sp_db_record_block(db, "xec_nocoin_test", "XEC", 201, 0.5, "miner1",
+                             "pending", 0.0, "ce");
 
-    {
+    /* Optional: hold a lock on the shares table for hold_ms so the next
+     * INSERT is slow but alive; sp_db_flush must wait for it, not abandon. */
+    pthread_t lock_thread;
+    int have_lock = 0;
+    struct lock_ctx lctx;
+
+    if (hold_ms > 0) {
+        char portstr[8];
+        PGconn *lc;
+        PGresult *lres;
+
+        snprintf(portstr, sizeof(portstr), "%u", (unsigned)cfg.port);
+        lc = PQsetdbLogin(cfg.host, portstr, NULL, NULL, cfg.database, cfg.user, "");
+        if (lc == NULL || PQstatus(lc) != CONNECTION_OK) {
+            fprintf(stderr, "db_test: cannot open the lock connection\n");
+            if (lc != NULL) {
+                PQfinish(lc);
+            }
+            rc |= 1;
+        } else {
+            lres = PQexec(lc, "BEGIN; LOCK TABLE shares_xec_test IN ACCESS EXCLUSIVE MODE");
+            if (lres == NULL || PQresultStatus(lres) != PGRES_COMMAND_OK) {
+                fprintf(stderr, "db_test: cannot lock shares_xec_test: %s\n",
+                        lres != NULL ? PQresultErrorMessage(lres) : "no result");
+                PQclear(lres);
+                PQfinish(lc);
+                rc |= 1;
+            } else {
+                PQclear(lres);
+                lctx.conn = lc;
+                lctx.hold_ms = hold_ms;
+                if (pthread_create(&lock_thread, NULL, lock_releaser, &lctx) == 0) {
+                    have_lock = 1;
+                } else {
+                    (void)PQexec(lc, "ROLLBACK");
+                    PQfinish(lc);
+                    rc |= 1;
+                }
+            }
+        }
+    }
+
+    if (async && threads > 0) {
+        pthread_t tids[MAX_STRESS_THREADS];
+        struct prod_ctx ctx[MAX_STRESS_THREADS];
+        int running = threads;
+        int started = 0;
+        double t0 = now_ms();
+
+        for (int i = 0; i < threads; i++) {
+            int ops = shares / threads + (i < shares % threads ? 1 : 0);
+
+            ctx[i].db = db;
+            ctx[i].ops = ops;
+            ctx[i].base = 1000000 + (uint64_t)i * 100000;
+            ctx[i].running = &running;
+            if (pthread_create(&tids[i], NULL, producer_main, &ctx[i]) != 0) {
+                __atomic_sub_fetch(&running, 1, __ATOMIC_RELEASE);
+                break;
+            }
+            started++;
+        }
+        /* Flush concurrently with the producers, like a shutdown or metrics
+         * caller would; a timeout here is expected and ignored. */
+        while (__atomic_load_n(&running, __ATOMIC_ACQUIRE) > 0) {
+            (void)sp_db_flush(db);
+            struct timespec ts = {.tv_sec = 0, .tv_nsec = 2000000};
+            nanosleep(&ts, NULL);
+        }
+        for (int i = 0; i < started; i++) {
+            pthread_join(tids[i], NULL);
+        }
+        session_ms = now_ms() - t0;
+        printf("db_test: stress threads=%d ops=%d elapsed_ms=%.2f\n", started,
+               shares, session_ms);
+    } else {
         double t0 = now_ms();
         for (int i = 0; i < shares; i++) {
             /* Two pools in async mode exercise the per-pool grouping of the
@@ -86,6 +241,11 @@ int main(int argc, char **argv)
         }
         session_ms = now_ms() - t0;
     }
+    /* Invalid UTF-8 from a miner must not poison the transaction: it is
+     * sanitized ("bad??") before reaching PostgreSQL (UTF8 database). */
+    rc |= sp_db_record_share(db, "xec2_test", "XEC", 9000, 1.5, 2.5,
+                             0.0000000004, "miner1", "bad\xff\xfe", "test/1.0",
+                             "127.0.0.1", "stratum", "00fc");
     if (async) {
         struct sp_db_metrics m;
         double t0 = now_ms();
@@ -108,8 +268,27 @@ int main(int argc, char **argv)
             fprintf(stderr, "db_test: async flush check failed\n");
             rc |= 1;
         }
+        if (hold_ms > 0 && (frc != 0 || drain_ms < (double)hold_ms - 500.0)) {
+            fprintf(stderr,
+                    "db_test: slow-lock drain check failed (rc=%d drain_ms=%.1f "
+                    "hold_ms=%d)\n", frc, drain_ms, hold_ms);
+            rc |= 1;
+        }
+        if (threads > 0 &&
+            (m.written != m.enqueued || m.pending != 0 ||
+             m.failed != 0 || m.dropped != 0)) {
+            fprintf(stderr,
+                    "db_test: stress invariant failed (enqueued=%llu written=%llu "
+                    "pending=%llu failed=%llu dropped=%llu)\n",
+                    (unsigned long long)m.enqueued,
+                    (unsigned long long)m.written,
+                    (unsigned long long)m.pending,
+                    (unsigned long long)m.failed,
+                    (unsigned long long)m.dropped);
+            rc |= 1;
+        }
         /* Leave a tail queued on purpose: sp_db_close must drain it. */
-        for (int i = 0; i < 50; i++) {
+        for (int i = 0; i < 50 && threads == 0; i++) {
             const char *pool = (i % 2) ? "xec2_test" : "xec_test";
 
             if (sp_db_record_share(db, pool, "XEC", 5000 + (uint64_t)i, 1.5,
@@ -124,6 +303,9 @@ int main(int argc, char **argv)
         printf("db_test: sync shares=%d session_ms=%.2f rate=%.0f shares/s\n",
                shares, session_ms,
                session_ms > 0.0 ? (double)shares * 1000.0 / session_ms : 0.0);
+    }
+    if (have_lock) {
+        pthread_join(lock_thread, NULL);
     }
 
     {

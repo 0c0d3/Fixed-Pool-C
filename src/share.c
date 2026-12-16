@@ -6,6 +6,10 @@
 
 #define SP_DUP_PREFIX_MAX 64
 
+/* Timestamps near the uint32 wrap (year 2106+) are never legitimate work.
+ * Same cutoff as the Go reference's validateNTime. */
+#define SP_MAX_REASONABLE_NTIME 0xF0000000u
+
 static int parse_hex_u32(const char *hex, uint32_t *out)
 {
     uint8_t b[4];
@@ -94,8 +98,10 @@ int sp_share_validate(const struct sp_job *job, const struct sp_target *share_ta
         snprintf(out->reason, sizeof(out->reason), "Invalid extranonce2");
         return out->error_code;
     }
-    if (parse_hex_u32(ntime_hex, &ntime) != 0 || ntime < job->ntime ||
-        (uint64_t)ntime > (uint64_t)job->ntime + 7200u) {
+    if (parse_hex_u32(ntime_hex, &ntime) != 0 ||
+        ntime > SP_MAX_REASONABLE_NTIME || job->ntime > SP_MAX_REASONABLE_NTIME ||
+        (int64_t)ntime - (int64_t)job->ntime < -7200 ||
+        (int64_t)ntime - (int64_t)job->ntime > 7200) {
         out->error_code = 20;
         snprintf(out->reason, sizeof(out->reason), "Invalid ntime");
         return out->error_code;

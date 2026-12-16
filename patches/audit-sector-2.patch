@@ -1,0 +1,521 @@
+diff --git a/Makefile b/Makefile
+index a0ca526..2ffa630 100644
+--- a/Makefile
++++ b/Makefile
+@@ -121,9 +121,19 @@ $(BUILD)/sv2_client: tests/sv2_client.c $(BUILD)/crypto.o $(BUILD)/sv2_encoding.
+ $(BUILD)/sv2_pubkey: tests/sv2_pubkey.c $(BUILD)/crypto.o $(BUILD)/sv2_noise.o
+ 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+ 
+-test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey
++# Includes sv2_session.c to reach its static channel helpers, so it must not
++# link sv2_session.o as well.
++$(BUILD)/sv2_channel_test: tests/sv2_channel_test.c $(filter-out $(BUILD)/sv2_session.o,$(CORE_OBJS))
++	$(CC) $(STD) $(WARN) -Wno-unused-function $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
++
++$(BUILD)/sv2_timeout_test: tests/sv2_timeout_test.c $(CORE_OBJS)
++	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
++
++test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey $(BUILD)/sv2_channel_test $(BUILD)/sv2_timeout_test
+ 	./$(BUILD)/unit_tests
+ 	./$(BUILD)/prop_test
++	./$(BUILD)/sv2_channel_test
++	./$(BUILD)/sv2_timeout_test
+ 	./$(BUILD)/dbq_test
+ 	python3 tests/client_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool
+diff --git a/src/stratum.c b/src/stratum.c
+index 5360df2..03e423f 100644
+--- a/src/stratum.c
++++ b/src/stratum.c
+@@ -906,9 +906,12 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
+             __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
+             sp_pool_stat_inc(s->pool, 5);
+             SP_LOGW(s->pool->log,
+-                    "share duplicate coin=%s session=%llu id=%lld worker=%s job=%s nonce=%s (acked, not credited)",
+-                    s->pool->coin->symbol, (unsigned long long)s->id, (long long)id, my_worker,
+-                    job_id, nonce);
++                    "share duplicate coin=%s session=%llu id=%s worker=%s job=%s nonce=%s (acked, not credited)",
++                    s->pool->coin->symbol, (unsigned long long)s->id,
++                    id != NULL ? json_object_to_json_string_ext(
++                                     id, JSON_C_TO_STRING_PLAIN)
++                               : "null",
++                    my_worker, job_id, nonce);
+             /* Same as the Go pool: acknowledge duplicates so miners that retry
+                on error stop resubmitting, but never credit them twice. */
+             send_result_bool(s, id, 1);
+@@ -1246,6 +1249,13 @@ static void session_feed(struct sp_session *s, const char *data, size_t len)
+             if (n > 0 && s->line[n - 1] == '\r') {
+                 n--;
+             }
++            if (n == 0) {
++                /* Empty message: the Go reference read loop skips it instead
++                 * of treating it as a parse error. Miners send bare newlines
++                 * as keepalives and must not be banned for that. */
++                s->line_len = 0;
++                continue;
++            }
+             s->line[n] = '\0';
+             session_handle_line(s, s->line, n);
+             s->line_len = 0;
+@@ -2254,7 +2264,7 @@ int sp_stratum_fuzz(struct sp_pool *pool, unsigned iterations, uint64_t seed)
+              * (larger than buf) length into session_feed. */
+             len = (n > 0 && (size_t)n < sizeof(buf)) ? (size_t)n : 0;
+         }
+-        if (mode < 90 && len < sizeof(buf) - 1) {
++        if (len < sizeof(buf) - 1) {
+             buf[len++] = '\n';
+         }
+         session_feed(s, buf, len);
+diff --git a/src/sv2_noise.c b/src/sv2_noise.c
+index 22358af..dc48aea 100644
+--- a/src/sv2_noise.c
++++ b/src/sv2_noise.c
+@@ -101,15 +101,22 @@ static int aead_decrypt(const uint8_t key[32], uint64_t counter, const uint8_t *
+ /* Raw fd I/O                                                          */
+ /* ------------------------------------------------------------------ */
+ 
++/* A peer that stops reading (or trickles bytes) must not pin the session
++ * thread forever: give up after this many seconds without progress, like the
++ * V1 write path does. */
++#define SP_NOISE_IO_STALL_LIMIT 30
++
+ static int read_full(int fd, void *buf, size_t len)
+ {
+     uint8_t *p = buf;
+     size_t done = 0;
++    time_t last_progress = time(NULL);
+ 
+     while (done < len) {
+         ssize_t n = recv(fd, p + done, len - done, 0);
+         if (n > 0) {
+             done += (size_t)n;
++            last_progress = time(NULL);
+             continue;
+         }
+         if (n == 0) {
+@@ -120,7 +127,8 @@ static int read_full(int fd, void *buf, size_t len)
+         }
+         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+             struct pollfd pfd = {.fd = fd, .events = POLLIN};
+-            if (poll(&pfd, 1, 10000) <= 0) {
++            if (poll(&pfd, 1, 10000) <= 0 ||
++                time(NULL) - last_progress > SP_NOISE_IO_STALL_LIMIT) {
+                 return -1;
+             }
+             continue;
+@@ -134,11 +142,13 @@ static int write_full(int fd, const void *buf, size_t len)
+ {
+     const uint8_t *p = buf;
+     size_t done = 0;
++    time_t last_progress = time(NULL);
+ 
+     while (done < len) {
+         ssize_t n = send(fd, p + done, len - done, MSG_NOSIGNAL);
+         if (n > 0) {
+             done += (size_t)n;
++            last_progress = time(NULL);
+             continue;
+         }
+         if (n == 0) {
+@@ -149,7 +159,8 @@ static int write_full(int fd, const void *buf, size_t len)
+         }
+         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+             struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+-            if (poll(&pfd, 1, 10000) <= 0) {
++            if (poll(&pfd, 1, 10000) <= 0 ||
++                time(NULL) - last_progress > SP_NOISE_IO_STALL_LIMIT) {
+                 return -1;
+             }
+             continue;
+diff --git a/src/sv2_session.c b/src/sv2_session.c
+index a41b1dc..25b32b7 100644
+--- a/src/sv2_session.c
++++ b/src/sv2_session.c
+@@ -187,7 +187,9 @@ static void split_identity(const char *identity, char *address, size_t addr_cap,
+ 
+ static struct sv2_channel *find_channel(struct sv2_session *s, uint32_t id)
+ {
+-    for (size_t i = 0; i < s->channel_count; i++) {
++    /* Slots are sparse after a CloseChannel: channel_count is only the number
++     * of live channels, not the highest used slot. Scan the whole table. */
++    for (size_t i = 0; i < SP_SV2_MAX_CHANNELS; i++) {
+         if (s->channels[i].used && s->channels[i].id == id) {
+             return &s->channels[i];
+         }
+@@ -590,6 +592,7 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
+     char vbits_hex[9];
+     uint32_t mask;
+     uint32_t bits;
++    double share_diff;
+     int rc;
+ 
+     if (extended) {
+@@ -636,6 +639,9 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
+         send_share_error(s, channel_id, seq, SP_SV2_ERR_INVALID_JOB_ID);
+         return;
+     }
++    /* Snapshot the per-job difficulty: retarget/vardiff below can evict this
++     * job entry from the channel's ring before the success message is built. */
++    share_diff = ref->difficulty;
+     if (sp_job_manager_snapshot(&s->pool->job, &j) != 0 ||
+         strcmp(j.id, ref->pool_job_id) != 0) {
+         SP_LOGW(s->pool->log, "sv2 share rejected channel=%u seq=%u job=%u reason=stale", channel_id, seq, job_id);
+@@ -729,7 +735,7 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
+         size_t out_len = 0;
+         if (sp_sv2_encode_submit_success(s->outbuf, SP_SV2_SESSION_MAX_MSG, &out_len,
+                                         channel_id, seq, 1,
+-                                        share_sum(ref->difficulty)) == 0) {
++                                        share_sum(share_diff)) == 0) {
+             (void)sv2_send_logged(s, out_len);
+         }
+     }
+@@ -895,7 +901,6 @@ static void handle_set_custom_target(struct sv2_session *s, const uint8_t *paylo
+     }
+     /* Only an honored request pins the channel difficulty; an ignored one
+      * must not silently disable vardiff. */
+-    ch->manual_diff = 1;
+     {
+         struct sp_target t;
+         u256_le_to_target_be(m.max_target, &t);
+@@ -903,6 +908,7 @@ static void handle_set_custom_target(struct sv2_session *s, const uint8_t *paylo
+             return;
+         }
+     }
++    ch->manual_diff = 1;
+     if (d < 0.001) {
+         d = 0.001;
+     }
+@@ -1025,6 +1031,8 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
+     char err[256];
+     int rc = -1;
+     unsigned pre_setup = 0;
++    time_t last_activity;
++    time_t setup_started;
+ 
+     if (pool == NULL || !pool->sv2_keys_ok) {
+         return -1;
+@@ -1055,9 +1063,29 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
+     }
+     set_socket_timeouts(fd, 60, 10);
+ 
++    last_activity = time(NULL);
++    setup_started = last_activity;
+     while (!__atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
+         struct pollfd pfd = {.fd = fd, .events = POLLIN};
+-        int pr = poll(&pfd, 1, 1000);
++        int pr;
++        time_t now = time(NULL);
++
++        /* Deadlines mirroring the Go V2 server (PreSetupTimeout 10s,
++         * ReadTimeout afterwards) and the V1 idle timeout. Without them an
++         * idle or slowloris connection pins a session slot forever: the
++         * poll() below never calls recv(), so SO_RCVTIMEO cannot fire. */
++        if (!s->setup_done) {
++            if (now - setup_started >= 10) {
++                SP_LOGW(pool->log, "sv2 pre-setup timeout coin=%s",
++                        pool->coin->symbol);
++                break;
++            }
++        } else if (pool->coin->conn_timeout_s > 0 &&
++                   now - last_activity >= pool->coin->conn_timeout_s) {
++            SP_LOGW(pool->log, "sv2 idle timeout coin=%s", pool->coin->symbol);
++            break;
++        }
++        pr = poll(&pfd, 1, 1000);
+ 
+         if (pr < 0 && errno != EINTR) {
+             break;
+@@ -1078,6 +1106,7 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
+                     break;
+                 }
+             }
++            last_activity = time(NULL);
+             if (sp_sv2_decode_header(s->inbuf, &ext, &msg_type, &msg_len) != 0 ||
+                 frame_len != SP_SV2_HEADER_SIZE + (size_t)msg_len) {
+                 SP_LOGW(pool->log, "sv2 invalid header coin=%s; closing",
+diff --git a/tests/client_test.py b/tests/client_test.py
+index 54e5bac..32cf84d 100755
+--- a/tests/client_test.py
++++ b/tests/client_test.py
+@@ -378,6 +378,21 @@ def main():
+         parse_err = c.read_until(lambda m: m.get("error") is not None)
+         check(parse_err["error"][0] == -32700, "malformed JSON -> -32700")
+ 
++        # Bare newlines are keepalives: the Go read loop skips empty messages.
++        # They must not be answered with parse errors nor count towards a ban.
++        c3 = Client("127.0.0.1", port)
++        c3.send_raw(b"\n\r\n\n" * 4)
++        c3.send({"id": 1, "method": "mining.subscribe", "params": ["keepalive"]})
++        unexpected = []
++        while True:
++            m = c3.read_line()
++            if m.get("id") == 1:
++                break
++            unexpected.append(m)
++        check(not any(m.get("error") for m in unexpected),
++              "empty keepalive lines are ignored")
++        c3.close()
++
+         c.close()
+ 
+         # overlong line: server must answer with an error and close
+diff --git a/tests/sv2_channel_test.c b/tests/sv2_channel_test.c
+new file mode 100644
+index 0000000..bb581de
+--- /dev/null
++++ b/tests/sv2_channel_test.c
+@@ -0,0 +1,106 @@
++/* Regression test for the SV2 channel table.
++ *
++ * Channels live in fixed slots (alloc_channel returns the first free slot),
++ * so after a CloseChannel the used slots can be sparse while channel_count is
++ * just the number of live channels. find_channel() must not use channel_count
++ * as the scan bound: doing so hides every channel living above the first hole.
++ *
++ * Built by including sv2_session.c so the static helpers are reachable; the
++ * Makefile links this test against the other core objects only (not
++ * sv2_session.o).
++ */
++#include "stratum.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#include "../src/sv2_session.c"
++
++int main(void)
++{
++    struct sp_pool pool;
++    struct sp_logger log;
++    struct sv2_session s;
++    struct sv2_channel *a;
++    struct sv2_channel *b;
++    uint32_t b_id;
++    int failures = 0;
++
++    memset(&pool, 0, sizeof(pool));
++    memset(&s, 0, sizeof(s));
++    if (sp_logger_init(&log, SP_LOG_ERROR, 0) != 0) {
++        fprintf(stderr, "cannot init logger\n");
++        return 1;
++    }
++    pool.log = &log;
++    s.pool = &pool;
++
++    a = alloc_channel(&s);
++    b = alloc_channel(&s);
++    if (a == NULL || b == NULL || s.channel_count != 2) {
++        fprintf(stderr, "FAIL: could not allocate two channels\n");
++        sp_logger_destroy(&log);
++        return 1;
++    }
++    b_id = b->id;
++
++    /* The miner closes the first channel (slot 0 becomes a hole). */
++    {
++        uint32_t id = s.channels[0].id;
++        uint8_t payload[4] = {(uint8_t)id, (uint8_t)(id >> 8), (uint8_t)(id >> 16),
++                             (uint8_t)(id >> 24)};
++        handle_close_channel(&s, payload, sizeof(payload));
++    }
++    if (s.channel_count != 1 || s.channels[0].used) {
++        fprintf(stderr, "FAIL: close did not free slot 0 (count=%zu used=%d)\n",
++                s.channel_count, s.channels[0].used);
++        failures++;
++    }
++    if (find_channel(&s, b_id) != b) {
++        fprintf(stderr, "FAIL: channel %u is invisible after closing a lower slot\n",
++                b_id);
++        failures++;
++    }
++    if (find_channel(&s, 999) != NULL) {
++        fprintf(stderr, "FAIL: find_channel returned a channel for an unknown id\n");
++        failures++;
++    }
++
++    /* A newly allocated channel reuses the hole; both must stay reachable. */
++    {
++        struct sv2_channel *c = alloc_channel(&s);
++        if (c == NULL || find_channel(&s, c->id) != c || find_channel(&s, b_id) != b) {
++            fprintf(stderr, "FAIL: reused slot hides another channel\n");
++            failures++;
++        }
++    }
++
++    /* A zero custom target cannot be converted to a difficulty: the request is
++     * rejected and must not pin the channel (manual_diff disables vardiff). */
++    {
++        struct sp_coin coin;
++        uint8_t payload[36];
++
++        memset(&coin, 0, sizeof(coin));
++        coin.allow_miner_override = 1;
++        pool.coin = &coin;
++        memset(payload, 0, sizeof(payload));
++        payload[0] = (uint8_t)b_id;
++        payload[1] = (uint8_t)(b_id >> 8);
++        payload[2] = (uint8_t)(b_id >> 16);
++        payload[3] = (uint8_t)(b_id >> 24);
++        handle_set_custom_target(&s, payload, sizeof(payload));
++        if (b->manual_diff != 0) {
++            fprintf(stderr,
++                    "FAIL: rejected zero custom target pinned the channel\n");
++            failures++;
++        }
++        pool.coin = NULL;
++    }
++
++    sp_logger_destroy(&log);
++    if (failures == 0) {
++        printf("OK sv2 channel table\n");
++    }
++    return failures == 0 ? 0 : 1;
++}
+diff --git a/tests/sv2_timeout_test.c b/tests/sv2_timeout_test.c
+new file mode 100644
+index 0000000..e83aa48
+--- /dev/null
++++ b/tests/sv2_timeout_test.c
+@@ -0,0 +1,142 @@
++/* Regression test: an SV2 session that goes idle after SetupConnection must
++ * be closed by the server after the coin's connection timeout.
++ *
++ * Before the fix sp_sv2_session_run() had no deadline at all: it only polled
++ * the socket, so SO_RCVTIMEO could never fire and the session (thread + fd)
++ * stayed alive forever. The Go V2 server sets a pre-setup deadline and a
++ * ReadTimeout for exactly this reason (internal/stratum/v2/server.go).
++ */
++#include "stratum.h"
++#include "sv2.h"
++#include "sv2_noise.h"
++
++#include <poll.h>
++#include <pthread.h>
++#include <sodium.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++struct srv_arg {
++    int fd;
++    struct sp_pool *pool;
++    int rc;
++};
++
++static void *server_thread(void *p)
++{
++    struct srv_arg *a = p;
++
++    a->rc = sp_sv2_session_run(a->fd, a->pool);
++    close(a->fd);
++    return NULL;
++}
++
++int main(void)
++{
++    struct sp_pool pool;
++    struct sp_coin coin;
++    struct sp_logger log;
++    struct sp_sv2_keys keys;
++    struct sp_sv2_noise noise;
++    struct srv_arg arg;
++    pthread_t th;
++    char err[256];
++    char keydir[160];
++    int sv[2];
++    uint8_t buf[512];
++    size_t len = 0;
++    int failures = 0;
++    int closed = 0;
++
++    memset(&pool, 0, sizeof(pool));
++    memset(&coin, 0, sizeof(coin));
++    memset(&noise, 0, sizeof(noise));
++    if (sp_logger_init(&log, SP_LOG_ERROR, 0) != 0) {
++        fprintf(stderr, "FAIL: logger init\n");
++        return 1;
++    }
++    snprintf(keydir, sizeof(keydir), "/tmp/opencode/sv2-timeout-keys-%d",
++             (int)getpid());
++    if (sp_sv2_keys_load(keydir, &keys, &log, err, sizeof(err)) != 0) {
++        fprintf(stderr, "FAIL: key load: %s\n", err);
++        sp_logger_destroy(&log);
++        return 1;
++    }
++    snprintf(coin.symbol, sizeof(coin.symbol), "TST");
++    coin.conn_timeout_s = 2;
++    pool.coin = &coin;
++    pool.log = &log;
++    pool.sv2_keys = keys;
++    pool.sv2_keys_ok = 1;
++
++    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
++        fprintf(stderr, "FAIL: socketpair\n");
++        sp_logger_destroy(&log);
++        return 1;
++    }
++    arg.fd = sv[0];
++    arg.pool = &pool;
++    arg.rc = -1;
++    if (pthread_create(&th, NULL, server_thread, &arg) != 0) {
++        fprintf(stderr, "FAIL: pthread_create\n");
++        close(sv[0]);
++        close(sv[1]);
++        sp_logger_destroy(&log);
++        return 1;
++    }
++
++    if (sp_sv2_noise_client(sv[1], NULL, &noise, NULL, err, sizeof(err)) != 0) {
++        fprintf(stderr, "FAIL: client handshake: %s\n", err);
++        failures++;
++    } else {
++        struct sp_sv2_setup_connection sc;
++
++        memset(&sc, 0, sizeof(sc));
++        sc.protocol = SP_SV2_PROTOCOL_MINING;
++        sc.min_version = SP_SV2_PROTOCOL_VERSION;
++        sc.max_version = SP_SV2_PROTOCOL_VERSION;
++        snprintf(sc.endpoint, sizeof(sc.endpoint), "127.0.0.1");
++        snprintf(sc.vendor, sizeof(sc.vendor), "t");
++        snprintf(sc.hardware, sizeof(sc.hardware), "cpu");
++        snprintf(sc.firmware, sizeof(sc.firmware), "1");
++        snprintf(sc.device, sizeof(sc.device), "dev");
++        if (sp_sv2_encode_setup_connection(buf, sizeof(buf), &len, &sc) != 0 ||
++            sp_sv2_noise_write_frame(&noise, buf, len) != 0 ||
++            sp_sv2_noise_read_frame(&noise, buf, sizeof(buf), &len, err,
++                                    sizeof(err)) != 0) {
++            fprintf(stderr, "FAIL: setup exchange: %s\n", err);
++            failures++;
++        } else {
++            /* Setup done: now stay silent. The server must close us. */
++            struct pollfd pfd = {.fd = sv[1], .events = POLLIN};
++            int pr = poll(&pfd, 1, 8000);
++
++            if (pr > 0 &&
++                sp_sv2_noise_read_frame(&noise, buf, sizeof(buf), &len, err,
++                                        sizeof(err)) != 0) {
++                closed = 1;
++            }
++            if (!closed) {
++                fprintf(stderr,
++                        "FAIL: idle SV2 session still open after 8s "
++                        "(conn_timeout_s=2)\n");
++                failures++;
++            }
++        }
++    }
++
++    if (!closed) {
++        pool.shutdown = 1;
++        shutdown(sv[1], SHUT_RDWR);
++    }
++    close(sv[1]);
++    pthread_join(th, NULL);
++    sodium_memzero(&keys, sizeof(keys));
++    sp_logger_destroy(&log);
++    if (failures == 0) {
++        printf("OK sv2 idle timeout\n");
++    }
++    return failures == 0 ? 0 : 1;
++}

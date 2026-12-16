@@ -1,0 +1,179 @@
+diff --git a/src/job.c b/src/job.c
+index 7348f62..58938bc 100644
+--- a/src/job.c
++++ b/src/job.c
+@@ -615,6 +615,9 @@ int sp_job_manager_load_static(struct sp_job_manager *jm)
+         sp_hex_encode(j.coinb2, n, j.coinb2_hex);
+     }
+     j.merkle_count = t->merkle_count;
++    if (j.merkle_count > SP_MAX_MERKLE) {
++        return -1; /* config validation already enforces this; keep the array bound */
++    }
+     for (size_t i = 0; i < t->merkle_count; i++) {
+         if (sp_hex_decode(t->merkle[i], 64, j.merkle[i], sizeof(j.merkle[i]), NULL) != 0) {
+             return -1;
+@@ -1005,10 +1008,13 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
+             size_t wlen = 0;
+             if (sp_hex_decode(hex, strlen(hex), j->witness_commitment,
+                               sizeof(j->witness_commitment), &wlen) == 0 &&
+-                wlen > 0 && wlen < 253) {
++                wlen >= 2 && wlen < 253 && j->witness_commitment[0] == 0x6a) {
+                 j->witness_commitment_len = wlen;
+                 include = 1;
+             } else {
++                /* A commitment output is an OP_RETURN script. Including
++                 * anything else would make the block invalid; the Go
++                 * reference drops it too. */
+                 SP_LOGW(jm->log, "invalid default_witness_commitment ignored");
+             }
+         }
+diff --git a/src/share.c b/src/share.c
+index ce7b545..7b11a6b 100644
+--- a/src/share.c
++++ b/src/share.c
+@@ -6,6 +6,10 @@
+ 
+ #define SP_DUP_PREFIX_MAX 64
+ 
++/* Timestamps near the uint32 wrap (year 2106+) are never legitimate work.
++ * Same cutoff as the Go reference's validateNTime. */
++#define SP_MAX_REASONABLE_NTIME 0xF0000000u
++
+ static int parse_hex_u32(const char *hex, uint32_t *out)
+ {
+     uint8_t b[4];
+@@ -94,8 +98,10 @@ int sp_share_validate(const struct sp_job *job, const struct sp_target *share_ta
+         snprintf(out->reason, sizeof(out->reason), "Invalid extranonce2");
+         return out->error_code;
+     }
+-    if (parse_hex_u32(ntime_hex, &ntime) != 0 || ntime < job->ntime ||
+-        (uint64_t)ntime > (uint64_t)job->ntime + 7200u) {
++    if (parse_hex_u32(ntime_hex, &ntime) != 0 ||
++        ntime > SP_MAX_REASONABLE_NTIME || job->ntime > SP_MAX_REASONABLE_NTIME ||
++        (int64_t)ntime - (int64_t)job->ntime < -7200 ||
++        (int64_t)ntime - (int64_t)job->ntime > 7200) {
+         out->error_code = 20;
+         snprintf(out->reason, sizeof(out->reason), "Invalid ntime");
+         return out->error_code;
+diff --git a/tests/diff_harness.c b/tests/diff_harness.c
+index c5e40a3..9811a2c 100644
+--- a/tests/diff_harness.c
++++ b/tests/diff_harness.c
+@@ -178,7 +178,9 @@ static void gen_case(struct gen_case *c, unsigned index)
+         c->version |= 0x00800000; /* daemon-fixed bit inside the BIP320 mask */
+     }
+     c->bits = valid_bits[rnd_range(sizeof(valid_bits) / sizeof(valid_bits[0]))];
+-    c->curtime = rnd32() % (0xffffffffu - 7200u);
++    /* Keep the template time below the year-2100 cutoff enforced by the ntime
++     * validator (share.c), so every generated share can be validated. */
++    c->curtime = rnd32() % 0xF0000000u;
+     c->height = rnd_range(2) == 0
+                     ? edge_heights[rnd_range(sizeof(edge_heights) / sizeof(edge_heights[0]))]
+                     : rnd32();
+@@ -206,6 +208,13 @@ static void gen_case(struct gen_case *c, unsigned index)
+         script[3] = 0x21;
+         script[4] = 0xa9;
+         script[5] = 0xed;
++        /* Every few SegWit cases the "commitment" is not an OP_RETURN script:
++         * the Go reference drops it (and with it the coinbase witness), so
++         * the C must not include it either. */
++        if ((strcmp(c->symbol, "DGB") == 0 || strcmp(c->symbol, "BTC") == 0) &&
++            rnd_range(4) == 0) {
++            script[0] = 0x51;
++        }
+         bytes_hex(script, sizeof(script), c->wc);
+     }
+     c->has_oracle = rnd_range(3) != 0;
+diff --git a/tests/unit.c b/tests/unit.c
+index eaf8e66..5aa1b39 100644
+--- a/tests/unit.c
++++ b/tests/unit.c
+@@ -1,4 +1,5 @@
+ #include <fcntl.h>
++#include <json-c/json.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -776,16 +777,42 @@ static void test_share_validation(void)
+ 
+     {
+         struct sp_job j2 = job;
++        struct sp_target easy;
++        char t[9];
++
++        /* Same window as the Go reference: +/- 7200 s around the job time,
++         * and reject timestamps near the uint32 wrap. An easy target keeps
++         * this about ntime, not about mining luck. */
++        CHECK(sp_difficulty_to_target(1e-12, &easy) == 0);
++        j2.ntime = 0x65b00000u;
++        snprintf(t, sizeof(t), "%08x", j2.ntime - 7200u);
++        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
++                                4, j2.id, "0011223344556677", t, "00000000",
++                                NULL, 8, 0, 0, &r) == 0);
++        snprintf(t, sizeof(t), "%08x", j2.ntime + 7200u);
++        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
++                                4, j2.id, "0011223344556677", t, "00000000",
++                                NULL, 8, 0, 0, &r) == 0);
++        snprintf(t, sizeof(t), "%08x", j2.ntime - 7201u);
++        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
++                                4, j2.id, "0011223344556677", t, "00000000",
++                                NULL, 8, 0, 0, &r) == 20);
++        snprintf(t, sizeof(t), "%08x", j2.ntime + 7201u);
++        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
++                                4, j2.id, "0011223344556677", t, "00000000",
++                                NULL, 8, 0, 0, &r) == 20);
++        /* Near the uint32 wrap the comparison must not wrap around, and the
++         * template itself is rejected (year 2106+), like the Go. */
+         j2.ntime = 0xffffff00u;
+-        CHECK(sp_share_validate(&j2, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
++        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                 4, j2.id, "0011223344556677", "00000100", "00000000",
+                                 NULL, 8, 0, 0, &r) == 20);
+-        CHECK(sp_share_validate(&j2, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
++        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                 4, j2.id, "0011223344556677", "ffffffff", "00000000",
+-                                NULL, 8, 0, 0, &r) != 20);
+-        CHECK(sp_share_validate(&j2, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
++                                NULL, 8, 0, 0, &r) == 20);
++        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                 4, j2.id, "0011223344556677", "ffffff10", "00000000",
+-                                NULL, 8, 0, 0, &r) != 20);
++                                NULL, 8, 0, 0, &r) == 20);
+     }
+ 
+     {
+@@ -798,6 +825,34 @@ static void test_share_validation(void)
+         CHECK(sp_dup_check_and_add(&dups, job.id, &r) == 1);
+     }
+ 
++    /* A test template with more merkle entries than the job array holds must
++     * be rejected instead of overflowing it (config validation already bounds
++     * it; the job manager keeps its own guard for direct callers). */
++    cfg->coins[0].test_template.merkle_count = SP_MAX_MERKLE + 1;
++    CHECK(sp_job_manager_load_static(&jm) != 0);
++    cfg->coins[0].test_template.merkle_count = 1;
++
++    /* A share validated against a job that has since been replaced must never
++     * be submitted as part of the newer job's block: sp_job_submit_block
++     * re-checks seq/id and refuses before touching the RPC. */
++    {
++        struct sp_job old;
++        struct sp_rpc_client rpc;
++        char err[128] = "";
++        uint8_t en2[8] = {0};
++
++        memset(&rpc, 0, sizeof(rpc));
++        CHECK(sp_job_manager_snapshot(&jm, &old) == 0);
++        pthread_rwlock_wrlock(&jm.lock);
++        jm.gbt = json_object_new_object();
++        jm.current.seq++; /* job rotated after the share was validated */
++        pthread_rwlock_unlock(&jm.lock);
++        CHECK(sp_job_submit_block(&jm, &old, &rpc, (const uint8_t *)"\xde\xad\xbe\xef",
++                                  4, en2, sizeof(en2), old.ntime, 0, old.version,
++                                  err, sizeof(err)) == SP_SUBMIT_ERROR);
++        CHECK(strstr(err, "stale") != NULL);
++    }
++
+     sp_job_manager_destroy(&jm);
+     free(cfg);
+ }

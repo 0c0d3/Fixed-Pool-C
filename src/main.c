@@ -212,13 +212,21 @@ static int run_server(const char *config_path, int check_only)
                         struct sp_pool_stats st;
                         sp_pool_stats_get(&pools[i], &st);
                         double elapsed = (double)(now - st.started);
+                        double sps;
+                        double diff;
                         if (elapsed < 1.0) {
                             elapsed = 1.0;
                         }
+                        sps = (double)(st.accepted + st.rejected) / elapsed;
+                        /* Same estimate the HTTP API reports: shares/s times
+                         * the share difficulty in hash units. best_difficulty
+                         * is a share difficulty, not a hashrate. */
+                        diff = pools[i].coin->initial_difficulty > 0
+                                   ? pools[i].coin->initial_difficulty
+                                   : 1.0;
                         (void)sp_db_record_poolstats(
                             db, pools[i].coin->pool_id, (int)st.connections,
-                            st.best_difficulty > 0 ? st.best_difficulty : 0,
-                            (double)(st.accepted + st.rejected) / elapsed,
+                            sps * diff * 4294967296.0, sps,
                             st.network_difficulty, st.height);
                     }
                 }

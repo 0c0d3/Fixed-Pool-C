@@ -178,7 +178,9 @@ static void gen_case(struct gen_case *c, unsigned index)
         c->version |= 0x00800000; /* daemon-fixed bit inside the BIP320 mask */
     }
     c->bits = valid_bits[rnd_range(sizeof(valid_bits) / sizeof(valid_bits[0]))];
-    c->curtime = rnd32() % (0xffffffffu - 7200u);
+    /* Keep the template time below the year-2100 cutoff enforced by the ntime
+     * validator (share.c), so every generated share can be validated. */
+    c->curtime = rnd32() % 0xF0000000u;
     c->height = rnd_range(2) == 0
                     ? edge_heights[rnd_range(sizeof(edge_heights) / sizeof(edge_heights[0]))]
                     : rnd32();
@@ -206,6 +208,13 @@ static void gen_case(struct gen_case *c, unsigned index)
         script[3] = 0x21;
         script[4] = 0xa9;
         script[5] = 0xed;
+        /* Every few SegWit cases the "commitment" is not an OP_RETURN script:
+         * the Go reference drops it (and with it the coinbase witness), so
+         * the C must not include it either. */
+        if ((strcmp(c->symbol, "DGB") == 0 || strcmp(c->symbol, "BTC") == 0) &&
+            rnd_range(4) == 0) {
+            script[0] = 0x51;
+        }
         bytes_hex(script, sizeof(script), c->wc);
     }
     c->has_oracle = rnd_range(3) != 0;

@@ -98,8 +98,8 @@ def wait_api(port, proc, timeout=10):
     return False
 
 
-def get(url, headers=None):
-    req = urllib.request.Request(url, headers=headers or {})
+def get(url, headers=None, method="GET"):
+    req = urllib.request.Request(url, headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, resp.read(), dict(resp.headers)
@@ -141,11 +141,12 @@ def main():
     except OSError:
         have_symlink = False
     api_port = free_port()
+    stratum_port = free_port()
     cfg = write_config(workdir, "127.0.0.1", dash=dash)
     # rewrite with a fixed api port
     with open(cfg, "w") as f:
         f.write(CONFIG.format(api_port=api_port, bind="127.0.0.1", token="", cors="",
-                              dash=dash, port=free_port(), cb1=CB1, cb2=CB2))
+                              dash=dash, port=stratum_port, cb1=CB1, cb2=CB2))
     logpath = os.path.join(workdir, "plain.log")
     proc, logf = start(server, cfg, logpath)
     try:
@@ -161,6 +162,23 @@ def main():
         if have_symlink:
             status, _, _ = get(f"http://127.0.0.1:{api_port}/secret.txt")
             check(status == 404, "dashboard symlink is not served")
+        # json-c accepts invalid UTF-8 in a worker name; the API must still
+        # emit valid UTF-8 JSON (PostgreSQL and the dashboard assume it).
+        sess = socket.create_connection(("127.0.0.1", stratum_port), timeout=5)
+        try:
+            sess.sendall(b'{"id":1,"method":"mining.subscribe","params":["utf8"]}\n')
+            sess.sendall(b'{"id":2,"method":"mining.authorize","params":["w\xff\xfe","x"]}\n')
+            time.sleep(0.3)
+            status, body, _ = get(f"http://127.0.0.1:{api_port}/api/users")
+            try:
+                json.loads(body.decode("utf-8"))
+                utf8_ok = True
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                utf8_ok = False
+            check(status == 200 and utf8_ok,
+                  "/api/users is valid UTF-8 JSON with a non-UTF-8 worker name")
+        finally:
+            sess.close()
     finally:
         proc.terminate()
         proc.wait(timeout=10)
@@ -190,6 +208,20 @@ def main():
         check(status == 200, "Bearer token -> 200")
         status, _, _ = get(base + "/api/pools", {"X-API-Key": "wrong"})
         check(status == 401, "wrong token -> 401")
+        # A browser CORS preflight never carries credentials: it must be
+        # answered (204 + allow headers) even with a token configured.
+        status, _, headers = get(base + "/api/pools",
+                                 {"Origin": "http://dash.example",
+                                  "Access-Control-Request-Method": "GET",
+                                  "Access-Control-Request-Headers": "x-api-key"},
+                                 method="OPTIONS")
+        check(status == 204, "CORS preflight without token -> 204")
+        check(headers.get("Access-Control-Allow-Methods") == "GET, OPTIONS",
+              "preflight advertises methods")
+        check(headers.get("Access-Control-Allow-Headers") is not None,
+              "preflight advertises headers")
+        check(headers.get("Access-Control-Allow-Origin") == "http://dash.example",
+              "preflight echoes the configured origin")
         status, _, _ = get(base + "/health")
         check(status == 200, "health stays public with token enabled")
     finally:

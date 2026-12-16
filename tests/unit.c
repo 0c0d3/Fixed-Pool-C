@@ -1,4 +1,5 @@
 #include <fcntl.h>
+#include <json-c/json.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -538,6 +539,22 @@ static void test_log_sanitize(void)
     CHECK(strstr(buf, "worker") != NULL);
 }
 
+static void test_utf8_sanitize(void)
+{
+    char buf[64];
+
+    /* Valid sequences are preserved (2, 3 and 4 byte forms). */
+    snprintf(buf, sizeof(buf), "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80");
+    CHECK(sp_utf8_sanitize(buf) == strlen("caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80"));
+    CHECK(strcmp(buf, "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80") == 0);
+
+    /* Lone continuation, overlong, surrogate, >U+10FFFF, truncated, 0xFF. */
+    snprintf(buf, sizeof(buf), "a\x80""b\xc0\x80""c\xed\xa0\x80""d\xf4\x90\x80\x80"
+                              "e\xe2\x82""f\xff");
+    (void)sp_utf8_sanitize(buf);
+    CHECK(strcmp(buf, "a?b??c???d????e??f?") == 0);
+}
+
 static void test_prevhash(void)
 {
     uint8_t display[32], stratum[32], header[32];
@@ -633,6 +650,7 @@ static void test_config(void)
     CHECK(cfg->coins[0].test_template.nbits == 0x207fffffu);
     CHECK(cfg->coins[0].test_template.merkle_count == 1);
     CHECK(cfg->global.log_level == SP_LOG_DEBUG);
+    CHECK(cfg->db.async == 1); /* C extension default: async writer on */
     unlink(path);
 
     {
@@ -697,6 +715,14 @@ static void test_config_db_compat(void)
     CHECK(strcmp(cfg->db.sslmode, "verify-full") == 0);
     CHECK(strcmp(cfg->db.sslrootcert, "/etc/ssl/root.crt") == 0);
     CHECK(cfg->db.max_connections == 1000);
+    CHECK(cfg->db.async == 1); /* absent key keeps the documented default on */
+    unlink(path);
+
+    /* async is a C extension defaulting to on; an explicit false wins. */
+    CHECK(write_config_with_db("  host: h\n  user: u\n  database: d\n"
+                               "  async: false\n", path, sizeof(path)) == 0);
+    CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+    CHECK(cfg->db.async == 0);
     unlink(path);
 
     /* Go default when no SSL key is present: require. */
@@ -731,6 +757,31 @@ static void test_config_db_compat(void)
     CHECK(sp_config_load(cfg, path, err, sizeof(err)) != 0);
     unlink(path);
 
+    free(cfg);
+}
+
+static void test_config_ports(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    char err[256];
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    /* A Stratum V2-only coin is a valid listener configuration. */
+    sp_config_test_defaults(cfg);
+    cfg->coins[0].stratum_port = 0;
+    cfg->coins[0].stratum_v2_port = 6333;
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+
+    /* The HTTP API port must not collide with a stratum listener: the pool
+     * would start and then fail to bind the API. */
+    cfg->global.api_enabled = 1;
+    cfg->global.api_port = 6333;
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
+    cfg->global.api_port = 8090;
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
     free(cfg);
 }
 
@@ -776,16 +827,42 @@ static void test_share_validation(void)
 
     {
         struct sp_job j2 = job;
+        struct sp_target easy;
+        char t[9];
+
+        /* Same window as the Go reference: +/- 7200 s around the job time,
+         * and reject timestamps near the uint32 wrap. An easy target keeps
+         * this about ntime, not about mining luck. */
+        CHECK(sp_difficulty_to_target(1e-12, &easy) == 0);
+        j2.ntime = 0x65b00000u;
+        snprintf(t, sizeof(t), "%08x", j2.ntime - 7200u);
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", t, "00000000",
+                                NULL, 8, 0, 0, &r) == 0);
+        snprintf(t, sizeof(t), "%08x", j2.ntime + 7200u);
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", t, "00000000",
+                                NULL, 8, 0, 0, &r) == 0);
+        snprintf(t, sizeof(t), "%08x", j2.ntime - 7201u);
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", t, "00000000",
+                                NULL, 8, 0, 0, &r) == 20);
+        snprintf(t, sizeof(t), "%08x", j2.ntime + 7201u);
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", t, "00000000",
+                                NULL, 8, 0, 0, &r) == 20);
+        /* Near the uint32 wrap the comparison must not wrap around, and the
+         * template itself is rejected (year 2106+), like the Go. */
         j2.ntime = 0xffffff00u;
-        CHECK(sp_share_validate(&j2, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
                                 4, j2.id, "0011223344556677", "00000100", "00000000",
                                 NULL, 8, 0, 0, &r) == 20);
-        CHECK(sp_share_validate(&j2, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
                                 4, j2.id, "0011223344556677", "ffffffff", "00000000",
-                                NULL, 8, 0, 0, &r) != 20);
-        CHECK(sp_share_validate(&j2, &share_target, (const uint8_t *)"\xde\xad\xbe\xef",
+                                NULL, 8, 0, 0, &r) == 20);
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
                                 4, j2.id, "0011223344556677", "ffffff10", "00000000",
-                                NULL, 8, 0, 0, &r) != 20);
+                                NULL, 8, 0, 0, &r) == 20);
     }
 
     {
@@ -796,6 +873,34 @@ static void test_share_validation(void)
                                 NULL, 8, 0, 0, &r) == 0);
         CHECK(sp_dup_check_and_add(&dups, job.id, &r) == 0);
         CHECK(sp_dup_check_and_add(&dups, job.id, &r) == 1);
+    }
+
+    /* A test template with more merkle entries than the job array holds must
+     * be rejected instead of overflowing it (config validation already bounds
+     * it; the job manager keeps its own guard for direct callers). */
+    cfg->coins[0].test_template.merkle_count = SP_MAX_MERKLE + 1;
+    CHECK(sp_job_manager_load_static(&jm) != 0);
+    cfg->coins[0].test_template.merkle_count = 1;
+
+    /* A share validated against a job that has since been replaced must never
+     * be submitted as part of the newer job's block: sp_job_submit_block
+     * re-checks seq/id and refuses before touching the RPC. */
+    {
+        struct sp_job old;
+        struct sp_rpc_client rpc;
+        char err[128] = "";
+        uint8_t en2[8] = {0};
+
+        memset(&rpc, 0, sizeof(rpc));
+        CHECK(sp_job_manager_snapshot(&jm, &old) == 0);
+        pthread_rwlock_wrlock(&jm.lock);
+        jm.gbt = json_object_new_object();
+        jm.current.seq++; /* job rotated after the share was validated */
+        pthread_rwlock_unlock(&jm.lock);
+        CHECK(sp_job_submit_block(&jm, &old, &rpc, (const uint8_t *)"\xde\xad\xbe\xef",
+                                  4, en2, sizeof(en2), old.ntime, 0, old.version,
+                                  err, sizeof(err)) == SP_SUBMIT_ERROR);
+        CHECK(strstr(err, "stale") != NULL);
     }
 
     sp_job_manager_destroy(&jm);
@@ -876,8 +981,10 @@ int main(void)
     test_authority_token();
     test_sv2_encoding();
     test_log_sanitize();
+    test_utf8_sanitize();
     test_config();
     test_config_db_compat();
+    test_config_ports();
     test_share_validation();
     test_version_rolling();
     test_submitblock_result();

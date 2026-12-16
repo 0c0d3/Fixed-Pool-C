@@ -615,6 +615,9 @@ int sp_job_manager_load_static(struct sp_job_manager *jm)
         sp_hex_encode(j.coinb2, n, j.coinb2_hex);
     }
     j.merkle_count = t->merkle_count;
+    if (j.merkle_count > SP_MAX_MERKLE) {
+        return -1; /* config validation already enforces this; keep the array bound */
+    }
     for (size_t i = 0; i < t->merkle_count; i++) {
         if (sp_hex_decode(t->merkle[i], 64, j.merkle[i], sizeof(j.merkle[i]), NULL) != 0) {
             return -1;
@@ -1005,10 +1008,13 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
             size_t wlen = 0;
             if (sp_hex_decode(hex, strlen(hex), j->witness_commitment,
                               sizeof(j->witness_commitment), &wlen) == 0 &&
-                wlen > 0 && wlen < 253) {
+                wlen >= 2 && wlen < 253 && j->witness_commitment[0] == 0x6a) {
                 j->witness_commitment_len = wlen;
                 include = 1;
             } else {
+                /* A commitment output is an OP_RETURN script. Including
+                 * anything else would make the block invalid; the Go
+                 * reference drops it too. */
                 SP_LOGW(jm->log, "invalid default_witness_commitment ignored");
             }
         }

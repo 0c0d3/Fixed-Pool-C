@@ -121,9 +121,19 @@ $(BUILD)/sv2_client: tests/sv2_client.c $(BUILD)/crypto.o $(BUILD)/sv2_encoding.
 $(BUILD)/sv2_pubkey: tests/sv2_pubkey.c $(BUILD)/crypto.o $(BUILD)/sv2_noise.o
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey
+# Includes sv2_session.c to reach its static channel helpers, so it must not
+# link sv2_session.o as well.
+$(BUILD)/sv2_channel_test: tests/sv2_channel_test.c $(filter-out $(BUILD)/sv2_session.o,$(CORE_OBJS))
+	$(CC) $(STD) $(WARN) -Wno-unused-function $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(BUILD)/sv2_timeout_test: tests/sv2_timeout_test.c $(CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey $(BUILD)/sv2_channel_test $(BUILD)/sv2_timeout_test
 	./$(BUILD)/unit_tests
 	./$(BUILD)/prop_test
+	./$(BUILD)/sv2_channel_test
+	./$(BUILD)/sv2_timeout_test
 	./$(BUILD)/dbq_test
 	python3 tests/client_test.py ./$(BUILD)/spiral-pool
 	python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool
@@ -131,6 +141,7 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
 	python3 tests/tls_test.py ./$(BUILD)/spiral-pool
 	python3 tests/api_test.py ./$(BUILD)/spiral-pool
 	python3 tests/api_contract_test.py ./$(BUILD)/spiral-pool
+	python3 tests/api_slow_node_test.py ./$(BUILD)/spiral-pool
 	python3 tests/rpc_error_test.py ./$(BUILD)/spiral-pool
 	python3 tests/real_node_local_test.py ./$(BUILD)/spiral-pool
 	python3 tests/sv2_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client
@@ -156,6 +167,8 @@ test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-as
 		python3 tests/api_test.py ./$(BUILD)/spiral-pool-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 		python3 tests/api_contract_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/api_slow_node_test.py ./$(BUILD)/spiral-pool-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 		python3 tests/rpc_error_test.py ./$(BUILD)/spiral-pool-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \

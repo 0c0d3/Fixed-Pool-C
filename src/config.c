@@ -814,8 +814,10 @@ static int parse_database(const struct yaml_node *root, struct sp_config *cfg,
         return -1;
     }
     cfg->db.max_connections = (int)v;
-    /* C extensions for the async writer; absent keys keep the defaults. */
-    if (get_bool_opt(d, "async", 0, &cfg->db.async, c) != 0) {
+    /* C extensions for the async writer; absent keys keep the defaults.
+     * `async` defaults to on (sp_config_init), so pass the current value as
+     * the default instead of 0 or an absent key silently disables the writer. */
+    if (get_bool_opt(d, "async", cfg->db.async, &cfg->db.async, c) != 0) {
         return -1;
     }
     if (get_int_opt(d, "queueSize", 16, 1048576, cfg->db.queue_size, &v, c) != 0) {
@@ -1391,8 +1393,10 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
             continue;
         }
         enabled++;
-        if (coin->stratum_port == 0 && coin->stratum_tls_port == 0) {
-            snprintf(err, errcap, "coin '%s': stratum.port or stratum.port_tls required",
+        if (coin->stratum_port == 0 && coin->stratum_tls_port == 0 &&
+            coin->stratum_v2_port == 0) {
+            snprintf(err, errcap,
+                     "coin '%s': stratum.port, stratum.port_tls or stratum.port_v2 required",
                      coin->symbol);
             return -1;
         }
@@ -1468,6 +1472,16 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
         for (size_t n = 0; n < coin->node_count; n++) {
             if (coin->nodes[n].host[0] == '\0' || coin->nodes[n].port == 0) {
                 snprintf(err, errcap, "coin '%s': node[%zu] invalid host/port", coin->symbol, n);
+                return -1;
+            }
+        }
+    }
+    if (cfg->global.api_enabled && cfg->global.api_port != 0) {
+        for (size_t u = 0; u < nports; u++) {
+            if (used_ports[u] == cfg->global.api_port) {
+                snprintf(err, errcap,
+                         "api_port %u collides with a stratum listen port",
+                         (unsigned)cfg->global.api_port);
                 return -1;
             }
         }
