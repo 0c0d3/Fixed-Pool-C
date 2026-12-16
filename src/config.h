@@ -73,6 +73,8 @@ struct sp_coin {
     int max_connections;
     int max_connections_per_ip;
     int conn_timeout_s;
+    int rate_limit; /* inbound messages/s per session */
+    int io_threads; /* epoll loops for plain Stratum V1 (SO_REUSEPORT) */
     int job_rebroadcast_s;
     int version_rolling;
     uint32_t version_mask;

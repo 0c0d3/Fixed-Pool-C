@@ -28,21 +28,53 @@ static int parse_hex_u32(const char *hex, uint32_t *out)
 
 int sp_difficulty_to_target(double difficulty, struct sp_target *out)
 {
-    long double max_target = 65535.0L * powl(2.0L, 208.0L);
+    /* target = maxTarget / difficulty, maxTarget = 65535 * 2^208.
+     * The long double has a 64-bit significand, so extracting it with
+     * frexpl and placing those 64 bits at the right offset is exact and
+     * avoids 32 iterations of fmodl/floorl (measured at ~4.8 us/share). */
+    const long double max_target = 65535.0L * powl(2.0L, 208.0L);
     long double v;
+    long double m;
+    uint64_t hi;
+    uint64_t le[4] = {0, 0, 0, 0}; /* little-endian 64-bit limbs */
+    int e;
+    int shift;
 
     if (out == NULL || !isfinite(difficulty) || difficulty <= 0.0) {
         return -1;
     }
     v = max_target / (long double)difficulty;
-    /* clamp: target must fit in 256 bits */
-    if (v >= powl(2.0L, 256.0L)) {
+    m = frexpl(v, &e); /* v = m * 2^e, 0.5 <= m < 1 */
+    if (e > 256) {
+        /* does not fit in 256 bits: clamp to all-ones */
         memset(out->be, 0xff, sizeof(out->be));
         return 0;
     }
-    for (int i = SP_SHA256_LEN - 1; i >= 0; i--) {
-        out->be[i] = (uint8_t)fmodl(v, 256.0L);
-        v = floorl(v / 256.0L);
+    hi = (uint64_t)ldexpl(m, 64); /* exact: 64-bit significand */
+    shift = e - 64;              /* bit position of hi's LSB */
+    if (shift >= 0) {
+        int limb = shift / 64;
+        int off = shift % 64;
+
+        if (limb < 4) {
+            le[limb] |= hi << off;
+        }
+        if (off != 0 && limb + 1 < 4) {
+            le[limb + 1] |= hi >> (64 - off);
+        }
+    } else {
+        int r = -shift;
+
+        if (r < 64) {
+            le[0] = hi >> r;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        uint64_t w = le[3 - i];
+
+        for (int b = 0; b < 8; b++) {
+            out->be[i * 8 + b] = (uint8_t)(w >> (56 - 8 * b));
+        }
     }
     return 0;
 }
@@ -65,12 +97,91 @@ int sp_share_merkle_root(const struct sp_job *job, const uint8_t *en1,
     return sp_merkle_root(cb_hash, job->merkle, job->merkle_count, out);
 }
 
+void sp_share_cache_init(struct sp_share_cache *cache)
+{
+    if (cache != NULL) {
+        memset(cache, 0, sizeof(*cache));
+    }
+}
+
+/* Merkle root, reusing the previous one when the job and extranonce2 did not
+ * change (miners roll the nonce, not extranonce2, so this is the common case).
+ * Saves the coinbase SHA256d plus every merkle branch of the share. */
+static int share_merkle_root(const struct sp_job *job, const uint8_t *en1,
+                             size_t en1_len, const uint8_t *en2, size_t en2_len,
+                             struct sp_share_cache *cache,
+                             uint8_t out[SP_SHA256_LEN])
+{
+    if (cache != NULL && cache->merkle_valid && cache->job_seq == job->seq &&
+        strcmp(cache->job_id, job->id) == 0 && cache->en2_len == en2_len &&
+        memcmp(cache->en2, en2, en2_len) == 0) {
+        memcpy(out, cache->merkle, SP_SHA256_LEN);
+        return 0;
+    }
+    if (sp_share_merkle_root(job, en1, en1_len, en2, en2_len, out) != 0) {
+        return -1;
+    }
+    if (cache != NULL) {
+        cache->merkle_valid = 1;
+        snprintf(cache->job_id, sizeof(cache->job_id), "%s", job->id);
+        cache->job_seq = job->seq;
+        memcpy(cache->en2, en2, en2_len);
+        cache->en2_len = en2_len;
+        memcpy(cache->merkle, out, SP_SHA256_LEN);
+    }
+    return 0;
+}
+
+/* SHA256d of the 80-byte header, reusing the midstate after the first 64
+ * bytes when (version, merkle root) did not change: only ntime/nonce live in
+ * the last 16 bytes. */
+static int share_header_hash(uint32_t version, const uint8_t merkle[SP_SHA256_LEN],
+                             const uint8_t header[SP_HEADER_LEN],
+                             struct sp_share_cache *cache,
+                             uint8_t out[SP_SHA256_LEN])
+{
+    struct sp_sha256_midstate mid;
+
+    if (cache != NULL && cache->mid_valid && cache->version == version &&
+        memcmp(cache->mid_merkle, merkle, SP_SHA256_LEN) == 0) {
+        return sp_sha256d_from_midstate(&cache->mid, header + 64, 16, out);
+    }
+    if (cache == NULL) {
+        return sp_hash_header(header, out);
+    }
+    if (sp_sha256_midstate_init(header, &mid) != 0) {
+        return sp_hash_header(header, out);
+    }
+    cache->mid = mid;
+    cache->version = version;
+    memcpy(cache->mid_merkle, merkle, SP_SHA256_LEN);
+    cache->mid_valid = 1;
+    return sp_sha256d_from_midstate(&mid, header + 64, 16, out);
+}
+
 int sp_share_validate(const struct sp_job *job, const struct sp_target *share_target,
                       const uint8_t *en1, size_t en1_len, const char *job_id,
                       const char *en2_hex, const char *ntime_hex,
                       const char *nonce_hex, const char *version_bits_hex,
                       size_t en2_size, int version_rolling_allowed,
                       uint32_t version_mask, struct sp_share_result *out)
+{
+    return sp_share_validate_cached(job, share_target, en1, en1_len, job_id,
+                                    en2_hex, ntime_hex, nonce_hex,
+                                    version_bits_hex, en2_size,
+                                    version_rolling_allowed, version_mask, NULL,
+                                    out);
+}
+
+int sp_share_validate_cached(const struct sp_job *job,
+                             const struct sp_target *share_target,
+                             const uint8_t *en1, size_t en1_len,
+                             const char *job_id, const char *en2_hex,
+                             const char *ntime_hex, const char *nonce_hex,
+                             const char *version_bits_hex, size_t en2_size,
+                             int version_rolling_allowed, uint32_t version_mask,
+                             struct sp_share_cache *cache,
+                             struct sp_share_result *out)
 {
     uint8_t merkle[SP_SHA256_LEN];
     struct sp_target net_target;
@@ -145,15 +256,15 @@ int sp_share_validate(const struct sp_job *job, const struct sp_target *share_ta
     version = job->version | (version_bits & version_mask);
     out->version = version;
 
-    if (sp_share_merkle_root(job, en1, en1_len, out->en2, out->en2_len,
-                             merkle) != 0) {
+    if (share_merkle_root(job, en1, en1_len, out->en2, out->en2_len, cache,
+                          merkle) != 0) {
         out->error_code = 20;
         snprintf(out->reason, sizeof(out->reason), "Invalid solution");
         return out->error_code;
     }
     sp_build_header(version, job->prevhash, merkle, ntime, job->nbits, nonce,
                     out->header);
-    if (sp_hash_header(out->header, out->hash) != 0) {
+    if (share_header_hash(version, merkle, out->header, cache, out->hash) != 0) {
         out->error_code = 20;
         snprintf(out->reason, sizeof(out->reason), "Hash failure");
         return out->error_code;
@@ -184,58 +295,75 @@ int sp_share_validate(const struct sp_job *job, const struct sp_target *share_ta
 void sp_dup_init(struct sp_dup_set *d)
 {
     if (d != NULL) {
-        memset(d, 0, sizeof(*d));
+        memset(d->keys, 0, sizeof(d->keys));
+        memset(d->next, 0xff, sizeof(d->next));
+        memset(d->bucket, 0xff, sizeof(d->bucket));
+        d->count = 0;
+        d->next_slot = 0;
     }
+}
+
+static uint64_t fnv1a(uint64_t h, const void *data, size_t len)
+{
+    const uint8_t *p = data;
+
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 int sp_dup_check_and_add_ex(struct sp_dup_set *d, const uint8_t *prefix,
                             size_t prefix_len, const char *job_id,
                             const struct sp_share_result *r)
 {
-    uint8_t buf[SP_DUP_PREFIX_MAX + SP_MAX_ID + 32 + 4 + 4 + 4];
-    size_t len = 0;
-    uint8_t key[SP_SHA256_LEN];
+    uint64_t key = 1469598103934665603ULL;
+    uint8_t tail[12];
+    uint16_t b;
+    int16_t i;
+    uint16_t slot;
 
     if (d == NULL || r == NULL || job_id == NULL ||
         prefix_len > SP_DUP_PREFIX_MAX || (prefix == NULL && prefix_len != 0)) {
         return 0;
     }
-    if (prefix_len != 0) {
-        memcpy(buf, prefix, prefix_len);
-        len += prefix_len;
+    key = fnv1a(key, prefix, prefix_len);
+    key = fnv1a(key, job_id, strlen(job_id));
+    key = fnv1a(key, r->en2, r->en2_len);
+    for (int k = 0; k < 4; k++) {
+        tail[k] = (uint8_t)(r->ntime >> (8 * k));
+        tail[4 + k] = (uint8_t)(r->nonce >> (8 * k));
+        tail[8 + k] = (uint8_t)(r->version >> (8 * k));
     }
-    {
-        size_t jl = strlen(job_id);
-        if (jl > SP_MAX_ID) {
-            jl = SP_MAX_ID;
-        }
-        memcpy(buf + len, job_id, jl);
-        len += jl;
-    }
-    memcpy(buf + len, r->en2, r->en2_len);
-    len += r->en2_len;
-    for (int i = 0; i < 4; i++) {
-        buf[len++] = (uint8_t)(r->ntime >> (8 * i));
-    }
-    for (int i = 0; i < 4; i++) {
-        buf[len++] = (uint8_t)(r->nonce >> (8 * i));
-    }
-    for (int i = 0; i < 4; i++) {
-        buf[len++] = (uint8_t)(r->version >> (8 * i));
-    }
-    if (sp_sha256d(buf, len, key) != 0) {
-        return 0;
-    }
-    for (size_t i = 0; i < d->count; i++) {
-        if (memcmp(d->keys[i], key, SP_SHA256_LEN) == 0) {
+    key = fnv1a(key, tail, sizeof(tail));
+
+    b = (uint16_t)(key % SP_DUP_BUCKETS);
+    for (i = d->bucket[b]; i >= 0; i = d->next[i]) {
+        if (d->keys[i] == key) {
             return 1;
         }
     }
-    memcpy(d->keys[d->next], key, SP_SHA256_LEN);
-    d->next = (d->next + 1) % SP_DUP_SLOTS;
-    if (d->count < SP_DUP_SLOTS) {
+
+    slot = d->next_slot;
+    if (d->count == SP_DUP_SLOTS) {
+        /* Evict the oldest entry: unlink it from its chain first. */
+        uint16_t ob = (uint16_t)(d->keys[slot] % SP_DUP_BUCKETS);
+        int16_t *pp = &d->bucket[ob];
+
+        while (*pp >= 0 && *pp != (int16_t)slot) {
+            pp = &d->next[*pp];
+        }
+        if (*pp == (int16_t)slot) {
+            *pp = d->next[slot];
+        }
+    } else {
         d->count++;
     }
+    d->keys[slot] = key;
+    d->next[slot] = d->bucket[b];
+    d->bucket[b] = (int16_t)slot;
+    d->next_slot = (uint16_t)((slot + 1) % SP_DUP_SLOTS);
     return 0;
 }
 

@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -21,8 +22,27 @@
 #include <openssl/crypto.h>
 
 #include "db.h"
+#include "eventloop.h"
 #include "tls.h"
 #include "vardiff.h"
+
+struct sp_v1_loop;
+
+/* Outbound buffer cap per session. A peer that stops reading is
+ * disconnected after this much unconsumed output (backpressure policy:
+ * bounded memory, no blocking of the loop, never silent). */
+#define SP_SESSION_OUT_MAX (64 * 1024)
+
+enum sp_watch_kind {
+    SP_WATCH_LISTEN = 1,
+    SP_WATCH_SESSION,
+    SP_WATCH_WAKE,
+};
+
+struct sp_loop_watch {
+    int kind;
+    void *obj;
+};
 
 struct sp_session {
     int fd;
@@ -31,6 +51,16 @@ struct sp_session {
     atomic_int tls_ready;
     struct sp_pool *pool;
     pthread_mutex_t write_lock;
+    int in_loop; /* immutable: handled by the epoll loop, not a thread */
+    struct sp_v1_loop *loop;
+    struct sp_session *loop_prev;
+    struct sp_session *loop_next;
+    struct sp_loop_watch watch;
+    uint32_t ev_mask; /* events currently registered in the loop */
+    char *out;        /* pending output, protected by write_lock */
+    size_t out_len;
+    size_t out_off;
+    size_t out_cap;
 
     atomic_int subscribed;
     atomic_int authorized;
@@ -60,10 +90,28 @@ struct sp_session {
     size_t line_len;
     time_t line_started; /* monotonic, for slowloris protection */
     atomic_int closing;
+    struct sp_share_cache share_cache; /* session thread only */
 
     int refs; /* protected by pool->sessions_lock */
     int unlinked; /* protected by pool->sessions_lock */
     struct sp_session *next;
+};
+
+/* One edge-triggered epoll loop for plain Stratum V1 TCP: it accepts, reads,
+ * writes and runs the protocol for every session it owns. TLS and SV2 keep
+ * their thread-per-connection path (see docs/EHS-DESIGN.md). */
+struct sp_v1_loop {
+    struct sp_pool *pool;
+    struct sp_ev_loop *ev;
+    int listen_fd;
+    pthread_t tid;
+    struct sp_session *sessions;
+    size_t session_count;
+    struct sp_loop_watch listen_watch;
+    struct sp_loop_watch wake_watch;
+    int idx;
+    int accept_retry; /* accept hit EMFILE/ENFILE: retry from the timer path */
+    time_t last_timer;
 };
 
 struct listen_ctx {
@@ -138,6 +186,88 @@ static void peer_ip(int fd, char *out, size_t cap)
 /* Session I/O                                                         */
 /* ------------------------------------------------------------------ */
 
+static void loop_flush(struct sp_v1_loop *L, struct sp_session *s);
+
+/* Append pending output for a loop-owned session. Caller holds write_lock.
+ * Returns 0 or -1 when the backpressure cap would be exceeded. */
+static int session_out_append_locked(struct sp_session *s, const char *a,
+                                     size_t alen, const char *b, size_t blen)
+{
+    size_t pending = s->out_len - s->out_off;
+    size_t need = alen + blen;
+    size_t cap;
+
+    if (pending + need > SP_SESSION_OUT_MAX) {
+        return -1;
+    }
+    if (s->out_off > 0 &&
+        (s->out_off + pending + need > s->out_cap || s->out_off >= 4096)) {
+        memmove(s->out, s->out + s->out_off, pending);
+        s->out_len = pending;
+        s->out_off = 0;
+    }
+    if (s->out_len + need > s->out_cap) {
+        char *grown;
+
+        cap = s->out_cap != 0 ? s->out_cap : 4096;
+        while (cap < s->out_len + need) {
+            cap *= 2;
+        }
+        if (cap > SP_SESSION_OUT_MAX) {
+            cap = SP_SESSION_OUT_MAX;
+        }
+        grown = realloc(s->out, cap);
+        if (grown == NULL) {
+            return -1;
+        }
+        s->out = grown;
+        s->out_cap = cap;
+    }
+    if (alen != 0) {
+        memcpy(s->out + s->out_len, a, alen);
+        s->out_len += alen;
+    }
+    if (blen != 0) {
+        memcpy(s->out + s->out_len, b, blen);
+        s->out_len += blen;
+    }
+    return 0;
+}
+
+/* Non-blocking write path for loop sessions: queue and try to send now when
+ * running in the loop thread, otherwise let the loop flush on wakeup. */
+static int session_loop_write(struct sp_session *s, const char *a, size_t alen,
+                              const char *b, size_t blen)
+{
+    int rc;
+
+    pthread_mutex_lock(&s->write_lock);
+    rc = session_out_append_locked(s, a, alen, b, blen);
+    pthread_mutex_unlock(&s->write_lock);
+    if (rc != 0) {
+        static _Atomic long long last_warn;
+        long long now = (long long)time(NULL);
+        long long prev = atomic_load_explicit(&last_warn, memory_order_relaxed);
+
+        atomic_fetch_add_explicit(&s->pool->slow_peer_drops, 1,
+                                  memory_order_relaxed);
+        if (now != prev &&
+            atomic_compare_exchange_strong(&last_warn, &prev, now)) {
+            SP_LOGW(s->pool->log,
+                    "slow peer ip=%s: output cap %d KiB exceeded, disconnecting",
+                    s->ip, SP_SESSION_OUT_MAX / 1024);
+        }
+        atomic_store(&s->closing, 1);
+        return -1;
+    }
+    if (pthread_equal(pthread_self(), s->loop->tid)) {
+        loop_flush(s->loop, s);
+    } else {
+        sp_ev_wake(s->loop->ev);
+    }
+    return 0;
+}
+
 static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
                              const char *b, size_t blen)
 {
@@ -148,6 +278,9 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
 
     if (s->fd < 0) {
         return 0; /* fuzz / mock: discard */
+    }
+    if (s->in_loop) {
+        return session_loop_write(s, a, alen, b, blen);
     }
     pthread_mutex_lock(&s->write_lock);
     if (s->tls) {
@@ -371,30 +504,34 @@ static void send_set_difficulty(struct sp_session *s, double diff)
 
 void sp_pool_stat_inc(struct sp_pool *pool, int which)
 {
-    pthread_mutex_lock(&pool->stats_lock);
+    _Atomic uint64_t *counter;
+
     switch (which) {
     case 0:
-        pool->accepted++;
+        counter = &pool->accepted;
         break;
     case 1:
-        pool->rejected++;
+        counter = &pool->rejected;
         break;
     case 2:
-        pool->stale++;
+        counter = &pool->stale;
         break;
     case 3:
-        pool->low_difficulty++;
+        counter = &pool->low_difficulty;
         break;
     case 4:
-        pool->invalid++;
+        counter = &pool->invalid;
         break;
     case 5:
-        pool->duplicates++;
+        counter = &pool->duplicates;
         break;
     default:
-        break;
+        return;
     }
-    pthread_mutex_unlock(&pool->stats_lock);
+    /* Counters are read by the API; a relaxed add is enough (the value is a
+     * statistic, not a synchronisation point). This removes one global lock
+     * acquisition from every share. */
+    atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
 }
 
 static int pool_is_banned(struct sp_pool *pool, const char *ip)
@@ -868,13 +1005,13 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
         send_error(s, id, 20, "Invalid difficulty");
         return;
     }
-    rc = sp_share_validate(&j, &share_target, my_en1, sizeof(my_en1), job_id, en2,
-                           ntime, nonce, vbits, my_en2_size,
-                           my_version_rolling && s->pool->coin->version_rolling,
-                           (my_version_rolling && s->pool->coin->version_rolling)
-                               ? my_mask
-                               : 0,
-                           &r);
+    rc = sp_share_validate_cached(&j, &share_target, my_en1, sizeof(my_en1),
+                                  job_id, en2, ntime, nonce, vbits, my_en2_size,
+                                  my_version_rolling && s->pool->coin->version_rolling,
+                                  (my_version_rolling && s->pool->coin->version_rolling)
+                                      ? my_mask
+                                      : 0,
+                                  &s->share_cache, &r);
     if (rc != 0) {
         __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
         SP_LOGW(s->pool->log,
@@ -1187,14 +1324,18 @@ static void session_handle_line(struct sp_session *s, const char *line, size_t l
     enum json_tokener_error jerr;
     size_t end = 0;
 
-    /* rate limit: at most 100 messages per second per session */
+    /* rate limit: inbound messages per second per session (configurable;
+     * the default 100 caps one session at 100 shares/s, which at diff 65536
+     * is ~28.6 PH/s) */
     {
         time_t now = time(NULL);
+        int limit = s->pool->coin->rate_limit > 0 ? s->pool->coin->rate_limit : 100;
+
         if (now != s->rate_window) {
             s->rate_window = now;
             s->rate_count = 0;
         }
-        if (++s->rate_count > 100) {
+        if (++s->rate_count > (unsigned)limit) {
             send_error(s, NULL, 20, "Rate limit exceeded");
             atomic_store(&s->closing, 1);
             return;
@@ -1275,7 +1416,7 @@ static void session_feed(struct sp_session *s, const char *data, size_t len)
 }
 
 /* ------------------------------------------------------------------ */
-/* Session thread                                                      */
+/* Session lifecycle                                                   */
 /* ------------------------------------------------------------------ */
 
 static void session_free(struct sp_session *s)
@@ -1289,6 +1430,7 @@ static void session_free(struct sp_session *s)
     if (s->fd >= 0) {
         close(s->fd);
     }
+    free(s->out);
     pthread_mutex_destroy(&s->write_lock);
     free(s);
 }
@@ -1302,6 +1444,319 @@ static long long session_last_activity(struct sp_session *s)
 {
     return __atomic_load_n(&s->last_activity, __ATOMIC_RELAXED);
 }
+
+static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s);
+
+/* Create and register a session for an accepted fd. Returns NULL on failure
+ * (the fd is closed). in_loop sessions are owned by an epoll loop; the rest
+ * run on their own thread. */
+static struct sp_session *session_new(struct sp_pool *pool, int fd, int tls,
+                                      int in_loop)
+{
+    struct sp_session *s;
+    char ip[64];
+    int one = 1;
+
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    peer_ip(fd, ip, sizeof(ip));
+    if (pool_is_banned(pool, ip)) {
+        close(fd);
+        return NULL;
+    }
+    s = calloc(1, sizeof(*s));
+    if (s == NULL) {
+        close(fd);
+        return NULL;
+    }
+    s->fd = fd;
+    s->tls = tls;
+    s->pool = pool;
+    s->in_loop = in_loop;
+    s->connected_at = time(NULL);
+    s->difficulty = pool->coin->initial_difficulty;
+    s->version_mask = pool->coin->version_mask;
+    s->en2_size = (size_t)pool->coin->extranonce2_size;
+    sp_vardiff_init(&s->vardiff, pool->coin->vardiff_enabled,
+                    pool->coin->vardiff_min, pool->coin->vardiff_max,
+                    pool->coin->vardiff_target_time,
+                    pool->coin->vardiff_retarget_time,
+                    pool->coin->initial_difficulty);
+    s->id = __atomic_add_fetch(&g_session_counter, 1, __ATOMIC_RELAXED);
+    snprintf(s->ip, sizeof(s->ip), "%s", ip);
+    session_mark_activity(s);
+    sp_share_cache_init(&s->share_cache);
+    if (pthread_mutex_init(&s->write_lock, NULL) != 0) {
+        /* write_lock was never initialized: do not run session_free
+         * (it would destroy an uninitialized mutex). No TLS session
+         * exists yet either. */
+        close(fd);
+        free(s);
+        return NULL;
+    }
+    if (!in_loop) {
+        session_set_timeouts(fd, 60, 10);
+    }
+    if (pool_try_add_session(pool, s) != 0) {
+        session_free(s);
+        return NULL;
+    }
+    return s;
+}
+
+/* ------------------------------------------------------------------ */
+/* Epoll loop (plain Stratum V1)                                       */
+/* ------------------------------------------------------------------ */
+
+static void loop_set_events(struct sp_v1_loop *L, struct sp_session *s,
+                            int want_write)
+{
+    uint32_t mask = EPOLLIN | EPOLLET | EPOLLRDHUP;
+
+    if (want_write) {
+        mask |= EPOLLOUT;
+    }
+    if (mask == s->ev_mask) {
+        return;
+    }
+    if (sp_ev_mod(L->ev, s->fd, mask, &s->watch) == 0) {
+        s->ev_mask = mask;
+    }
+}
+
+static void loop_flush(struct sp_v1_loop *L, struct sp_session *s)
+{
+    int want;
+
+    pthread_mutex_lock(&s->write_lock);
+    while (s->out_len > s->out_off) {
+        ssize_t n = send(s->fd, s->out + s->out_off, s->out_len - s->out_off,
+                         MSG_NOSIGNAL);
+
+        if (n > 0) {
+            s->out_off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        }
+        atomic_store(&s->closing, 1);
+        break;
+    }
+    if (s->out_off == s->out_len) {
+        s->out_off = 0;
+        s->out_len = 0;
+    }
+    want = s->out_len > s->out_off;
+    pthread_mutex_unlock(&s->write_lock);
+    loop_set_events(L, s, want);
+}
+
+static void loop_session_close(struct sp_v1_loop *L, struct sp_session *s)
+{
+    if (s->loop_prev != NULL) {
+        s->loop_prev->loop_next = s->loop_next;
+    } else {
+        L->sessions = s->loop_next;
+    }
+    if (s->loop_next != NULL) {
+        s->loop_next->loop_prev = s->loop_prev;
+    }
+    s->loop_prev = NULL;
+    s->loop_next = NULL;
+    if (L->session_count > 0) {
+        L->session_count--;
+    }
+    loop_flush(L, s); /* best effort: deliver the last response */
+    sp_ev_del(L->ev, s->fd);
+    s->ev_mask = 0;
+    session_unlink_and_release(L->pool, s);
+}
+
+static void loop_session_read(struct sp_v1_loop *L, struct sp_session *s)
+{
+    char buf[8192];
+
+    (void)L;
+    for (;;) {
+        ssize_t n = recv(s->fd, buf, sizeof(buf), 0);
+
+        if (n > 0) {
+            session_mark_activity(s);
+            session_feed(s, buf, (size_t)n);
+            if (atomic_load(&s->closing)) {
+                return;
+            }
+            continue;
+        }
+        if (n == 0) {
+            atomic_store(&s->closing, 1);
+            return;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return;
+        }
+        atomic_store(&s->closing, 1);
+        return;
+    }
+}
+
+static void loop_accept(struct sp_v1_loop *L)
+{
+    for (;;) {
+        struct sockaddr_storage ss;
+        socklen_t slen = sizeof(ss);
+        int fd = accept4(L->listen_fd, (struct sockaddr *)&ss, &slen,
+                         SOCK_CLOEXEC | SOCK_NONBLOCK);
+        struct sp_session *s;
+
+        if (fd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS ||
+                errno == ENOMEM) {
+                /* Out of descriptors/memory: the pending connection stays in
+                 * the backlog. With edge-triggered epoll there is no new edge
+                 * for it, so the timer path retries rather than stalling the
+                 * listener forever. */
+                L->accept_retry = 1;
+            } else {
+                L->accept_retry = 0; /* EAGAIN: backlog drained */
+            }
+            break;
+        }
+        s = session_new(L->pool, fd, 0, 1);
+        if (s == NULL) {
+            continue;
+        }
+        s->loop = L;
+        s->watch.kind = SP_WATCH_SESSION;
+        s->watch.obj = s;
+        s->loop_next = L->sessions;
+        if (L->sessions != NULL) {
+            L->sessions->loop_prev = s;
+        }
+        L->sessions = s;
+        L->session_count++;
+        if (sp_ev_add(L->ev, s->fd, EPOLLIN | EPOLLET | EPOLLRDHUP,
+                      &s->watch) != 0) {
+            loop_session_close(L, s);
+            continue;
+        }
+        s->ev_mask = EPOLLIN | EPOLLET | EPOLLRDHUP;
+        SP_LOGI(L->pool->log, "connection coin=%s ip=%s tls=0 sessions=%zu",
+                L->pool->coin->symbol, s->ip, L->pool->session_count);
+    }
+}
+
+static void loop_timers(struct sp_v1_loop *L)
+{
+    time_t now = mono_now();
+    struct sp_session *s = L->sessions;
+
+    while (s != NULL) {
+        struct sp_session *next = s->loop_next;
+        int idle = L->pool->coin->conn_timeout_s > 0 &&
+                   now - (time_t)session_last_activity(s) >=
+                       L->pool->coin->conn_timeout_s;
+        int slow = s->line_len > 0 && now - s->line_started > 30;
+
+        if (slow) {
+            SP_LOGW(L->pool->log, "dropping slow client ip=%s (partial line >30s)",
+                    s->ip);
+        }
+        if (atomic_load(&s->closing) || idle || slow) {
+            loop_session_close(L, s);
+        }
+        s = next;
+    }
+}
+
+static void *v1_loop_thread(void *arg)
+{
+    struct sp_v1_loop *L = arg;
+
+    L->listen_watch.kind = SP_WATCH_LISTEN;
+    L->listen_watch.obj = L;
+    L->wake_watch.kind = SP_WATCH_WAKE;
+    L->wake_watch.obj = L;
+    if (sp_ev_add(L->ev, L->listen_fd, EPOLLIN | EPOLLET, &L->listen_watch) != 0 ||
+        sp_ev_add(L->ev, sp_ev_wake_fd(L->ev), EPOLLIN | EPOLLET,
+                  &L->wake_watch) != 0) {
+        return NULL;
+    }
+    L->last_timer = mono_now();
+    while (!__atomic_load_n(&L->pool->shutdown, __ATOMIC_RELAXED)) {
+        int n = sp_ev_wait(L->ev, 250);
+
+        if (n < 0) {
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            struct sp_loop_watch *w = sp_ev_ptr(L->ev, i);
+            uint32_t evs = sp_ev_events(L->ev, i);
+            struct sp_session *s;
+
+            if (w == NULL) {
+                continue;
+            }
+            if (w->kind == SP_WATCH_LISTEN) {
+                loop_accept(L);
+                continue;
+            }
+            if (w->kind == SP_WATCH_WAKE) {
+                sp_ev_drain_wake(L->ev);
+                for (s = L->sessions; s != NULL; s = s->loop_next) {
+                    loop_flush(L, s);
+                }
+                continue;
+            }
+            s = w->obj;
+            if ((evs & (EPOLLERR | EPOLLHUP)) != 0) {
+                atomic_store(&s->closing, 1);
+            }
+            if ((evs & EPOLLOUT) != 0) {
+                loop_flush(L, s);
+            }
+            if ((evs & (EPOLLIN | EPOLLRDHUP)) != 0) {
+                loop_session_read(L, s);
+            }
+            if (atomic_load(&s->closing)) {
+                loop_session_close(L, s);
+            }
+        }
+        {
+            time_t now = mono_now();
+
+            if (now != L->last_timer) {
+                L->last_timer = now;
+                if (L->accept_retry) {
+                    loop_accept(L);
+                }
+                loop_timers(L);
+            }
+        }
+    }
+    while (L->sessions != NULL) {
+        struct sp_session *s = L->sessions;
+
+        atomic_store(&s->closing, 1);
+        loop_session_close(L, s);
+    }
+    sp_ev_del(L->ev, L->listen_fd);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Session thread (TLS / Stratum V2)                                   */
+/* ------------------------------------------------------------------ */
 
 static void *session_thread(void *arg)
 {
@@ -1388,7 +1843,8 @@ static void *session_thread(void *arg)
 /* Listener                                                            */
 /* ------------------------------------------------------------------ */
 
-static int create_listener(const char *host, uint16_t port, char *err, size_t errcap)
+static int create_listener(const char *host, uint16_t port, int reuseport,
+                           char *err, size_t errcap)
 {
     struct addrinfo hints;
     struct addrinfo *res = NULL;
@@ -1414,6 +1870,11 @@ static int create_listener(const char *host, uint16_t port, char *err, size_t er
             continue;
         }
         (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (reuseport) {
+            /* Several epoll loops accept on the same port; the kernel
+             * distributes connections (hash of the 4-tuple). */
+            (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+        }
         if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 128) == 0) {
             break;
         }
@@ -1431,32 +1892,6 @@ static int create_listener(const char *host, uint16_t port, char *err, size_t er
         return -1;
     }
     return fd;
-}
-
-static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s)
-{
-    int rc = -1;
-    size_t same_ip = 0;
-
-    pthread_mutex_lock(&pool->sessions_lock);
-    if (pool->session_count < (size_t)pool->coin->max_connections) {
-        for (struct sp_session *it = pool->sessions; it != NULL; it = it->next) {
-            if (strcmp(it->ip, s->ip) == 0) {
-                same_ip++;
-            }
-        }
-        if (same_ip < (size_t)pool->coin->max_connections_per_ip) {
-            s->refs = 1;
-            s->unlinked = 0;
-            s->next = pool->sessions;
-            pool->sessions = s;
-            pool->session_count++;
-            pool->live_sessions++;
-            rc = 0;
-        }
-    }
-    pthread_mutex_unlock(&pool->sessions_lock);
-    return rc;
 }
 
 static void *sv2_session_thread(void *arg)
@@ -1495,8 +1930,6 @@ static void *listen_thread(void *arg)
             int fd = accept4(lfd, (struct sockaddr *)&ss, &slen,
                              SOCK_CLOEXEC);
             struct sp_session *s;
-            char ip[64];
-            int one = 1;
 
             if (fd < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -1507,44 +1940,8 @@ static void *listen_thread(void *arg)
                 }
                 break;
             }
-            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-            peer_ip(fd, ip, sizeof(ip));
-            if (pool_is_banned(pool, ip)) {
-                close(fd);
-                continue;
-            }
-            s = calloc(1, sizeof(*s));
+            s = session_new(pool, fd, tls, 0);
             if (s == NULL) {
-                close(fd);
-                continue;
-            }
-            s->fd = fd;
-            s->tls = tls;
-            s->pool = pool;
-            s->connected_at = time(NULL);
-            s->difficulty = pool->coin->initial_difficulty;
-            s->version_mask = pool->coin->version_mask;
-            s->en2_size = (size_t)pool->coin->extranonce2_size;
-            sp_vardiff_init(&s->vardiff, pool->coin->vardiff_enabled,
-                            pool->coin->vardiff_min, pool->coin->vardiff_max,
-                            pool->coin->vardiff_target_time,
-                            pool->coin->vardiff_retarget_time,
-                            pool->coin->initial_difficulty);
-            s->id = __atomic_add_fetch(&g_session_counter, 1, __ATOMIC_RELAXED);
-            snprintf(s->ip, sizeof(s->ip), "%s", ip);
-            session_mark_activity(s);
-            if (pthread_mutex_init(&s->write_lock, NULL) != 0) {
-                /* write_lock was never initialized: do not run session_free
-                 * (it would destroy an uninitialized mutex). No TLS session
-                 * exists yet either. */
-                close(fd);
-                free(s);
-                continue;
-            }
-            session_set_timeouts(fd, 60, 10);
-            if (pool_try_add_session(pool, s) != 0) {
-                session_free(s);
                 continue;
             }
             {
@@ -1569,7 +1966,7 @@ static void *listen_thread(void *arg)
                 cnt = pool->session_count;
                 pthread_mutex_unlock(&pool->sessions_lock);
                 SP_LOGI(pool->log, "connection coin=%s ip=%s tls=%d sessions=%zu",
-                        pool->coin->symbol, ip, tls, cnt);
+                        pool->coin->symbol, s->ip, tls, cnt);
             }
         }
     }
@@ -1579,6 +1976,32 @@ static void *listen_thread(void *arg)
 /* ------------------------------------------------------------------ */
 /* Pool lifecycle                                                      */
 /* ------------------------------------------------------------------ */
+
+static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s)
+{
+    int rc = -1;
+    size_t same_ip = 0;
+
+    pthread_mutex_lock(&pool->sessions_lock);
+    if (pool->session_count < (size_t)pool->coin->max_connections) {
+        for (struct sp_session *it = pool->sessions; it != NULL; it = it->next) {
+            if (strcmp(it->ip, s->ip) == 0) {
+                same_ip++;
+            }
+        }
+        if (same_ip < (size_t)pool->coin->max_connections_per_ip) {
+            s->refs = 1;
+            s->unlinked = 0;
+            s->next = pool->sessions;
+            pool->sessions = s;
+            pool->session_count++;
+            pool->live_sessions++;
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&pool->sessions_lock);
+    return rc;
+}
 
 int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *coin,
                  struct sp_logger *log, struct sp_db *db, char *err, size_t errcap)
@@ -1591,7 +2014,6 @@ int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *co
     pool->coin = coin;
     pool->log = log;
     pool->db = db;
-    pool->listen_fd = -1;
     pool->tls_listen_fd = -1;
     pool->sv2_listen_fd = -1;
     pool->started = time(NULL);
@@ -1682,7 +2104,7 @@ static int pool_start_listener(struct sp_pool *pool, uint16_t port, int kind,
                                const char *what, char *err, size_t errcap)
 {
     struct listen_ctx *ctx;
-    int fd = create_listener("0.0.0.0", port, err, errcap);
+    int fd = create_listener("0.0.0.0", port, 0, err, errcap);
 
     if (fd < 0) {
         return -1;
@@ -1709,12 +2131,62 @@ static int pool_start_listener(struct sp_pool *pool, uint16_t port, int kind,
     return 0;
 }
 
+/* Start the epoll loops for plain Stratum V1. With ioThreads > 1 every loop
+ * binds its own SO_REUSEPORT socket and the kernel spreads connections. */
+static int v1_loops_start(struct sp_pool *pool, uint16_t port, char *err,
+                         size_t errcap)
+{
+    size_t n = pool->coin->io_threads > 0 ? (size_t)pool->coin->io_threads : 1;
+    int reuseport = n > 1;
+
+    pool->v1_loops = calloc(n, sizeof(*pool->v1_loops));
+    if (pool->v1_loops == NULL) {
+        snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        struct sp_v1_loop *L = &pool->v1_loops[i];
+
+        L->pool = pool;
+        L->idx = (int)i;
+        L->listen_fd = create_listener("0.0.0.0", port, reuseport, err, errcap);
+        if (L->listen_fd < 0) {
+            return -1;
+        }
+        L->ev = sp_ev_loop_new();
+        if (L->ev == NULL) {
+            snprintf(err, errcap, "cannot create event loop");
+            goto fail_current;
+        }
+        if (pthread_create(&L->tid, NULL, v1_loop_thread, L) != 0) {
+            snprintf(err, errcap, "cannot start I/O thread");
+            goto fail_current;
+        }
+        pool->v1_loop_count = i + 1;
+        continue;
+
+fail_current:
+        /* Loops already started are closed by sp_pool_stop; clean the one
+         * that failed here. */
+        if (L->ev != NULL) {
+            sp_ev_loop_free(L->ev);
+            L->ev = NULL;
+        }
+        if (L->listen_fd >= 0) {
+            close(L->listen_fd);
+            L->listen_fd = -1;
+        }
+        return -1;
+    }
+    SP_LOGI(pool->log, "stratum listening coin=%s port=%u ioThreads=%zu",
+            pool->coin->symbol, (unsigned)port, n);
+    return 0;
+}
+
 int sp_pool_start(struct sp_pool *pool, char *err, size_t errcap)
 {
     if (pool->coin->stratum_port != 0) {
-        if (pool_start_listener(pool, pool->coin->stratum_port, SP_LISTEN_V1,
-                                &pool->listen_fd, &pool->listen_thread, 1,
-                                "stratum", err, errcap) != 0) {
+        if (v1_loops_start(pool, pool->coin->stratum_port, err, errcap) != 0) {
             return -1;
         }
     }
@@ -1752,9 +2224,12 @@ int sp_pool_stop(struct sp_pool *pool)
     }
     __atomic_store_n(&pool->shutdown, 1, __ATOMIC_RELAXED);
 
-    /* Wake poll()/accept() without closing the fd under the listener thread. */
-    if (pool->listen_fd >= 0) {
-        shutdown(pool->listen_fd, SHUT_RDWR);
+    /* Wake poll()/accept()/epoll_wait() without closing the fd under the
+     * listener threads. */
+    for (size_t i = 0; i < pool->v1_loop_count; i++) {
+        if (pool->v1_loops[i].ev != NULL) {
+            sp_ev_wake(pool->v1_loops[i].ev);
+        }
     }
     if (pool->tls_listen_fd >= 0) {
         shutdown(pool->tls_listen_fd, SHUT_RDWR);
@@ -1762,10 +2237,20 @@ int sp_pool_stop(struct sp_pool *pool)
     if (pool->sv2_listen_fd >= 0) {
         shutdown(pool->sv2_listen_fd, SHUT_RDWR);
     }
-    if (pool->threads_started & 1) {
-        pthread_join(pool->listen_thread, NULL);
-        pool->threads_started &= ~1;
+    for (size_t i = 0; i < pool->v1_loop_count; i++) {
+        struct sp_v1_loop *L = &pool->v1_loops[i];
+
+        pthread_join(L->tid, NULL);
+        if (L->ev != NULL) {
+            sp_ev_loop_free(L->ev);
+            L->ev = NULL;
+        }
+        if (L->listen_fd >= 0) {
+            close(L->listen_fd);
+            L->listen_fd = -1;
+        }
     }
+    pool->v1_loop_count = 0;
     if (pool->threads_started & 2) {
         pthread_join(pool->tls_thread, NULL);
         pool->threads_started &= ~2;
@@ -1773,10 +2258,6 @@ int sp_pool_stop(struct sp_pool *pool)
     if (pool->threads_started & 4) {
         pthread_join(pool->sv2_thread, NULL);
         pool->threads_started &= ~4;
-    }
-    if (pool->listen_fd >= 0) {
-        close(pool->listen_fd);
-        pool->listen_fd = -1;
     }
     if (pool->tls_listen_fd >= 0) {
         close(pool->tls_listen_fd);
@@ -1839,6 +2320,8 @@ void sp_pool_destroy(struct sp_pool *pool)
     OPENSSL_cleanse(pool->rpc.password, sizeof(pool->rpc.password));
     sp_sv2_keys_wipe(&pool->sv2_keys);
     sp_job_manager_destroy(&pool->job);
+    free(pool->v1_loops);
+    pool->v1_loops = NULL;
     pthread_mutex_destroy(&pool->dups_lock);
     pthread_mutex_destroy(&pool->node_info_lock);
     pthread_cond_destroy(&pool->shutdown_cond);
@@ -1921,13 +2404,14 @@ void sp_pool_stats_get(struct sp_pool *pool, struct sp_pool_stats *out)
     }
     memset(out, 0, sizeof(*out));
     pthread_mutex_lock(&pool->stats_lock);
-    out->accepted = pool->accepted;
-    out->rejected = pool->rejected;
-    out->stale = pool->stale;
-    out->low_difficulty = pool->low_difficulty;
-    out->invalid = pool->invalid;
-    out->duplicates = pool->duplicates;
-    out->blocks_found = pool->blocks_found;
+    out->accepted = atomic_load_explicit(&pool->accepted, memory_order_relaxed);
+    out->rejected = atomic_load_explicit(&pool->rejected, memory_order_relaxed);
+    out->stale = atomic_load_explicit(&pool->stale, memory_order_relaxed);
+    out->low_difficulty =
+        atomic_load_explicit(&pool->low_difficulty, memory_order_relaxed);
+    out->invalid = atomic_load_explicit(&pool->invalid, memory_order_relaxed);
+    out->duplicates = atomic_load_explicit(&pool->duplicates, memory_order_relaxed);
+    out->blocks_found = atomic_load_explicit(&pool->blocks_found, memory_order_relaxed);
     out->best_difficulty = pool->best_difficulty;
     out->started = pool->started;
     {

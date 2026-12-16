@@ -690,6 +690,8 @@ void sp_config_test_defaults(struct sp_config *cfg)
     c->extranonce2_size = 8;
     c->max_connections = 64;
     c->conn_timeout_s = 600;
+    c->rate_limit = 100;
+    c->io_threads = 1;
     c->job_rebroadcast_s = 30;
     c->version_mask = 0x1fffe000u;
     t = &c->test_template;
@@ -1029,6 +1031,8 @@ static int parse_coin(const struct yaml_node *cn, struct sp_coin *coin, struct c
     coin->max_connections = 1024;
     coin->max_connections_per_ip = 32;
     coin->conn_timeout_s = 600;
+    coin->rate_limit = 100;
+    coin->io_threads = 1;
     coin->job_rebroadcast_s = 30;
     coin->version_mask = 0x1fffe000u;
     coin->ban_duration_s = 600;
@@ -1155,7 +1159,15 @@ static int parse_coin(const struct yaml_node *cn, struct sp_coin *coin, struct c
                                  c) != 0) {
                 return -1;
             }
+            if (get_int_opt(conn, "rateLimit", 1, 1000000, coin->rate_limit, &v, c) != 0) {
+                return -1;
+            }
+            coin->rate_limit = (int)v;
         }
+        if (get_int_opt(st, "ioThreads", 1, 64, coin->io_threads, &v, c) != 0) {
+            return -1;
+        }
+        coin->io_threads = (int)v;
 
         if (get_duration_opt(st, "job_rebroadcast", 1, 3600, coin->job_rebroadcast_s,
                              &coin->job_rebroadcast_s, c) != 0) {

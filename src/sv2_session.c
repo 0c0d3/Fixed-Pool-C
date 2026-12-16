@@ -51,6 +51,7 @@ struct sv2_channel {
     uint8_t prefix[SP_SV2_STD_EXTRANONCE];
     size_t prefix_len;
     size_t extranonce_size;
+    struct sp_share_cache share_cache;
 
     struct sv2_job_ref jobs[SP_SV2_MAX_JOBS];
     uint32_t next_job_id;
@@ -670,9 +671,11 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
          * pool does the same per job). */
         struct sp_target share_target;
         if (sp_difficulty_to_target(ref->difficulty, &share_target) == 0) {
-            rc = sp_share_validate(&j, &share_target, ch->prefix, SP_SV2_EN1_SIZE,
-                                   j.id, en2_hex, ntime_hex, nonce_hex, vbits_hex,
-                                   en2_len, ref->version_rolling, mask, &r);
+            rc = sp_share_validate_cached(&j, &share_target, ch->prefix,
+                                          SP_SV2_EN1_SIZE, j.id, en2_hex,
+                                          ntime_hex, nonce_hex, vbits_hex,
+                                          en2_len, ref->version_rolling, mask,
+                                          &ch->share_cache, &r);
         }
     }
     if (rc != 0) {

@@ -1,0 +1,3466 @@
+diff --git a/Makefile b/Makefile
+index 2dda113..d7c2256 100644
+--- a/Makefile
++++ b/Makefile
+@@ -89,6 +89,10 @@ $(BUILD)/db_test-asan: tests/db_test.c $(SAN_CORE_OBJS)
+ $(BUILD)/bench: tests/bench.c $(CORE_OBJS)
+ 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+ 
++# Real Stratum V1 load generator (mines valid shares, measures rate/latency).
++$(BUILD)/loadgen: tests/loadgen.c $(CORE_OBJS)
++	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
++
+ # Differential harness against the Go reference pool (see tests/diff_test.sh).
+ # job.c is recompiled with -DSP_TEST_BUILD to expose build_gbt_job; the normal
+ # build never defines it.
+@@ -201,6 +205,13 @@ fuzz: $(BUILD)/spiral-pool-asan
+ bench: $(BUILD)/bench
+ 	./$(BUILD)/bench
+ 
++# 60 s soak at the share rate equivalent to 1 EH/s at difficulty 65536.
++# Override with: make load LOAD_ARGS="--conns 144 --rate 7100 --duration 120"
++LOAD_ARGS ?= --conns 72 --rate 3550 --duration 60 --tag soak
++load: $(BUILD)/spiral-pool $(BUILD)/loadgen
++	python3 tests/load_test.py --server ./$(BUILD)/spiral-pool \
++		--loadgen ./$(BUILD)/loadgen --outdir evidence/ehs $(LOAD_ARGS)
++
+ clean:
+ 	rm -rf $(BUILD)
+ 
+diff --git a/RESULT.md b/RESULT.md
+index 2513b41..42e3766 100644
+--- a/RESULT.md
++++ b/RESULT.md
+@@ -98,8 +98,8 @@ final, comparado contra el costo criptográfico teórico.
+ | writev/batch de notificaciones | Hecho (parcial) | `sendmsg` con iovec para el JSON + `\n` en sockets planos; TLS sigue con dos `SSL_write` bajo el lock de escritura. |
+ | Sin malloc por share | Ya cumplido | La validación usa buffers de stack acotados; el snapshot del job es una copia fija (~9 KB). |
+ | Insert de DB batch/asíncrono | No hecho | Cambia la semántica de durabilidad/orden; el INSERT sigue siendo síncrono en el hilo de sesión con pool de conexiones y timeout. Documentado como pendiente. |
+-| epoll edge-triggered | No aplica | La arquitectura es thread-por-conexión con `poll` por sesión, no un event loop único. |
+-| Midstate SHA256d precomputado | No hecho | Con justificación técnica: el merkle root (y con version rolling la versión) cambia en cada share, así que los primeros 64 bytes del header no se repiten entre shares. El midstate solo rinde al iterar nonces sobre un mismo header (lado minero), no en la validación de un share único del pool. |
++| epoll edge-triggered | Hecho (Track AE) | Loop epoll ET para Stratum V1 TCP plano (TLS/SV2 siguen con hilo por conexión); ver [docs/EHS-DESIGN.md](docs/EHS-DESIGN.md). |
++| Midstate SHA256d precomputado | Hecho (Track AE) | Cache por sesión con clave (version, merkle root) + cache del merkle root por (job, en2): 1.65 µs/share vs 7.0. |
+ | `-flto` | Hecho | `-flto=auto` en release; sin warnings. |
+ | Socket Unix de PostgreSQL | Hecho | `database.host` con path se pasa nativo a libpq; probado en `tests/db_test.sh` (TCP + Unix socket). |
+ | Flags documentados | Hecho | Ver `evidence/hardening.txt` (PIE, RELRO, BIND_NOW, NX stack). |
+@@ -557,3 +557,60 @@ Detalle completo en `BUG-HUNT-REPORT.md` (pasada 3).
+ 100 000 (0 crashes), `make bench`, `make diff` (5 x 400, 0 diferencias),
+ `make diff-asan` (200, 0 reports) y `gcc -fanalyzer` sobre 13 módulos sin
+ warnings. Evidencia en `evidence/final-audit-2026-12-15/`.
++
++## Track AE: shares de escala EH/s (epoll + validación cacheada, 2026-12-16)
++
++Objetivo: sostener la validación de shares equivalente a **>= 1 EH/s** de poder
++de hash (3 552.7 shares/s a diff 65536) y medir el costo del pool con CPU y
++memoria acotadas. Diseño completo, matemática EH→shares/s y límites en
++[docs/EHS-DESIGN.md](docs/EHS-DESIGN.md).
++
++### Qué cambió
++
++- **I/O V1 event-driven**: `src/eventloop.{c,h}` (epoll ET + eventfd) y en
++  `stratum.c` un loop que acepta, lee, escribe y ejecuta el protocolo de todas
++  sus sesiones sin un hilo por conexión. Salida bufferizada no bloqueante con
++  tope explícito de 64 KiB por sesión (backpressure: peer que no lee se
++  desconecta, contador atómico `slow_peer_drops`, warning rate-limited).
++  `stratum.ioThreads` (default 1, 1-64) levanta varios loops con
++  `SO_REUSEPORT`. TLS y SV2 siguen con hilo por conexión (justificado en el
++  doc: state machine TLS por sesión y pocas conexiones SV2, sin medición que
++  justifique moverlos).
++- **Validación**: `sp_sha256d` usa SHA256 one-shot sin allocar `EVP_MD_CTX`;
++  midstate SHA256 y merkle root cacheados por sesión (1.67 µs/share vs 7.05);
++  `sp_difficulty_to_target` extrae la mantisa exacta del `long double` (74 ns
++  vs 1 993 ns); set de duplicados con fingerprints de 64 bits e índice hash
++  encadenado (60 ns vs 7 031 ns, mismo anillo de 4096 y misma semántica de
++  ack sin doble crédito).
++- **Contadores atómicos** en el pool y `stratum.connection.rateLimit`
++  configurable (default 100 msg/s por sesión).
++
++### Medición
++
++Microbench (`make bench`): validación 142 k shares/s; con cache de sesión
++598 k shares/s (1.67 µs/share); duplicado 60 ns; target 74 ns.
++
++Carga real (`tests/loadgen.c` + `tests/load_test.py`, 20 s, loopback, sin DB):
++
++| Corrida | shares/s | CPU pool | Hilos pool | RSS | p50 / p99 |
++|---|---|---|---|---|---|
++| Antes, 72 conns | 3 547 | 0.427 cores | 78 | 19.9 MB | 165 µs / 395 µs |
++| **Después, 72 conns (1 EH/s eq.)** | **3 546** | **0.190 cores** | **6** | **15.4 MB** | 1.02 ms / 2.07 ms |
++| Antes, 288 conns | 28 433 | 2.040 cores | 294 | 35.2 MB | 100 µs / 596 µs |
++| Después, 288 conns | 28 717 | 0.838 cores | 6 | 18.2 MB | 1.69 ms / 3.99 ms |
++| Antes, 576 conns | 48 445 | 3.551 cores | 582 | 55.9 MB | 348 µs / 38.1 ms |
++| Después, 4 loops, 288 conns | 87 705 | 2.921 cores | 9 | 18.5 MB | 2.83 ms / 7.55 ms |
++
++En la tasa objetivo: 2.25x menos CPU, 13x menos hilos (78 -> 6; los hilos son
++fijos, no crecen con las conexiones) y 23% menos RSS. Saturación del loop
++nuevo: ~35 200 shares/s con un loop (~9.9 EH/s eq.) y 87 700 shares/s con 4
++loops (~24.7 EH/s eq.).
++
++### Gates
++
++`make` sin warnings, `make test`, `make test-asan`, `make tsan` (0 races),
++`make fuzz` 100 000 (0 crashes) y la corrida de carga de 60 s documentada en
++`evidence/ehs/`. Soak de 60 s a 3550 shares/s (1 EH/s eq., 72 conns): 212 982
++shares aceptadas, 0 rechazadas, 0.215 cores, 6 hilos, 15.5 MB, p50 727 µs,
++p99 1.77 ms. Soak de 60 s a 20 000 shares/s (5.6 EH/s eq.): 1 199 793 shares
++aceptadas, 0 rechazadas, 0.642 cores, p99 776 µs. Reproducir con `make load`.
+diff --git a/docs/DESIGN.md b/docs/DESIGN.md
+index dd14cd5..3af563a 100644
+--- a/docs/DESIGN.md
++++ b/docs/DESIGN.md
+@@ -27,10 +27,14 @@ Un proceso, varios hilos:
+ - **main**: parsea argumentos (`-config`), carga config, arranca un `sp_pool`
+   por moneda habilitada, el API, los suscriptores ZMQ y espera señales
+   (SIGINT/SIGTERM) para cerrar ordenadamente.
+-- **stratum.c**: listener no bloqueante por puerto; cada conexión aceptada
+-  corre en su propio hilo con límite `stratum.connection.maxConnections`.
+-  El estado compartido (registro de sesiones, stats, job actual) está protegido
+-  con mutex/rwlock.
++- **stratum.c**: para Stratum V1 TCP plano, `ioThreads` loops epoll
++  edge-triggered (default 1; con más de uno cada loop bindea con `SO_REUSEPORT`)
++  que aceptan, leen, escriben y ejecutan el protocolo de todas sus sesiones sin
++  un hilo por conexión: salida bufferizada no bloqueante con tope de 64 KiB por
++  sesión. TLS y Stratum V2 conservan un hilo por conexión. Límite
++  `stratum.connection.maxConnections`. El estado compartido (registro de
++  sesiones, stats atómicas, job actual) está protegido con mutex/rwlock. Diseño
++  y mediciones: [EHS-DESIGN.md](EHS-DESIGN.md).
+ - **job.c**: convierte el template del nodo (`getblocktemplate`) en un job
+   Stratum (coinb1/coinb2, merkle, version, nbits, ntime, prevhash) y conserva
+   el template para armar el bloque completo en `submitblock`.
+@@ -60,7 +64,7 @@ binario a un config completo de Spiral):
+ | `global` | `log_level`, `log_format`, `api_enabled`, `api_port`, `api_bind_address`, `dashboard_dir` |
+ | `database` | `enabled`, `host`, `port`, `user`, `password`, `database`, `maxConnections` |
+ | `coins[]` | `symbol`, `pool_id`, `enabled`, `address`, `coinbase_text`, `coinbase_script_hex`*, `nodes[]` (`id`,`host`,`port`,`user`,`password`,`priority`,`weight`,`tls_verify`*,`zmq.enabled`,`zmq.endpoint`), `test_template`* |
+-| `coins[].stratum` | `port`, `port_tls`, `port_v2` (Stratum V2, ver §11), `extranonce2_size`*, `tls.cert_file/key_file/min_version`, `difficulty.initial/allowMinerOverride/varDiff.*`, `connection.maxConnections/timeout`, `banning.enabled/banDuration/invalidSharesThreshold`, `version_rolling.enabled/mask`, `job_rebroadcast` |
++| `coins[].stratum` | `port`, `port_tls`, `port_v2` (Stratum V2, ver §11), `extranonce2_size`*, `ioThreads`* (1-64, loops epoll V1), `tls.cert_file/key_file/min_version`, `difficulty.initial/allowMinerOverride/varDiff.*`, `connection.maxConnections/timeout/rateLimit`* (msg/s por sesión, default 100), `banning.enabled/banDuration/invalidSharesThreshold`, `version_rolling.enabled/mask`, `job_rebroadcast` |
+ 
+ `*` = extensión de este port, no presente en el schema Go.
+ 
+@@ -117,10 +121,12 @@ display).
+ - Línea de red: 16 KiB estricto, buffer fijo por sesión, rechazo al exceder.
+ - JSON: json-c en modo strict, profundidad por defecto de json-c (32).
+ - Conexiones: `maxConnections` por moneda (1-65535, cap práctico del proceso).
+-- Rate limit: 100 mensajes/segundo por sesión; baneo temporal de IP al superar
+-  `invalidSharesThreshold` si `banning.enabled` (tabla de 256 IPs).
++- Rate limit: `connection.rateLimit` mensajes/segundo por sesión (default 100);
++  baneo temporal de IP al superar `invalidSharesThreshold` si
++  `banning.enabled` (tabla de 256 IPs).
+ - Buffers acotados en todo el camino: coinbase 4096 B, 32 branches, en2 32 B,
+-  worker 128 B, línea 16 KiB.
++  worker 128 B, línea 16 KiB, salida pendiente 64 KiB por sesión (un peer que
++  no lee se desconecta y se cuenta en `slow_peer_drops`).
+ - Sin `strcpy`/`strcat`/`sprintf`/`gets`: solo `snprintf`, `memcpy` con
+   longitudes calculadas y verificadas.
+ - Retornos de sockets, malloc, OpenSSL, libpq, libyaml y json-c chequeados en
+diff --git a/docs/EHS-DESIGN.md b/docs/EHS-DESIGN.md
+new file mode 100644
+index 0000000..1f1c26f
+--- /dev/null
++++ b/docs/EHS-DESIGN.md
+@@ -0,0 +1,251 @@
++# Preparación del pool C para shares de escala EH/s
++
++Estado: implementado y medido en este worktree (base `afb9ec1`). Este documento
++registra el diseño, la matemática EH/s → shares/s, las mediciones antes/después
++y los límites de lo demostrado. Nada de lo que sigue afirma 1 EH/s de hardware:
++se sostiene la **tasa de shares** equivalente y se mide el costo del pool.
++
++## 1. Matemática: EH/s → shares/s
++
++Un share con dificultad `d` requiere, en promedio, `d × 2^32` hashes:
++
++```
++shares/s = H / (d × 2^32)
++```
++
++| Poder de hash | d = 65 536 | d = 1e6 | d = 1e9 |
++|---|---|---|---|
++| 1 PH/s | 3.55 shares/s | 0.233 | 0.000233 |
++| 1 EH/s | **3 552.7 shares/s** | 232.8 | 0.233 |
++| 25 EH/s | 88 800 shares/s | 5 820 | 5.82 |
++
++A 1 EH/s y diff 65536 el pool debe procesar ~3550 shares/s (una cada 282 µs).
++El objetivo de este track es sostener esa tasa y demostrar con medición cuánto
++margen hay por encima.
++
++**Qué del trabajo es independiente de la dificultad**: por share el pool arma
++la coinbase, el merkle root, el header de 80 B y hace SHA256d + comparación
++contra target. La búsqueda de nonce (el costo del minero) no la hace el pool.
++Por eso un share minado a dificultad 1e-9 ejercita exactamente el mismo camino
++del servidor que uno a dificultad 65536: misma cantidad de operaciones, mismo
++tamaño de mensajes. Lo único que cambia es el valor del target con el que se
++compara (y cuántos bytes compara antes de decidir, unos pocos ns).
++
++## 2. Antes / después
++
++### 2.1 Arquitectura
++
++| | Antes (HEAD) | Después |
++|---|---|---|
++| I/O V1 | hilo por conexión, `poll` por sesión, escrituras bloqueantes con lock y tope de 30 s | un loop epoll edge-triggered por `ioThreads` (default 1), sesiones como estructuras en el loop, salida con buffer acotado |
++| Aceptar | hilo aceptador + `pthread_create` por conexión | `accept4` en el mismo loop ET, hasta `EAGAIN` |
++| Validación | 3 SHA256d EVP por share + scan lineal de 4096 duplicados + `fmodl` × 32 para el target | SHA256 directo (sin EVP), midstate y merkle cacheados por sesión, set de duplicados con hash encadenado, target por extracción exacta de la mantisa |
++| Contadores | mutex global por share | atómicos |
++| TLS / SV2 | hilo por conexión | hilo por conexión (justificado en §4) |
++| Rate limit | 100 msg/s fijo por sesión | `rateLimit` configurable por sesión |
++
++### 2.2 Microbenchmarks (`make bench`, mismo binario release)
++
++| Operación | Antes | Después | Factor |
++|---|---|---|---|
++| `sp_share_validate` (cache fría) | 6 683 ns | 7 050 ns | ~1× (sin cambio real) |
++| `sp_share_validate` con cache de sesión | — | **1 671 ns** | 4.2× vs cache fría |
++| SHA256d(80 B) | 2 079 ns | 2 205 ns | ~1× |
++| `sp_difficulty_to_target` | 1 993 ns | **74 ns** | 27× |
++| chequeo de duplicado (anillo lleno) | 7 031 ns | **60 ns** | 117× |
++| parse JSON de un submit | 2 572 ns | 2 644 ns | ~1× |
++| build JSON de la respuesta | 997 ns | 1 025 ns | ~1× |
++
++Valores de una corrida; la máquina es compartida y varían ~5-10% entre corridas.
++Lo que importa son los factores de las filas optimizadas.
++
++La tabla de duplicados pasó de un scan lineal de 4096 claves de 32 B (bajo
++mutex global) a un anillo de fingerprints de 64 bits con índice hash
++encadenado: 56 KB en vez de 128 KB, O(1) promedio. Una colisión de fingerprint
++solo podría ackear un share como duplicado (nunca acreditarlo dos veces); con
++4096 entradas la probabilidad es ~2^-64 por par y está documentada en
++`share.h`.
++
++El midstate reutiliza el estado SHA256 tras el primer bloque del header (64 B:
++version + prevhash + mitad del merkle) y el merkle root se reutiliza cuando no
++cambian job ni extranonce2. Es el caso normal de un ASIC: rola nonce (y a veces
++ntime), no extranonce2. El bench con cache da ~1.67 µs/share (598 k shares/s).
++
++### 2.3 Corridas de carga (20 s cada una, 12 cores, loopback)
++
++`tests/loadgen.c` abre conexiones Stratum V1 reales, mina shares válidos y mide
++la tasa y la latencia de punta a punta. El pool corre con template estático,
++sin DB, vardiff y baneo deshabilitados, dificultad inicial 1e-9.
++
++| Corrida | Tasa | CPU pool | Hilos pool | RSS | p50 / p99 |
++|---|---|---|---|---|---|
++| Antes, 72 conns | 3 547/s | 0.427 cores | 78 | 19.9 MB | 165 µs / 395 µs |
++| **Después, 72 conns** | **3 546/s** | **0.190 cores** | **6** | **15.4 MB** | 1.02 ms / 2.07 ms |
++| Antes, 288 conns | 28 433/s | 2.040 cores | 294 | 35.2 MB | 100 µs / 596 µs |
++| Después, 288 conns | 28 717/s | 0.838 cores | 6 | 18.2 MB | 1.69 ms / 3.99 ms |
++| Antes, 576 conns | 48 445/s | 3.551 cores | 582 | 55.9 MB | 348 µs / 38.1 ms |
++| Después, 4 loops, 288 conns | 87 705/s | 2.921 cores | 9 | 18.5 MB | 2.83 ms / 7.55 ms |
++
++En la tasa objetivo (3550 shares/s = 1 EH/s a diff 65536): **2.25× menos CPU,
++13× menos hilos y 23% menos RSS**. Los hilos del pool nuevo son fijos (main,
++loop(s) y los 4 workers de libmicrohttpd), no crecen con las conexiones. Las
++corridas "antes" de alta tasa tienen errores de rate limit (6110 en la de 288
++conns) porque el límite fijo de 100 msg/s se alcanza exactamente; el pool nuevo
++lo hace configurable.
++
++Saturación medida del loop nuevo: un loop sostiene ~35 200 shares/s (0.94
++cores, p50 4.0 ms al llegar al límite,
++`evidence/ehs/single-loop-saturation.json`); con 4 loops se midieron 87 700
++shares/s con 2.9 cores. Equivale a ~9.9 EH/s y ~24.7 EH/s a diff 65536
++respectivamente.
++
++La latencia p50 sube en el modelo de loop único porque las sesiones se
++atienden en serie (a 3550/s el loop usa 19% de un core). Sigue muy por debajo
++del segundo, que es la escala a la que un share se vuelve stale. La p50 del
++caso 72 conns varía entre ~0.4 y ~1.3 ms según la corrida (máquina compartida);
++con `ioThreads: 4` a 50 000 shares/s la p50 fue 101 µs.
++
++## 3. Diseño
++
++### 3.1 Loop epoll edge-triggered (`src/eventloop.c`, `src/stratum.c`)
++
++- `sp_ev_loop`: `epoll_create1` + `eventfd` para despertar el loop desde otros
++  hilos. Batch de 256 eventos.
++- El listener se registra `EPOLLIN|EPOLLET`; `loop_accept` hace `accept4`
++  (`SOCK_NONBLOCK`) hasta `EAGAIN`.
++- Cada sesión V1 vive en el loop: `EPOLLIN|EPOLLET|EPOLLRDHUP`, más `EPOLLOUT`
++  solo cuando hay salida pendiente. La lectura drena hasta `EAGAIN` (obligatorio
++  con ET).
++- La salida nunca bloquea: `session_raw_write` agrega a un buffer por sesión
++  (tope 64 KiB) y el loop lo vacía con `send` no bloqueante. El broadcast de
++  jobs desde el hilo principal agrega y despierta el loop con el eventfd; solo
++  el hilo del loop hace `epoll_ctl`/`send`.
++- Timers (idle, slowloris, timeouts) se revisan una vez por segundo dentro del
++  `epoll_wait` de 250 ms.
++- Shutdown: `sp_pool_stop` marca `shutdown`, despierta cada loop, y el loop
++  cierra sus sesiones (flush best-effort + unlink) antes de salir; después se
++  hace `pthread_join`.
++- `ioThreads > 1`: cada loop bindea su propio socket con `SO_REUSEPORT` y el
++  kernel distribuye conexiones por 4-tupla. Medido en §2.3.
++
++Esta arquitectura reduce el costo fijo por share (context switches, locks,
++`poll` por sesión) y desacopla la cantidad de conexiones de la cantidad de
++hilos. Para 1 EH/s a diff 65536 lo relevante es la tasa de shares, pero el
++modelo de loop es el que permite atender granjas grandes sin cientos de hilos.
++
++### 3.2 Validación
++
++- `sp_sha256d` usa `SHA256()` one-shot de OpenSSL: mismo primitivo, sin
++  allocar un `EVP_MD_CTX` por hash (3 hashes por share).
++- Midstate de SHA256 por bloque de 64 B cacheado por sesión, clave
++  (version, merkle root). El merkle root se cachea por (job seq, job id,
++  extranonce2). Cache inválida = camino completo, nunca un resultado distinto
++  (property test en `tests/prop_test.c` y test unitario cache-frío vs
++  cache-caliente).
++- `sp_difficulty_to_target`: `target = maxTarget/difficulty` se extrae
++  exacto de la mantisa de 64 bits del `long double` (`frexpl` + colocación de
++  bits) en vez de 32 iteraciones de `fmodl`/`floorl`. Verificado
++  byte a byte contra la implementación vieja en 2 M de dificultades
++  aleatorias + vectores fijos, y medido: 1 993 ns → ~74 ns por llamada.
++- Duplicados: ver §2.2.
++
++### 3.3 Sharding y contadores
++
++- `ioThreads` reparte sesiones entre loops (un hilo por loop).
++- Los contadores del pool (accepted/rejected/stale/low-diff/invalid/dups/
++  blocks) son `_Atomic uint64_t`: un fetch_add relajado por share en vez de un
++  mutex global. `stats_lock` queda solo para el anillo de muestras, mejor
++  share y bloques.
++- Sigue compartido: el set de duplicados (mutex global, ahora ~60 ns), la cola
++  de DB y el job manager (rwlock, snapshot de 9.6 KB por share). A 83 k
++  shares/s con 4 loops el pool usó 2.9 cores; si se necesita más, el próximo
++  paso medible es shardear el set de duplicados por bucket (cada clave vive en
++  un shard, la semántica se mantiene) y cachear snapshots por job seq.
++
++### 3.4 Backpressure
++
++- Buffer de salida por sesión acotado a 64 KiB. Un peer que no lee se
++  desconecta al superarlo; se incrementa `slow_peer_drops` (atómico del pool) y se
++  loguea un warning rate-limited (1/s). La memoria queda acotada por conexión
++  y el loop nunca se bloquea.
++- La cola de escritura de DB existente (`dbq.c`) mantiene su política de
++  descarte con métricas (`dropped`, `failed`, latencias).
++- `maxConnections`/`maxConnectionsPerIP` se aplican al aceptar, como antes.
++
++### 3.5 Compatibilidad funcional
++
++El cambio de I/O no toca la semántica del protocolo: subscribe/authorize/
++configure/submit, `d=` manual, vardiff, extranonce, duplicados (ack sin doble
++crédito), baneo, límites de línea y rate limit. La suite completa pasa
++(§5), incluidos V1, V1+TLS, SV2, multi-puerto, API y DB.
++
++### 3.6 Por qué TLS y SV2 siguen con hilo por conexión
++
++- **TLS**: OpenSSL en modo no bloqueante exige manejar `WANT_READ/WANT_WRITE`
++  en cada operación, incluyendo el handshake; integrarlo al loop es un state
++  machine por sesión con su propio buffer de records. El tráfico de mineros
++  TLS es una fracción del total y el costo por share es el mismo; se deja el
++  camino actual, probado (`tls_test.py`), y no se mezcla con el rediseño.
++- **SV2**: el framing binario y Noise ya corren en hilo propio con pocas
++  conexiones por canal; la ganancia de meterlo al loop no se midió y no se
++  afirma. El validador de shares es el mismo y sí se beneficia de midstate/
++  merkle cache (canal SV2 con su propio `sp_share_cache`).
++
++## 4. Generador de carga (`tests/loadgen.c`, `tests/load_test.py`)
++
++- C, enlazado contra los objetos del propio pool (`crypto`, `share`): el
++  target y el header que mina el generador son exactamente los del servidor.
++- M conexiones reales: subscribe, authorize, espera notify + set_difficulty,
++  y envía shares válidos a tasa agregada configurable (pacing absoluto por
++  `nanosleep` sobre deadlines absolutos; una share outstanding por conexión).
++- Por share: en2 único (id de conexión + secuencia), coinbase + merkle,
++  búsqueda de nonce contra el target de la sesión, submit y espera de la
++  respuesta con el mismo id (latencia medida ahí).
++- Reporta shares/s reales, accepted/rejected/errors, p50/p99/max por
++  histograma exacto de muestras (arreglo atómico, ordenado al final).
++- El runner (`load_test.py`) levanta el pool con template estático, muestrea
++  `/proc/<pid>/{stat,status}` (CPU, RSS, hilos) del pool y del generador,
++  consulta `/api/stats` al final para cruzar `accepted`, y guarda JSON+log en
++  `evidence/ehs/`.
++
++Reproducción:
++
++```
++make load                     # 72 conns, 3550 shares/s, 60 s
++make load LOAD_ARGS="--conns 144 --rate 50000 --duration 20 --rate-limit 100000 --io-threads 4 --tag 4loops"
++```
++
++## 5. Gates (este worktree)
++
++| Gate | Resultado |
++|---|---|
++| `make` (`-Wall -Wextra -Werror`, release) | OK, sin warnings |
++| `make test` | OK (unit, prop, dbq, V1, mock RPC, multipuerto, TLS, API, contrato API, SV2, interop, DGB paralelo, DB) |
++| `make test-asan` | OK |
++| `make tsan` | 0 races |
++| `make fuzz` 100 000 | 0 crashes |
++| Soak 60 s a 3550 shares/s (72 conns) | 212 982 shares aceptadas, 0 rechazadas, 0 errores, 0.215 cores, 6 hilos, 15.5 MB, p50 727 µs / p99 1.77 ms (`evidence/ehs/soak-3550-60s.json`) |
++| Soak 60 s a 20 000 shares/s (72 conns) | 1 199 793 shares aceptadas, 0 rechazadas, 0 errores, 0.642 cores, 6 hilos, 15.4 MB, p50 279 µs / p99 776 µs (`evidence/ehs/soak-20000-60s.json`) |
++
++En ambos soak el contador `accepted` del API coincide exactamente con las
++respuestas `result:true` contadas por el generador.
++
++## 6. Límites de lo demostrado (honestidad)
++
++- No hay hardware de 1 EH/s: se demuestra la **tasa de shares** equivalente y
++  el costo del pool, no la búsqueda de PoW del minero.
++- Las mediciones son en un solo host por loopback (sin RTT de red) y con DB
++  deshabilitada. La cola async de DB tiene su propia medición (RESULT.md); el
++  modo síncrono de DB bloquearía el loop como antes bloqueaba la sesión.
++- TLS y SV2 no se corrieron a esta tasa; su costo por share es el mismo camino
++  de validación, pero el I/O sigue en hilo por conexión.
++- El envío de un bloque (`submitblock` RPC) se hace en el hilo del loop y lo
++  bloquea mientras dura el RPC. Es un evento raro (un bloque encontrado) y el
++  timeout del RPC lo acota; si molesta, el próximo paso es derivarlo a un hilo
++  con el snapshot del job.
++- La dificultad 1e-9 del test hace que el target sea enorme; la comparación de
++  target recorre unos bytes más con un target difícil. Impacto: nanosegundos.
++- Extrapolación: la tasa por share medida se sostiene; lo que no se puede
++  extrapolar es el comportamiento de red real (latencia, paquetes perdidos,
++  mineros lentos) ni el hardware. Contra eso están el buffer acotado, el
++  timeout de idle y el rate limit.
+diff --git a/evidence/ehs/after-100000-4io.json b/evidence/ehs/after-100000-4io.json
+new file mode 100644
+index 0000000..ba2ca95
+--- /dev/null
++++ b/evidence/ehs/after-100000-4io.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 1756268, "connections": 0, "rejected": 0}, "conns": 288, "duration": 20.0, "loadgen": {"accepted": 1756268, "conns": 288, "duration": 20.025, "errors": 0, "lat_max_us": 95633, "lat_p50_us": 2832, "lat_p99_us": 7552, "lat_samples": 1756268, "rate_target": 100000.0, "rejected": 0, "sent": 1756268, "shares_per_s": 87704.549}, "loadgen_cores_avg": 5.371, "loadgen_cpu_s": 114.48, "pool_cores_avg": 2.921, "pool_cpu_s": 62.27, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 18516, "pool_threads_max": 9, "rate_target": 100000.0, "tag": "after-100000-4io", "wall_s": 21.316, "workdir": "/tmp/spiral-load-after-100000-4io-ys5gtb68"}
+diff --git a/evidence/ehs/after-28800.json b/evidence/ehs/after-28800.json
+new file mode 100644
+index 0000000..25d9281
+--- /dev/null
++++ b/evidence/ehs/after-28800.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 575109, "connections": 0, "rejected": 0}, "conns": 288, "duration": 20.0, "loadgen": {"accepted": 575109, "conns": 288, "duration": 20.026, "errors": 0, "lat_max_us": 12715, "lat_p50_us": 1692, "lat_p99_us": 3987, "lat_samples": 575109, "rate_target": 28800.0, "rejected": 0, "sent": 575109, "shares_per_s": 28717.425}, "loadgen_cores_avg": 2.437, "loadgen_cpu_s": 51.81, "pool_cores_avg": 0.838, "pool_cpu_s": 17.82, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 18160, "pool_threads_max": 6, "rate_target": 28800.0, "tag": "after-28800", "wall_s": 21.256, "workdir": "/tmp/spiral-load-after-28800-6sd2tnh1"}
+diff --git a/evidence/ehs/after-3550.json b/evidence/ehs/after-3550.json
+new file mode 100644
+index 0000000..dbe7a02
+--- /dev/null
++++ b/evidence/ehs/after-3550.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 70995, "connections": 0, "rejected": 0}, "conns": 72, "duration": 20.0, "loadgen": {"accepted": 70995, "conns": 72, "duration": 20.023, "errors": 0, "lat_max_us": 5938, "lat_p50_us": 1023, "lat_p99_us": 2068, "lat_samples": 70995, "rate_target": 3550.0, "rejected": 0, "sent": 70995, "shares_per_s": 3545.759}, "loadgen_cores_avg": 0.385, "loadgen_cpu_s": 8.11, "pool_cores_avg": 0.19, "pool_cpu_s": 4.0, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 15376, "pool_threads_max": 6, "rate_target": 3550.0, "tag": "after-3550", "wall_s": 21.059, "workdir": "/tmp/spiral-load-after-3550-esnwe0mn"}
+diff --git a/evidence/ehs/after-50000-4io.json b/evidence/ehs/after-50000-4io.json
+new file mode 100644
+index 0000000..4c5d7fc
+--- /dev/null
++++ b/evidence/ehs/after-50000-4io.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 999639, "connections": 0, "rejected": 0}, "conns": 144, "duration": 20.0, "loadgen": {"accepted": 999639, "conns": 144, "duration": 20.012, "errors": 0, "lat_max_us": 8402, "lat_p50_us": 83, "lat_p99_us": 567, "lat_samples": 999639, "rate_target": 50000.0, "rejected": 0, "sent": 999639, "shares_per_s": 49952.481}, "loadgen_cores_avg": 2.717, "loadgen_cpu_s": 57.72, "pool_cores_avg": 1.817, "pool_cpu_s": 38.6, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 16752, "pool_threads_max": 9, "rate_target": 50000.0, "tag": "after-50000-4io", "wall_s": 21.24, "workdir": "/tmp/spiral-load-after-50000-4io-fnkm2r95"}
+diff --git a/evidence/ehs/before-28800.json b/evidence/ehs/before-28800.json
+new file mode 100644
+index 0000000..0521ce1
+--- /dev/null
++++ b/evidence/ehs/before-28800.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 569433, "connections": 0, "rejected": 0}, "conns": 288, "duration": 20.0, "loadgen": {"accepted": 569433, "conns": 288, "duration": 20.028, "errors": 6110, "lat_max_us": 48797, "lat_p50_us": 100, "lat_p99_us": 596, "lat_samples": 569443, "rate_target": 28800.0, "rejected": 0, "sent": 569443, "shares_per_s": 28432.674}, "loadgen_cores_avg": 1.793, "loadgen_cpu_s": 38.09, "pool_cores_avg": 2.04, "pool_cpu_s": 43.35, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 35184, "pool_threads_max": 294, "rate_target": 28800.0, "tag": "before-28800", "wall_s": 21.25, "workdir": "/tmp/spiral-load-before-28800-djj972ye"}
+diff --git a/evidence/ehs/before-3550.json b/evidence/ehs/before-3550.json
+new file mode 100644
+index 0000000..89c5a37
+--- /dev/null
++++ b/evidence/ehs/before-3550.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 71035, "connections": 0, "rejected": 0}, "conns": 72, "duration": 20.0, "loadgen": {"accepted": 71035, "conns": 72, "duration": 20.024, "errors": 0, "lat_max_us": 28706, "lat_p50_us": 165, "lat_p99_us": 395, "lat_samples": 71035, "rate_target": 3550.0, "rejected": 0, "sent": 71035, "shares_per_s": 3547.408}, "loadgen_cores_avg": 0.377, "loadgen_cpu_s": 7.94, "pool_cores_avg": 0.427, "pool_cpu_s": 8.99, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 19916, "pool_threads_max": 78, "rate_target": 3550.0, "tag": "before-3550", "wall_s": 21.061, "workdir": "/tmp/spiral-load-before-3550-bqstxfi9"}
+diff --git a/evidence/ehs/before-57600.json b/evidence/ehs/before-57600.json
+new file mode 100644
+index 0000000..7aeabbf
+--- /dev/null
++++ b/evidence/ehs/before-57600.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 971582, "connections": 0, "rejected": 0}, "conns": 576, "duration": 20.0, "loadgen": {"accepted": 971582, "conns": 576, "duration": 20.055, "errors": 0, "lat_max_us": 122052, "lat_p50_us": 348, "lat_p99_us": 38134, "lat_samples": 971582, "rate_target": 57600.0, "rejected": 0, "sent": 971582, "shares_per_s": 48445.255}, "loadgen_cores_avg": 2.901, "loadgen_cpu_s": 61.71, "pool_cores_avg": 3.551, "pool_cpu_s": 75.54, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 55916, "pool_threads_max": 582, "rate_target": 57600.0, "tag": "before-57600", "wall_s": 21.276, "workdir": "/tmp/spiral-load-before-57600-869r_il8"}
+diff --git a/evidence/ehs/single-loop-saturation.json b/evidence/ehs/single-loop-saturation.json
+new file mode 100644
+index 0000000..0af3b0a
+--- /dev/null
++++ b/evidence/ehs/single-loop-saturation.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 704731, "connections": 0, "rejected": 0}, "conns": 144, "duration": 20.0, "loadgen": {"accepted": 704731, "conns": 144, "duration": 20.014, "errors": 0, "lat_max_us": 9061, "lat_p50_us": 4024, "lat_p99_us": 4402, "lat_samples": 704731, "rate_target": 50000.0, "rejected": 0, "sent": 704731, "shares_per_s": 35212.597}, "loadgen_cores_avg": 2.65, "loadgen_cpu_s": 56.34, "pool_cores_avg": 0.94, "pool_cpu_s": 19.99, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 16364, "pool_threads_max": 6, "rate_target": 50000.0, "tag": "single-loop-saturation", "wall_s": 21.259, "workdir": "/tmp/spiral-load-single-loop-saturation-xufjd3yl"}
+diff --git a/evidence/ehs/soak-20000-60s.json b/evidence/ehs/soak-20000-60s.json
+new file mode 100644
+index 0000000..0e747ef
+--- /dev/null
++++ b/evidence/ehs/soak-20000-60s.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 1199793, "connections": 0, "rejected": 0}, "conns": 72, "duration": 60.0, "loadgen": {"accepted": 1199793, "conns": 72, "duration": 60.007, "errors": 0, "lat_max_us": 6923, "lat_p50_us": 279, "lat_p99_us": 776, "lat_samples": 1199793, "rate_target": 20000.0, "rejected": 0, "sent": 1199793, "shares_per_s": 19994.127}, "loadgen_cores_avg": 1.547, "loadgen_cpu_s": 94.93, "pool_cores_avg": 0.642, "pool_cpu_s": 39.4, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 15432, "pool_threads_max": 6, "rate_target": 20000.0, "tag": "soak-20000-60s", "wall_s": 61.345, "workdir": "/tmp/spiral-load-soak-20000-60s-df4zz41l"}
+diff --git a/evidence/ehs/soak-3550-60s.json b/evidence/ehs/soak-3550-60s.json
+new file mode 100644
+index 0000000..cf2d391
+--- /dev/null
++++ b/evidence/ehs/soak-3550-60s.json
+@@ -0,0 +1 @@
++{"api": {"accepted": 212982, "connections": 0, "rejected": 0}, "conns": 72, "duration": 60.0, "loadgen": {"accepted": 212982, "conns": 72, "duration": 60.018, "errors": 0, "lat_max_us": 6199, "lat_p50_us": 727, "lat_p99_us": 1771, "lat_samples": 212982, "rate_target": 3550.0, "rejected": 0, "sent": 212982, "shares_per_s": 3548.663}, "loadgen_cores_avg": 0.399, "loadgen_cpu_s": 24.39, "pool_cores_avg": 0.215, "pool_cpu_s": 13.17, "pool_log_accepted": 0, "pool_log_rejects": 0, "pool_rss_peak_kb": 15472, "pool_threads_max": 6, "rate_target": 3550.0, "tag": "soak-3550-60s", "wall_s": 61.172, "workdir": "/tmp/spiral-load-soak-3550-60s-le6_e3ak"}
+diff --git a/src/config.c b/src/config.c
+index 1831cd4..c5c6701 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -690,6 +690,8 @@ void sp_config_test_defaults(struct sp_config *cfg)
+     c->extranonce2_size = 8;
+     c->max_connections = 64;
+     c->conn_timeout_s = 600;
++    c->rate_limit = 100;
++    c->io_threads = 1;
+     c->job_rebroadcast_s = 30;
+     c->version_mask = 0x1fffe000u;
+     t = &c->test_template;
+@@ -1029,6 +1031,8 @@ static int parse_coin(const struct yaml_node *cn, struct sp_coin *coin, struct c
+     coin->max_connections = 1024;
+     coin->max_connections_per_ip = 32;
+     coin->conn_timeout_s = 600;
++    coin->rate_limit = 100;
++    coin->io_threads = 1;
+     coin->job_rebroadcast_s = 30;
+     coin->version_mask = 0x1fffe000u;
+     coin->ban_duration_s = 600;
+@@ -1155,7 +1159,15 @@ static int parse_coin(const struct yaml_node *cn, struct sp_coin *coin, struct c
+                                  c) != 0) {
+                 return -1;
+             }
++            if (get_int_opt(conn, "rateLimit", 1, 1000000, coin->rate_limit, &v, c) != 0) {
++                return -1;
++            }
++            coin->rate_limit = (int)v;
++        }
++        if (get_int_opt(st, "ioThreads", 1, 64, coin->io_threads, &v, c) != 0) {
++            return -1;
+         }
++        coin->io_threads = (int)v;
+ 
+         if (get_duration_opt(st, "job_rebroadcast", 1, 3600, coin->job_rebroadcast_s,
+                              &coin->job_rebroadcast_s, c) != 0) {
+diff --git a/src/config.h b/src/config.h
+index 2d48c6e..5ff5480 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -73,6 +73,8 @@ struct sp_coin {
+     int max_connections;
+     int max_connections_per_ip;
+     int conn_timeout_s;
++    int rate_limit; /* inbound messages/s per session */
++    int io_threads; /* epoll loops for plain Stratum V1 (SO_REUSEPORT) */
+     int job_rebroadcast_s;
+     int version_rolling;
+     uint32_t version_mask;
+diff --git a/src/crypto.c b/src/crypto.c
+index a6cd355..2d78fb8 100644
+--- a/src/crypto.c
++++ b/src/crypto.c
+@@ -1,38 +1,79 @@
+ #include "crypto.h"
+ 
+ #include <math.h>
+-#include <openssl/evp.h>
++#include <openssl/crypto.h>
++#include <openssl/sha.h>
+ #include <string.h>
+ 
+ int sp_sha256d(const void *data, size_t len, uint8_t out[SP_SHA256_LEN])
+ {
+     uint8_t tmp[SP_SHA256_LEN];
+-    unsigned int mdlen = SP_SHA256_LEN;
+-    EVP_MD_CTX *ctx;
+-    int ok = 0;
+ 
+     if (out == NULL || (data == NULL && len != 0)) {
+         return -1;
+     }
+-
+-    ctx = EVP_MD_CTX_new();
+-    if (ctx == NULL) {
++    /* One-shot OpenSSL SHA256: same primitive as EVP without allocating a
++     * digest context per call (the pool hashes several times per share). */
++    if (SHA256((const unsigned char *)data, len, tmp) == NULL ||
++        SHA256(tmp, SP_SHA256_LEN, out) == NULL) {
++        OPENSSL_cleanse(tmp, sizeof(tmp));
+         return -1;
+     }
++    OPENSSL_cleanse(tmp, sizeof(tmp));
++    return 0;
++}
++
++/* The midstate needs the low-level SHA256_CTX (the one-shot SHA256() used by
++ * sp_sha256d cannot stop after a block). OpenSSL 3 marks Init/Update/Final
++ * deprecated in favour of EVP; they are still shipped and functional, and the
++ * alternative (copying an EVP context per share) allocates in the hot path.
++ * The deprecation is confined to this block. */
++#if defined(__GNUC__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++#endif
++_Static_assert(sizeof(SHA256_CTX) <=
++                   sizeof(((struct sp_sha256_midstate *)0)->opaque),
++               "sp_sha256_midstate opaque buffer too small");
++
++int sp_sha256_midstate_init(const uint8_t first_block[64],
++                           struct sp_sha256_midstate *ms)
++{
++    SHA256_CTX *ctx;
+ 
+-    if (EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+-        EVP_DigestUpdate(ctx, data, len) == 1 &&
+-        EVP_DigestFinal_ex(ctx, tmp, &mdlen) == 1 && mdlen == SP_SHA256_LEN &&
+-        EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+-        EVP_DigestUpdate(ctx, tmp, SP_SHA256_LEN) == 1 &&
+-        EVP_DigestFinal_ex(ctx, out, &mdlen) == 1 && mdlen == SP_SHA256_LEN) {
+-        ok = 1;
++    if (first_block == NULL || ms == NULL) {
++        return -1;
+     }
++    ctx = (SHA256_CTX *)(void *)ms->opaque;
++    if (SHA256_Init(ctx) != 1 || SHA256_Update(ctx, first_block, 64) != 1) {
++        return -1;
++    }
++    return 0;
++}
+ 
+-    EVP_MD_CTX_free(ctx);
++int sp_sha256d_from_midstate(const struct sp_sha256_midstate *ms,
++                            const void *rest, size_t rest_len,
++                            uint8_t out[SP_SHA256_LEN])
++{
++    SHA256_CTX ctx;
++    uint8_t tmp[SP_SHA256_LEN];
++
++    if (ms == NULL || out == NULL || (rest == NULL && rest_len != 0)) {
++        return -1;
++    }
++    memcpy(&ctx, ms->opaque, sizeof(ctx));
++    if (SHA256_Update(&ctx, rest, rest_len) != 1 ||
++        SHA256_Final(tmp, &ctx) != 1 ||
++        SHA256(tmp, SP_SHA256_LEN, out) == NULL) {
++        OPENSSL_cleanse(tmp, sizeof(tmp));
++        return -1;
++    }
+     OPENSSL_cleanse(tmp, sizeof(tmp));
+-    return ok ? 0 : -1;
++    return 0;
+ }
++#if defined(__GNUC__)
++#pragma GCC diagnostic pop
++#endif
+ 
+ static int hex_nibble(char c)
+ {
+diff --git a/src/crypto.h b/src/crypto.h
+index 006d01d..eb91ac6 100644
+--- a/src/crypto.h
++++ b/src/crypto.h
+@@ -13,9 +13,22 @@ struct sp_target {
+     uint8_t be[32];
+ };
+ 
+-/* SHA256d via OpenSSL EVP. Returns 0 on success, -1 on failure. */
++/* SHA256d via OpenSSL. Returns 0 on success, -1 on failure. */
+ int sp_sha256d(const void *data, size_t len, uint8_t out[SP_SHA256_LEN]);
+ 
++/* SHA256 state after the first 64-byte block of a header. The rest of the
++ * header (16 bytes) plus the second SHA256 are done per share, saving one
++ * block compression when several shares share the same first block
++ * (same job, extranonce2 and version: only nonce/ntime change). */
++struct sp_sha256_midstate {
++    uint64_t opaque[16];
++};
++int sp_sha256_midstate_init(const uint8_t first_block[64],
++                           struct sp_sha256_midstate *ms);
++int sp_sha256d_from_midstate(const struct sp_sha256_midstate *ms,
++                            const void *rest, size_t rest_len,
++                            uint8_t out[SP_SHA256_LEN]);
++
+ /* Strict hex helpers. sp_hex_decode rejects odd length, bad chars and
+  * overflow of out_cap. out_len may be NULL. Returns 0 on success. */
+ int sp_hex_decode(const char *hex, size_t hex_len, uint8_t *out, size_t out_cap,
+diff --git a/src/eventloop.c b/src/eventloop.c
+new file mode 100644
+index 0000000..6c98c56
+--- /dev/null
++++ b/src/eventloop.c
+@@ -0,0 +1,138 @@
++#include "eventloop.h"
++
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/epoll.h>
++#include <sys/eventfd.h>
++#include <unistd.h>
++
++#define SP_EV_BATCH 256
++
++struct sp_ev_loop {
++    int epfd;
++    int wakefd;
++    struct epoll_event events[SP_EV_BATCH];
++};
++
++struct sp_ev_loop *sp_ev_loop_new(void)
++{
++    struct sp_ev_loop *loop = calloc(1, sizeof(*loop));
++
++    if (loop == NULL) {
++        return NULL;
++    }
++    loop->epfd = epoll_create1(EPOLL_CLOEXEC);
++    loop->wakefd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++    if (loop->epfd < 0 || loop->wakefd < 0) {
++        sp_ev_loop_free(loop);
++        return NULL;
++    }
++    return loop;
++}
++
++void sp_ev_loop_free(struct sp_ev_loop *loop)
++{
++    if (loop == NULL) {
++        return;
++    }
++    if (loop->wakefd >= 0) {
++        close(loop->wakefd);
++    }
++    if (loop->epfd >= 0) {
++        close(loop->epfd);
++    }
++    free(loop);
++}
++
++int sp_ev_add(struct sp_ev_loop *loop, int fd, uint32_t events, void *ptr)
++{
++    struct epoll_event ev;
++
++    if (loop == NULL || fd < 0) {
++        return -1;
++    }
++    memset(&ev, 0, sizeof(ev));
++    ev.events = events;
++    ev.data.ptr = ptr;
++    return epoll_ctl(loop->epfd, EPOLL_CTL_ADD, fd, &ev);
++}
++
++int sp_ev_mod(struct sp_ev_loop *loop, int fd, uint32_t events, void *ptr)
++{
++    struct epoll_event ev;
++
++    if (loop == NULL || fd < 0) {
++        return -1;
++    }
++    memset(&ev, 0, sizeof(ev));
++    ev.events = events;
++    ev.data.ptr = ptr;
++    return epoll_ctl(loop->epfd, EPOLL_CTL_MOD, fd, &ev);
++}
++
++void sp_ev_del(struct sp_ev_loop *loop, int fd)
++{
++    if (loop != NULL && fd >= 0) {
++        (void)epoll_ctl(loop->epfd, EPOLL_CTL_DEL, fd, NULL);
++    }
++}
++
++int sp_ev_wait(struct sp_ev_loop *loop, int timeout_ms)
++{
++    int n;
++
++    if (loop == NULL) {
++        return -1;
++    }
++    do {
++        n = epoll_wait(loop->epfd, loop->events, SP_EV_BATCH, timeout_ms);
++    } while (n < 0 && errno == EINTR);
++    return n;
++}
++
++uint32_t sp_ev_events(const struct sp_ev_loop *loop, int idx)
++{
++    if (loop == NULL || idx < 0 || idx >= SP_EV_BATCH) {
++        return 0;
++    }
++    return loop->events[idx].events;
++}
++
++void *sp_ev_ptr(const struct sp_ev_loop *loop, int idx)
++{
++    if (loop == NULL || idx < 0 || idx >= SP_EV_BATCH) {
++        return NULL;
++    }
++    return loop->events[idx].data.ptr;
++}
++
++void sp_ev_wake(struct sp_ev_loop *loop)
++{
++    uint64_t one = 1;
++    ssize_t rc;
++
++    if (loop == NULL || loop->wakefd < 0) {
++        return;
++    }
++    /* EAGAIN only means the counter is saturated: the loop is already awake
++     * or will read it, so the wake is not lost. */
++    rc = write(loop->wakefd, &one, sizeof(one));
++    (void)rc;
++}
++
++void sp_ev_drain_wake(struct sp_ev_loop *loop)
++{
++    uint64_t v;
++
++    if (loop == NULL || loop->wakefd < 0) {
++        return;
++    }
++    while (read(loop->wakefd, &v, sizeof(v)) > 0) {
++    }
++}
++
++int sp_ev_wake_fd(const struct sp_ev_loop *loop)
++{
++    return loop != NULL ? loop->wakefd : -1;
++}
+diff --git a/src/eventloop.h b/src/eventloop.h
+new file mode 100644
+index 0000000..432d637
+--- /dev/null
++++ b/src/eventloop.h
+@@ -0,0 +1,30 @@
++#ifndef SP_EVENTLOOP_H
++#define SP_EVENTLOOP_H
++
++#include <stdint.h>
++
++/* Thin epoll wrapper: edge-triggered registration, an eventfd to wake the
++ * loop from other threads, and a fixed event batch. The caller owns the file
++ * descriptors and the watch pointers; this module only multiplexes them. */
++
++struct sp_ev_loop;
++
++struct sp_ev_loop *sp_ev_loop_new(void);
++void sp_ev_loop_free(struct sp_ev_loop *loop);
++
++int sp_ev_add(struct sp_ev_loop *loop, int fd, uint32_t events, void *ptr);
++int sp_ev_mod(struct sp_ev_loop *loop, int fd, uint32_t events, void *ptr);
++void sp_ev_del(struct sp_ev_loop *loop, int fd);
++
++/* Wait up to timeout_ms. Returns the number of ready events (0 on timeout,
++ * -1 on error). Ready entries are read with sp_ev_events()/sp_ev_ptr(). */
++int sp_ev_wait(struct sp_ev_loop *loop, int timeout_ms);
++uint32_t sp_ev_events(const struct sp_ev_loop *loop, int idx);
++void *sp_ev_ptr(const struct sp_ev_loop *loop, int idx);
++
++/* Wake a loop blocked in sp_ev_wait from another thread. */
++void sp_ev_wake(struct sp_ev_loop *loop);
++void sp_ev_drain_wake(struct sp_ev_loop *loop);
++int sp_ev_wake_fd(const struct sp_ev_loop *loop);
++
++#endif /* SP_EVENTLOOP_H */
+diff --git a/src/share.c b/src/share.c
+index 7b11a6b..0b22d1d 100644
+--- a/src/share.c
++++ b/src/share.c
+@@ -28,21 +28,53 @@ static int parse_hex_u32(const char *hex, uint32_t *out)
+ 
+ int sp_difficulty_to_target(double difficulty, struct sp_target *out)
+ {
+-    long double max_target = 65535.0L * powl(2.0L, 208.0L);
++    /* target = maxTarget / difficulty, maxTarget = 65535 * 2^208.
++     * The long double has a 64-bit significand, so extracting it with
++     * frexpl and placing those 64 bits at the right offset is exact and
++     * avoids 32 iterations of fmodl/floorl (measured at ~4.8 us/share). */
++    const long double max_target = 65535.0L * powl(2.0L, 208.0L);
+     long double v;
++    long double m;
++    uint64_t hi;
++    uint64_t le[4] = {0, 0, 0, 0}; /* little-endian 64-bit limbs */
++    int e;
++    int shift;
+ 
+     if (out == NULL || !isfinite(difficulty) || difficulty <= 0.0) {
+         return -1;
+     }
+     v = max_target / (long double)difficulty;
+-    /* clamp: target must fit in 256 bits */
+-    if (v >= powl(2.0L, 256.0L)) {
++    m = frexpl(v, &e); /* v = m * 2^e, 0.5 <= m < 1 */
++    if (e > 256) {
++        /* does not fit in 256 bits: clamp to all-ones */
+         memset(out->be, 0xff, sizeof(out->be));
+         return 0;
+     }
+-    for (int i = SP_SHA256_LEN - 1; i >= 0; i--) {
+-        out->be[i] = (uint8_t)fmodl(v, 256.0L);
+-        v = floorl(v / 256.0L);
++    hi = (uint64_t)ldexpl(m, 64); /* exact: 64-bit significand */
++    shift = e - 64;              /* bit position of hi's LSB */
++    if (shift >= 0) {
++        int limb = shift / 64;
++        int off = shift % 64;
++
++        if (limb < 4) {
++            le[limb] |= hi << off;
++        }
++        if (off != 0 && limb + 1 < 4) {
++            le[limb + 1] |= hi >> (64 - off);
++        }
++    } else {
++        int r = -shift;
++
++        if (r < 64) {
++            le[0] = hi >> r;
++        }
++    }
++    for (int i = 0; i < 4; i++) {
++        uint64_t w = le[3 - i];
++
++        for (int b = 0; b < 8; b++) {
++            out->be[i * 8 + b] = (uint8_t)(w >> (56 - 8 * b));
++        }
+     }
+     return 0;
+ }
+@@ -65,12 +97,91 @@ int sp_share_merkle_root(const struct sp_job *job, const uint8_t *en1,
+     return sp_merkle_root(cb_hash, job->merkle, job->merkle_count, out);
+ }
+ 
++void sp_share_cache_init(struct sp_share_cache *cache)
++{
++    if (cache != NULL) {
++        memset(cache, 0, sizeof(*cache));
++    }
++}
++
++/* Merkle root, reusing the previous one when the job and extranonce2 did not
++ * change (miners roll the nonce, not extranonce2, so this is the common case).
++ * Saves the coinbase SHA256d plus every merkle branch of the share. */
++static int share_merkle_root(const struct sp_job *job, const uint8_t *en1,
++                             size_t en1_len, const uint8_t *en2, size_t en2_len,
++                             struct sp_share_cache *cache,
++                             uint8_t out[SP_SHA256_LEN])
++{
++    if (cache != NULL && cache->merkle_valid && cache->job_seq == job->seq &&
++        strcmp(cache->job_id, job->id) == 0 && cache->en2_len == en2_len &&
++        memcmp(cache->en2, en2, en2_len) == 0) {
++        memcpy(out, cache->merkle, SP_SHA256_LEN);
++        return 0;
++    }
++    if (sp_share_merkle_root(job, en1, en1_len, en2, en2_len, out) != 0) {
++        return -1;
++    }
++    if (cache != NULL) {
++        cache->merkle_valid = 1;
++        snprintf(cache->job_id, sizeof(cache->job_id), "%s", job->id);
++        cache->job_seq = job->seq;
++        memcpy(cache->en2, en2, en2_len);
++        cache->en2_len = en2_len;
++        memcpy(cache->merkle, out, SP_SHA256_LEN);
++    }
++    return 0;
++}
++
++/* SHA256d of the 80-byte header, reusing the midstate after the first 64
++ * bytes when (version, merkle root) did not change: only ntime/nonce live in
++ * the last 16 bytes. */
++static int share_header_hash(uint32_t version, const uint8_t merkle[SP_SHA256_LEN],
++                             const uint8_t header[SP_HEADER_LEN],
++                             struct sp_share_cache *cache,
++                             uint8_t out[SP_SHA256_LEN])
++{
++    struct sp_sha256_midstate mid;
++
++    if (cache != NULL && cache->mid_valid && cache->version == version &&
++        memcmp(cache->mid_merkle, merkle, SP_SHA256_LEN) == 0) {
++        return sp_sha256d_from_midstate(&cache->mid, header + 64, 16, out);
++    }
++    if (cache == NULL) {
++        return sp_hash_header(header, out);
++    }
++    if (sp_sha256_midstate_init(header, &mid) != 0) {
++        return sp_hash_header(header, out);
++    }
++    cache->mid = mid;
++    cache->version = version;
++    memcpy(cache->mid_merkle, merkle, SP_SHA256_LEN);
++    cache->mid_valid = 1;
++    return sp_sha256d_from_midstate(&mid, header + 64, 16, out);
++}
++
+ int sp_share_validate(const struct sp_job *job, const struct sp_target *share_target,
+                       const uint8_t *en1, size_t en1_len, const char *job_id,
+                       const char *en2_hex, const char *ntime_hex,
+                       const char *nonce_hex, const char *version_bits_hex,
+                       size_t en2_size, int version_rolling_allowed,
+                       uint32_t version_mask, struct sp_share_result *out)
++{
++    return sp_share_validate_cached(job, share_target, en1, en1_len, job_id,
++                                    en2_hex, ntime_hex, nonce_hex,
++                                    version_bits_hex, en2_size,
++                                    version_rolling_allowed, version_mask, NULL,
++                                    out);
++}
++
++int sp_share_validate_cached(const struct sp_job *job,
++                             const struct sp_target *share_target,
++                             const uint8_t *en1, size_t en1_len,
++                             const char *job_id, const char *en2_hex,
++                             const char *ntime_hex, const char *nonce_hex,
++                             const char *version_bits_hex, size_t en2_size,
++                             int version_rolling_allowed, uint32_t version_mask,
++                             struct sp_share_cache *cache,
++                             struct sp_share_result *out)
+ {
+     uint8_t merkle[SP_SHA256_LEN];
+     struct sp_target net_target;
+@@ -145,15 +256,15 @@ int sp_share_validate(const struct sp_job *job, const struct sp_target *share_ta
+     version = job->version | (version_bits & version_mask);
+     out->version = version;
+ 
+-    if (sp_share_merkle_root(job, en1, en1_len, out->en2, out->en2_len,
+-                             merkle) != 0) {
++    if (share_merkle_root(job, en1, en1_len, out->en2, out->en2_len, cache,
++                          merkle) != 0) {
+         out->error_code = 20;
+         snprintf(out->reason, sizeof(out->reason), "Invalid solution");
+         return out->error_code;
+     }
+     sp_build_header(version, job->prevhash, merkle, ntime, job->nbits, nonce,
+                     out->header);
+-    if (sp_hash_header(out->header, out->hash) != 0) {
++    if (share_header_hash(version, merkle, out->header, cache, out->hash) != 0) {
+         out->error_code = 20;
+         snprintf(out->reason, sizeof(out->reason), "Hash failure");
+         return out->error_code;
+@@ -184,58 +295,75 @@ int sp_share_validate(const struct sp_job *job, const struct sp_target *share_ta
+ void sp_dup_init(struct sp_dup_set *d)
+ {
+     if (d != NULL) {
+-        memset(d, 0, sizeof(*d));
++        memset(d->keys, 0, sizeof(d->keys));
++        memset(d->next, 0xff, sizeof(d->next));
++        memset(d->bucket, 0xff, sizeof(d->bucket));
++        d->count = 0;
++        d->next_slot = 0;
+     }
+ }
+ 
++static uint64_t fnv1a(uint64_t h, const void *data, size_t len)
++{
++    const uint8_t *p = data;
++
++    for (size_t i = 0; i < len; i++) {
++        h ^= p[i];
++        h *= 1099511628211ULL;
++    }
++    return h;
++}
++
+ int sp_dup_check_and_add_ex(struct sp_dup_set *d, const uint8_t *prefix,
+                             size_t prefix_len, const char *job_id,
+                             const struct sp_share_result *r)
+ {
+-    uint8_t buf[SP_DUP_PREFIX_MAX + SP_MAX_ID + 32 + 4 + 4 + 4];
+-    size_t len = 0;
+-    uint8_t key[SP_SHA256_LEN];
++    uint64_t key = 1469598103934665603ULL;
++    uint8_t tail[12];
++    uint16_t b;
++    int16_t i;
++    uint16_t slot;
+ 
+     if (d == NULL || r == NULL || job_id == NULL ||
+         prefix_len > SP_DUP_PREFIX_MAX || (prefix == NULL && prefix_len != 0)) {
+         return 0;
+     }
+-    if (prefix_len != 0) {
+-        memcpy(buf, prefix, prefix_len);
+-        len += prefix_len;
+-    }
+-    {
+-        size_t jl = strlen(job_id);
+-        if (jl > SP_MAX_ID) {
+-            jl = SP_MAX_ID;
+-        }
+-        memcpy(buf + len, job_id, jl);
+-        len += jl;
+-    }
+-    memcpy(buf + len, r->en2, r->en2_len);
+-    len += r->en2_len;
+-    for (int i = 0; i < 4; i++) {
+-        buf[len++] = (uint8_t)(r->ntime >> (8 * i));
+-    }
+-    for (int i = 0; i < 4; i++) {
+-        buf[len++] = (uint8_t)(r->nonce >> (8 * i));
++    key = fnv1a(key, prefix, prefix_len);
++    key = fnv1a(key, job_id, strlen(job_id));
++    key = fnv1a(key, r->en2, r->en2_len);
++    for (int k = 0; k < 4; k++) {
++        tail[k] = (uint8_t)(r->ntime >> (8 * k));
++        tail[4 + k] = (uint8_t)(r->nonce >> (8 * k));
++        tail[8 + k] = (uint8_t)(r->version >> (8 * k));
+     }
+-    for (int i = 0; i < 4; i++) {
+-        buf[len++] = (uint8_t)(r->version >> (8 * i));
+-    }
+-    if (sp_sha256d(buf, len, key) != 0) {
+-        return 0;
+-    }
+-    for (size_t i = 0; i < d->count; i++) {
+-        if (memcmp(d->keys[i], key, SP_SHA256_LEN) == 0) {
++    key = fnv1a(key, tail, sizeof(tail));
++
++    b = (uint16_t)(key % SP_DUP_BUCKETS);
++    for (i = d->bucket[b]; i >= 0; i = d->next[i]) {
++        if (d->keys[i] == key) {
+             return 1;
+         }
+     }
+-    memcpy(d->keys[d->next], key, SP_SHA256_LEN);
+-    d->next = (d->next + 1) % SP_DUP_SLOTS;
+-    if (d->count < SP_DUP_SLOTS) {
++
++    slot = d->next_slot;
++    if (d->count == SP_DUP_SLOTS) {
++        /* Evict the oldest entry: unlink it from its chain first. */
++        uint16_t ob = (uint16_t)(d->keys[slot] % SP_DUP_BUCKETS);
++        int16_t *pp = &d->bucket[ob];
++
++        while (*pp >= 0 && *pp != (int16_t)slot) {
++            pp = &d->next[*pp];
++        }
++        if (*pp == (int16_t)slot) {
++            *pp = d->next[slot];
++        }
++    } else {
+         d->count++;
+     }
++    d->keys[slot] = key;
++    d->next[slot] = d->bucket[b];
++    d->bucket[b] = (int16_t)slot;
++    d->next_slot = (uint16_t)((slot + 1) % SP_DUP_SLOTS);
+     return 0;
+ }
+ 
+diff --git a/src/share.h b/src/share.h
+index f3bd4a9..26d8988 100644
+--- a/src/share.h
++++ b/src/share.h
+@@ -8,6 +8,7 @@
+ #include "job.h"
+ 
+ #define SP_DUP_SLOTS 4096
++#define SP_DUP_BUCKETS 8192
+ 
+ struct sp_share_result {
+     int error_code; /* 0 = accepted; else Stratum error code */
+@@ -23,24 +24,59 @@ struct sp_share_result {
+     int is_block;
+ };
+ 
++/* Duplicate detector: fixed ring of 64-bit share fingerprints plus a chained
++ * hash index, so a lookup is O(1) instead of a linear scan over 4096 keys.
++ * Eviction keeps the ring semantics (oldest entry leaves when full). A 64-bit
++ * fingerprint collision would only acknowledge a share as duplicate without
++ * crediting it (probability ~2^-64 per pair, never a double credit). */
+ struct sp_dup_set {
+-    uint8_t keys[SP_DUP_SLOTS][SP_SHA256_LEN];
+-    size_t count;
+-    size_t next;
++    uint64_t keys[SP_DUP_SLOTS];
++    int16_t next[SP_DUP_SLOTS];
++    int16_t bucket[SP_DUP_BUCKETS];
++    uint16_t count;
++    uint16_t next_slot;
+ };
+ 
++/* Per-session validation cache: coinbase+merkle root for an unchanged
++ * (job, extranonce2), and the SHA256 midstate for an unchanged
++ * (version, merkle root). The session's extranonce1 is stable by contract
++ * (it is fixed for the life of a V1 session / SV2 channel). */
++struct sp_share_cache {
++    int merkle_valid;
++    char job_id[SP_MAX_ID];
++    uint64_t job_seq;
++    uint8_t en2[32];
++    size_t en2_len;
++    uint8_t merkle[SP_SHA256_LEN];
++    int mid_valid;
++    uint32_t version;
++    uint8_t mid_merkle[SP_SHA256_LEN];
++    struct sp_sha256_midstate mid;
++};
++
++void sp_share_cache_init(struct sp_share_cache *cache);
+ void sp_dup_init(struct sp_dup_set *d);
+ 
+ /* Validate a mining.submit against a job snapshot. share_target is the
+  * session target (from set_difficulty); the network target comes from the
+  * job nBits and a hash meeting it is always accepted and flagged as a block.
+- * Returns out->error_code (0 accepted) and fills out on every path. */
++ * Returns out->error_code (0 accepted) and fills out on every path.
++ * cache may be NULL (no reuse); a non-NULL cache must belong to one session. */
+ int sp_share_validate(const struct sp_job *job, const struct sp_target *share_target,
+                       const uint8_t *en1, size_t en1_len, const char *job_id,
+                       const char *en2_hex, const char *ntime_hex,
+                       const char *nonce_hex, const char *version_bits_hex,
+                       size_t en2_size, int version_rolling_allowed,
+                       uint32_t version_mask, struct sp_share_result *out);
++int sp_share_validate_cached(const struct sp_job *job,
++                             const struct sp_target *share_target,
++                             const uint8_t *en1, size_t en1_len,
++                             const char *job_id, const char *en2_hex,
++                             const char *ntime_hex, const char *nonce_hex,
++                             const char *version_bits_hex, size_t en2_size,
++                             int version_rolling_allowed, uint32_t version_mask,
++                             struct sp_share_cache *cache,
++                             struct sp_share_result *out);
+ 
+ /* Coinbase + merkle root for a channel prefix/extranonce. Used by SV2 job
+  * delivery and by the share validator itself. */
+diff --git a/src/stratum.c b/src/stratum.c
+index 03e423f..f4cf9f7 100644
+--- a/src/stratum.c
++++ b/src/stratum.c
+@@ -13,6 +13,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/epoll.h>
+ #include <sys/socket.h>
+ #include <sys/types.h>
+ #include <sys/uio.h>
+@@ -21,9 +22,28 @@
+ #include <openssl/crypto.h>
+ 
+ #include "db.h"
++#include "eventloop.h"
+ #include "tls.h"
+ #include "vardiff.h"
+ 
++struct sp_v1_loop;
++
++/* Outbound buffer cap per session. A peer that stops reading is
++ * disconnected after this much unconsumed output (backpressure policy:
++ * bounded memory, no blocking of the loop, never silent). */
++#define SP_SESSION_OUT_MAX (64 * 1024)
++
++enum sp_watch_kind {
++    SP_WATCH_LISTEN = 1,
++    SP_WATCH_SESSION,
++    SP_WATCH_WAKE,
++};
++
++struct sp_loop_watch {
++    int kind;
++    void *obj;
++};
++
+ struct sp_session {
+     int fd;
+     int tls;
+@@ -31,6 +51,16 @@ struct sp_session {
+     atomic_int tls_ready;
+     struct sp_pool *pool;
+     pthread_mutex_t write_lock;
++    int in_loop; /* immutable: handled by the epoll loop, not a thread */
++    struct sp_v1_loop *loop;
++    struct sp_session *loop_prev;
++    struct sp_session *loop_next;
++    struct sp_loop_watch watch;
++    uint32_t ev_mask; /* events currently registered in the loop */
++    char *out;        /* pending output, protected by write_lock */
++    size_t out_len;
++    size_t out_off;
++    size_t out_cap;
+ 
+     atomic_int subscribed;
+     atomic_int authorized;
+@@ -60,12 +90,30 @@ struct sp_session {
+     size_t line_len;
+     time_t line_started; /* monotonic, for slowloris protection */
+     atomic_int closing;
++    struct sp_share_cache share_cache; /* session thread only */
+ 
+     int refs; /* protected by pool->sessions_lock */
+     int unlinked; /* protected by pool->sessions_lock */
+     struct sp_session *next;
+ };
+ 
++/* One edge-triggered epoll loop for plain Stratum V1 TCP: it accepts, reads,
++ * writes and runs the protocol for every session it owns. TLS and SV2 keep
++ * their thread-per-connection path (see docs/EHS-DESIGN.md). */
++struct sp_v1_loop {
++    struct sp_pool *pool;
++    struct sp_ev_loop *ev;
++    int listen_fd;
++    pthread_t tid;
++    struct sp_session *sessions;
++    size_t session_count;
++    struct sp_loop_watch listen_watch;
++    struct sp_loop_watch wake_watch;
++    int idx;
++    int accept_retry; /* accept hit EMFILE/ENFILE: retry from the timer path */
++    time_t last_timer;
++};
++
+ struct listen_ctx {
+     struct sp_pool *pool;
+     int fd;
+@@ -138,6 +186,88 @@ static void peer_ip(int fd, char *out, size_t cap)
+ /* Session I/O                                                         */
+ /* ------------------------------------------------------------------ */
+ 
++static void loop_flush(struct sp_v1_loop *L, struct sp_session *s);
++
++/* Append pending output for a loop-owned session. Caller holds write_lock.
++ * Returns 0 or -1 when the backpressure cap would be exceeded. */
++static int session_out_append_locked(struct sp_session *s, const char *a,
++                                     size_t alen, const char *b, size_t blen)
++{
++    size_t pending = s->out_len - s->out_off;
++    size_t need = alen + blen;
++    size_t cap;
++
++    if (pending + need > SP_SESSION_OUT_MAX) {
++        return -1;
++    }
++    if (s->out_off > 0 &&
++        (s->out_off + pending + need > s->out_cap || s->out_off >= 4096)) {
++        memmove(s->out, s->out + s->out_off, pending);
++        s->out_len = pending;
++        s->out_off = 0;
++    }
++    if (s->out_len + need > s->out_cap) {
++        char *grown;
++
++        cap = s->out_cap != 0 ? s->out_cap : 4096;
++        while (cap < s->out_len + need) {
++            cap *= 2;
++        }
++        if (cap > SP_SESSION_OUT_MAX) {
++            cap = SP_SESSION_OUT_MAX;
++        }
++        grown = realloc(s->out, cap);
++        if (grown == NULL) {
++            return -1;
++        }
++        s->out = grown;
++        s->out_cap = cap;
++    }
++    if (alen != 0) {
++        memcpy(s->out + s->out_len, a, alen);
++        s->out_len += alen;
++    }
++    if (blen != 0) {
++        memcpy(s->out + s->out_len, b, blen);
++        s->out_len += blen;
++    }
++    return 0;
++}
++
++/* Non-blocking write path for loop sessions: queue and try to send now when
++ * running in the loop thread, otherwise let the loop flush on wakeup. */
++static int session_loop_write(struct sp_session *s, const char *a, size_t alen,
++                              const char *b, size_t blen)
++{
++    int rc;
++
++    pthread_mutex_lock(&s->write_lock);
++    rc = session_out_append_locked(s, a, alen, b, blen);
++    pthread_mutex_unlock(&s->write_lock);
++    if (rc != 0) {
++        static _Atomic long long last_warn;
++        long long now = (long long)time(NULL);
++        long long prev = atomic_load_explicit(&last_warn, memory_order_relaxed);
++
++        atomic_fetch_add_explicit(&s->pool->slow_peer_drops, 1,
++                                  memory_order_relaxed);
++        if (now != prev &&
++            atomic_compare_exchange_strong(&last_warn, &prev, now)) {
++            SP_LOGW(s->pool->log,
++                    "slow peer ip=%s: output cap %d KiB exceeded, disconnecting",
++                    s->ip, SP_SESSION_OUT_MAX / 1024);
++        }
++        atomic_store(&s->closing, 1);
++        return -1;
++    }
++    if (pthread_equal(pthread_self(), s->loop->tid)) {
++        loop_flush(s->loop, s);
++    } else {
++        sp_ev_wake(s->loop->ev);
++    }
++    return 0;
++}
++
+ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
+                              const char *b, size_t blen)
+ {
+@@ -149,6 +279,9 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
+     if (s->fd < 0) {
+         return 0; /* fuzz / mock: discard */
+     }
++    if (s->in_loop) {
++        return session_loop_write(s, a, alen, b, blen);
++    }
+     pthread_mutex_lock(&s->write_lock);
+     if (s->tls) {
+         const char *parts[2] = {a, b};
+@@ -371,30 +504,34 @@ static void send_set_difficulty(struct sp_session *s, double diff)
+ 
+ void sp_pool_stat_inc(struct sp_pool *pool, int which)
+ {
+-    pthread_mutex_lock(&pool->stats_lock);
++    _Atomic uint64_t *counter;
++
+     switch (which) {
+     case 0:
+-        pool->accepted++;
++        counter = &pool->accepted;
+         break;
+     case 1:
+-        pool->rejected++;
++        counter = &pool->rejected;
+         break;
+     case 2:
+-        pool->stale++;
++        counter = &pool->stale;
+         break;
+     case 3:
+-        pool->low_difficulty++;
++        counter = &pool->low_difficulty;
+         break;
+     case 4:
+-        pool->invalid++;
++        counter = &pool->invalid;
+         break;
+     case 5:
+-        pool->duplicates++;
++        counter = &pool->duplicates;
+         break;
+     default:
+-        break;
++        return;
+     }
+-    pthread_mutex_unlock(&pool->stats_lock);
++    /* Counters are read by the API; a relaxed add is enough (the value is a
++     * statistic, not a synchronisation point). This removes one global lock
++     * acquisition from every share. */
++    atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
+ }
+ 
+ static int pool_is_banned(struct sp_pool *pool, const char *ip)
+@@ -868,13 +1005,13 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
+         send_error(s, id, 20, "Invalid difficulty");
+         return;
+     }
+-    rc = sp_share_validate(&j, &share_target, my_en1, sizeof(my_en1), job_id, en2,
+-                           ntime, nonce, vbits, my_en2_size,
+-                           my_version_rolling && s->pool->coin->version_rolling,
+-                           (my_version_rolling && s->pool->coin->version_rolling)
+-                               ? my_mask
+-                               : 0,
+-                           &r);
++    rc = sp_share_validate_cached(&j, &share_target, my_en1, sizeof(my_en1),
++                                  job_id, en2, ntime, nonce, vbits, my_en2_size,
++                                  my_version_rolling && s->pool->coin->version_rolling,
++                                  (my_version_rolling && s->pool->coin->version_rolling)
++                                      ? my_mask
++                                      : 0,
++                                  &s->share_cache, &r);
+     if (rc != 0) {
+         __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
+         SP_LOGW(s->pool->log,
+@@ -1187,14 +1324,18 @@ static void session_handle_line(struct sp_session *s, const char *line, size_t l
+     enum json_tokener_error jerr;
+     size_t end = 0;
+ 
+-    /* rate limit: at most 100 messages per second per session */
++    /* rate limit: inbound messages per second per session (configurable;
++     * the default 100 caps one session at 100 shares/s, which at diff 65536
++     * is ~28.6 PH/s) */
+     {
+         time_t now = time(NULL);
++        int limit = s->pool->coin->rate_limit > 0 ? s->pool->coin->rate_limit : 100;
++
+         if (now != s->rate_window) {
+             s->rate_window = now;
+             s->rate_count = 0;
+         }
+-        if (++s->rate_count > 100) {
++        if (++s->rate_count > (unsigned)limit) {
+             send_error(s, NULL, 20, "Rate limit exceeded");
+             atomic_store(&s->closing, 1);
+             return;
+@@ -1275,7 +1416,7 @@ static void session_feed(struct sp_session *s, const char *data, size_t len)
+ }
+ 
+ /* ------------------------------------------------------------------ */
+-/* Session thread                                                      */
++/* Session lifecycle                                                   */
+ /* ------------------------------------------------------------------ */
+ 
+ static void session_free(struct sp_session *s)
+@@ -1289,6 +1430,7 @@ static void session_free(struct sp_session *s)
+     if (s->fd >= 0) {
+         close(s->fd);
+     }
++    free(s->out);
+     pthread_mutex_destroy(&s->write_lock);
+     free(s);
+ }
+@@ -1303,6 +1445,319 @@ static long long session_last_activity(struct sp_session *s)
+     return __atomic_load_n(&s->last_activity, __ATOMIC_RELAXED);
+ }
+ 
++static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s);
++
++/* Create and register a session for an accepted fd. Returns NULL on failure
++ * (the fd is closed). in_loop sessions are owned by an epoll loop; the rest
++ * run on their own thread. */
++static struct sp_session *session_new(struct sp_pool *pool, int fd, int tls,
++                                      int in_loop)
++{
++    struct sp_session *s;
++    char ip[64];
++    int one = 1;
++
++    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
++    peer_ip(fd, ip, sizeof(ip));
++    if (pool_is_banned(pool, ip)) {
++        close(fd);
++        return NULL;
++    }
++    s = calloc(1, sizeof(*s));
++    if (s == NULL) {
++        close(fd);
++        return NULL;
++    }
++    s->fd = fd;
++    s->tls = tls;
++    s->pool = pool;
++    s->in_loop = in_loop;
++    s->connected_at = time(NULL);
++    s->difficulty = pool->coin->initial_difficulty;
++    s->version_mask = pool->coin->version_mask;
++    s->en2_size = (size_t)pool->coin->extranonce2_size;
++    sp_vardiff_init(&s->vardiff, pool->coin->vardiff_enabled,
++                    pool->coin->vardiff_min, pool->coin->vardiff_max,
++                    pool->coin->vardiff_target_time,
++                    pool->coin->vardiff_retarget_time,
++                    pool->coin->initial_difficulty);
++    s->id = __atomic_add_fetch(&g_session_counter, 1, __ATOMIC_RELAXED);
++    snprintf(s->ip, sizeof(s->ip), "%s", ip);
++    session_mark_activity(s);
++    sp_share_cache_init(&s->share_cache);
++    if (pthread_mutex_init(&s->write_lock, NULL) != 0) {
++        /* write_lock was never initialized: do not run session_free
++         * (it would destroy an uninitialized mutex). No TLS session
++         * exists yet either. */
++        close(fd);
++        free(s);
++        return NULL;
++    }
++    if (!in_loop) {
++        session_set_timeouts(fd, 60, 10);
++    }
++    if (pool_try_add_session(pool, s) != 0) {
++        session_free(s);
++        return NULL;
++    }
++    return s;
++}
++
++/* ------------------------------------------------------------------ */
++/* Epoll loop (plain Stratum V1)                                       */
++/* ------------------------------------------------------------------ */
++
++static void loop_set_events(struct sp_v1_loop *L, struct sp_session *s,
++                            int want_write)
++{
++    uint32_t mask = EPOLLIN | EPOLLET | EPOLLRDHUP;
++
++    if (want_write) {
++        mask |= EPOLLOUT;
++    }
++    if (mask == s->ev_mask) {
++        return;
++    }
++    if (sp_ev_mod(L->ev, s->fd, mask, &s->watch) == 0) {
++        s->ev_mask = mask;
++    }
++}
++
++static void loop_flush(struct sp_v1_loop *L, struct sp_session *s)
++{
++    int want;
++
++    pthread_mutex_lock(&s->write_lock);
++    while (s->out_len > s->out_off) {
++        ssize_t n = send(s->fd, s->out + s->out_off, s->out_len - s->out_off,
++                         MSG_NOSIGNAL);
++
++        if (n > 0) {
++            s->out_off += (size_t)n;
++            continue;
++        }
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++            break;
++        }
++        atomic_store(&s->closing, 1);
++        break;
++    }
++    if (s->out_off == s->out_len) {
++        s->out_off = 0;
++        s->out_len = 0;
++    }
++    want = s->out_len > s->out_off;
++    pthread_mutex_unlock(&s->write_lock);
++    loop_set_events(L, s, want);
++}
++
++static void loop_session_close(struct sp_v1_loop *L, struct sp_session *s)
++{
++    if (s->loop_prev != NULL) {
++        s->loop_prev->loop_next = s->loop_next;
++    } else {
++        L->sessions = s->loop_next;
++    }
++    if (s->loop_next != NULL) {
++        s->loop_next->loop_prev = s->loop_prev;
++    }
++    s->loop_prev = NULL;
++    s->loop_next = NULL;
++    if (L->session_count > 0) {
++        L->session_count--;
++    }
++    loop_flush(L, s); /* best effort: deliver the last response */
++    sp_ev_del(L->ev, s->fd);
++    s->ev_mask = 0;
++    session_unlink_and_release(L->pool, s);
++}
++
++static void loop_session_read(struct sp_v1_loop *L, struct sp_session *s)
++{
++    char buf[8192];
++
++    (void)L;
++    for (;;) {
++        ssize_t n = recv(s->fd, buf, sizeof(buf), 0);
++
++        if (n > 0) {
++            session_mark_activity(s);
++            session_feed(s, buf, (size_t)n);
++            if (atomic_load(&s->closing)) {
++                return;
++            }
++            continue;
++        }
++        if (n == 0) {
++            atomic_store(&s->closing, 1);
++            return;
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK) {
++            return;
++        }
++        atomic_store(&s->closing, 1);
++        return;
++    }
++}
++
++static void loop_accept(struct sp_v1_loop *L)
++{
++    for (;;) {
++        struct sockaddr_storage ss;
++        socklen_t slen = sizeof(ss);
++        int fd = accept4(L->listen_fd, (struct sockaddr *)&ss, &slen,
++                         SOCK_CLOEXEC | SOCK_NONBLOCK);
++        struct sp_session *s;
++
++        if (fd < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS ||
++                errno == ENOMEM) {
++                /* Out of descriptors/memory: the pending connection stays in
++                 * the backlog. With edge-triggered epoll there is no new edge
++                 * for it, so the timer path retries rather than stalling the
++                 * listener forever. */
++                L->accept_retry = 1;
++            } else {
++                L->accept_retry = 0; /* EAGAIN: backlog drained */
++            }
++            break;
++        }
++        s = session_new(L->pool, fd, 0, 1);
++        if (s == NULL) {
++            continue;
++        }
++        s->loop = L;
++        s->watch.kind = SP_WATCH_SESSION;
++        s->watch.obj = s;
++        s->loop_next = L->sessions;
++        if (L->sessions != NULL) {
++            L->sessions->loop_prev = s;
++        }
++        L->sessions = s;
++        L->session_count++;
++        if (sp_ev_add(L->ev, s->fd, EPOLLIN | EPOLLET | EPOLLRDHUP,
++                      &s->watch) != 0) {
++            loop_session_close(L, s);
++            continue;
++        }
++        s->ev_mask = EPOLLIN | EPOLLET | EPOLLRDHUP;
++        SP_LOGI(L->pool->log, "connection coin=%s ip=%s tls=0 sessions=%zu",
++                L->pool->coin->symbol, s->ip, L->pool->session_count);
++    }
++}
++
++static void loop_timers(struct sp_v1_loop *L)
++{
++    time_t now = mono_now();
++    struct sp_session *s = L->sessions;
++
++    while (s != NULL) {
++        struct sp_session *next = s->loop_next;
++        int idle = L->pool->coin->conn_timeout_s > 0 &&
++                   now - (time_t)session_last_activity(s) >=
++                       L->pool->coin->conn_timeout_s;
++        int slow = s->line_len > 0 && now - s->line_started > 30;
++
++        if (slow) {
++            SP_LOGW(L->pool->log, "dropping slow client ip=%s (partial line >30s)",
++                    s->ip);
++        }
++        if (atomic_load(&s->closing) || idle || slow) {
++            loop_session_close(L, s);
++        }
++        s = next;
++    }
++}
++
++static void *v1_loop_thread(void *arg)
++{
++    struct sp_v1_loop *L = arg;
++
++    L->listen_watch.kind = SP_WATCH_LISTEN;
++    L->listen_watch.obj = L;
++    L->wake_watch.kind = SP_WATCH_WAKE;
++    L->wake_watch.obj = L;
++    if (sp_ev_add(L->ev, L->listen_fd, EPOLLIN | EPOLLET, &L->listen_watch) != 0 ||
++        sp_ev_add(L->ev, sp_ev_wake_fd(L->ev), EPOLLIN | EPOLLET,
++                  &L->wake_watch) != 0) {
++        return NULL;
++    }
++    L->last_timer = mono_now();
++    while (!__atomic_load_n(&L->pool->shutdown, __ATOMIC_RELAXED)) {
++        int n = sp_ev_wait(L->ev, 250);
++
++        if (n < 0) {
++            break;
++        }
++        for (int i = 0; i < n; i++) {
++            struct sp_loop_watch *w = sp_ev_ptr(L->ev, i);
++            uint32_t evs = sp_ev_events(L->ev, i);
++            struct sp_session *s;
++
++            if (w == NULL) {
++                continue;
++            }
++            if (w->kind == SP_WATCH_LISTEN) {
++                loop_accept(L);
++                continue;
++            }
++            if (w->kind == SP_WATCH_WAKE) {
++                sp_ev_drain_wake(L->ev);
++                for (s = L->sessions; s != NULL; s = s->loop_next) {
++                    loop_flush(L, s);
++                }
++                continue;
++            }
++            s = w->obj;
++            if ((evs & (EPOLLERR | EPOLLHUP)) != 0) {
++                atomic_store(&s->closing, 1);
++            }
++            if ((evs & EPOLLOUT) != 0) {
++                loop_flush(L, s);
++            }
++            if ((evs & (EPOLLIN | EPOLLRDHUP)) != 0) {
++                loop_session_read(L, s);
++            }
++            if (atomic_load(&s->closing)) {
++                loop_session_close(L, s);
++            }
++        }
++        {
++            time_t now = mono_now();
++
++            if (now != L->last_timer) {
++                L->last_timer = now;
++                if (L->accept_retry) {
++                    loop_accept(L);
++                }
++                loop_timers(L);
++            }
++        }
++    }
++    while (L->sessions != NULL) {
++        struct sp_session *s = L->sessions;
++
++        atomic_store(&s->closing, 1);
++        loop_session_close(L, s);
++    }
++    sp_ev_del(L->ev, L->listen_fd);
++    return NULL;
++}
++
++/* ------------------------------------------------------------------ */
++/* Session thread (TLS / Stratum V2)                                   */
++/* ------------------------------------------------------------------ */
++
+ static void *session_thread(void *arg)
+ {
+     struct sp_session *s = arg;
+@@ -1388,7 +1843,8 @@ static void *session_thread(void *arg)
+ /* Listener                                                            */
+ /* ------------------------------------------------------------------ */
+ 
+-static int create_listener(const char *host, uint16_t port, char *err, size_t errcap)
++static int create_listener(const char *host, uint16_t port, int reuseport,
++                           char *err, size_t errcap)
+ {
+     struct addrinfo hints;
+     struct addrinfo *res = NULL;
+@@ -1414,6 +1870,11 @@ static int create_listener(const char *host, uint16_t port, char *err, size_t er
+             continue;
+         }
+         (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++        if (reuseport) {
++            /* Several epoll loops accept on the same port; the kernel
++             * distributes connections (hash of the 4-tuple). */
++            (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
++        }
+         if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 128) == 0) {
+             break;
+         }
+@@ -1433,32 +1894,6 @@ static int create_listener(const char *host, uint16_t port, char *err, size_t er
+     return fd;
+ }
+ 
+-static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s)
+-{
+-    int rc = -1;
+-    size_t same_ip = 0;
+-
+-    pthread_mutex_lock(&pool->sessions_lock);
+-    if (pool->session_count < (size_t)pool->coin->max_connections) {
+-        for (struct sp_session *it = pool->sessions; it != NULL; it = it->next) {
+-            if (strcmp(it->ip, s->ip) == 0) {
+-                same_ip++;
+-            }
+-        }
+-        if (same_ip < (size_t)pool->coin->max_connections_per_ip) {
+-            s->refs = 1;
+-            s->unlinked = 0;
+-            s->next = pool->sessions;
+-            pool->sessions = s;
+-            pool->session_count++;
+-            pool->live_sessions++;
+-            rc = 0;
+-        }
+-    }
+-    pthread_mutex_unlock(&pool->sessions_lock);
+-    return rc;
+-}
+-
+ static void *sv2_session_thread(void *arg)
+ {
+     struct sp_session *s = arg;
+@@ -1495,8 +1930,6 @@ static void *listen_thread(void *arg)
+             int fd = accept4(lfd, (struct sockaddr *)&ss, &slen,
+                              SOCK_CLOEXEC);
+             struct sp_session *s;
+-            char ip[64];
+-            int one = 1;
+ 
+             if (fd < 0) {
+                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
+@@ -1507,44 +1940,8 @@ static void *listen_thread(void *arg)
+                 }
+                 break;
+             }
+-            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+-            (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+-            peer_ip(fd, ip, sizeof(ip));
+-            if (pool_is_banned(pool, ip)) {
+-                close(fd);
+-                continue;
+-            }
+-            s = calloc(1, sizeof(*s));
++            s = session_new(pool, fd, tls, 0);
+             if (s == NULL) {
+-                close(fd);
+-                continue;
+-            }
+-            s->fd = fd;
+-            s->tls = tls;
+-            s->pool = pool;
+-            s->connected_at = time(NULL);
+-            s->difficulty = pool->coin->initial_difficulty;
+-            s->version_mask = pool->coin->version_mask;
+-            s->en2_size = (size_t)pool->coin->extranonce2_size;
+-            sp_vardiff_init(&s->vardiff, pool->coin->vardiff_enabled,
+-                            pool->coin->vardiff_min, pool->coin->vardiff_max,
+-                            pool->coin->vardiff_target_time,
+-                            pool->coin->vardiff_retarget_time,
+-                            pool->coin->initial_difficulty);
+-            s->id = __atomic_add_fetch(&g_session_counter, 1, __ATOMIC_RELAXED);
+-            snprintf(s->ip, sizeof(s->ip), "%s", ip);
+-            session_mark_activity(s);
+-            if (pthread_mutex_init(&s->write_lock, NULL) != 0) {
+-                /* write_lock was never initialized: do not run session_free
+-                 * (it would destroy an uninitialized mutex). No TLS session
+-                 * exists yet either. */
+-                close(fd);
+-                free(s);
+-                continue;
+-            }
+-            session_set_timeouts(fd, 60, 10);
+-            if (pool_try_add_session(pool, s) != 0) {
+-                session_free(s);
+                 continue;
+             }
+             {
+@@ -1569,7 +1966,7 @@ static void *listen_thread(void *arg)
+                 cnt = pool->session_count;
+                 pthread_mutex_unlock(&pool->sessions_lock);
+                 SP_LOGI(pool->log, "connection coin=%s ip=%s tls=%d sessions=%zu",
+-                        pool->coin->symbol, ip, tls, cnt);
++                        pool->coin->symbol, s->ip, tls, cnt);
+             }
+         }
+     }
+@@ -1580,6 +1977,32 @@ static void *listen_thread(void *arg)
+ /* Pool lifecycle                                                      */
+ /* ------------------------------------------------------------------ */
+ 
++static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s)
++{
++    int rc = -1;
++    size_t same_ip = 0;
++
++    pthread_mutex_lock(&pool->sessions_lock);
++    if (pool->session_count < (size_t)pool->coin->max_connections) {
++        for (struct sp_session *it = pool->sessions; it != NULL; it = it->next) {
++            if (strcmp(it->ip, s->ip) == 0) {
++                same_ip++;
++            }
++        }
++        if (same_ip < (size_t)pool->coin->max_connections_per_ip) {
++            s->refs = 1;
++            s->unlinked = 0;
++            s->next = pool->sessions;
++            pool->sessions = s;
++            pool->session_count++;
++            pool->live_sessions++;
++            rc = 0;
++        }
++    }
++    pthread_mutex_unlock(&pool->sessions_lock);
++    return rc;
++}
++
+ int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *coin,
+                  struct sp_logger *log, struct sp_db *db, char *err, size_t errcap)
+ {
+@@ -1591,7 +2014,6 @@ int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *co
+     pool->coin = coin;
+     pool->log = log;
+     pool->db = db;
+-    pool->listen_fd = -1;
+     pool->tls_listen_fd = -1;
+     pool->sv2_listen_fd = -1;
+     pool->started = time(NULL);
+@@ -1682,7 +2104,7 @@ static int pool_start_listener(struct sp_pool *pool, uint16_t port, int kind,
+                                const char *what, char *err, size_t errcap)
+ {
+     struct listen_ctx *ctx;
+-    int fd = create_listener("0.0.0.0", port, err, errcap);
++    int fd = create_listener("0.0.0.0", port, 0, err, errcap);
+ 
+     if (fd < 0) {
+         return -1;
+@@ -1709,12 +2131,62 @@ static int pool_start_listener(struct sp_pool *pool, uint16_t port, int kind,
+     return 0;
+ }
+ 
++/* Start the epoll loops for plain Stratum V1. With ioThreads > 1 every loop
++ * binds its own SO_REUSEPORT socket and the kernel spreads connections. */
++static int v1_loops_start(struct sp_pool *pool, uint16_t port, char *err,
++                         size_t errcap)
++{
++    size_t n = pool->coin->io_threads > 0 ? (size_t)pool->coin->io_threads : 1;
++    int reuseport = n > 1;
++
++    pool->v1_loops = calloc(n, sizeof(*pool->v1_loops));
++    if (pool->v1_loops == NULL) {
++        snprintf(err, errcap, "out of memory");
++        return -1;
++    }
++    for (size_t i = 0; i < n; i++) {
++        struct sp_v1_loop *L = &pool->v1_loops[i];
++
++        L->pool = pool;
++        L->idx = (int)i;
++        L->listen_fd = create_listener("0.0.0.0", port, reuseport, err, errcap);
++        if (L->listen_fd < 0) {
++            return -1;
++        }
++        L->ev = sp_ev_loop_new();
++        if (L->ev == NULL) {
++            snprintf(err, errcap, "cannot create event loop");
++            goto fail_current;
++        }
++        if (pthread_create(&L->tid, NULL, v1_loop_thread, L) != 0) {
++            snprintf(err, errcap, "cannot start I/O thread");
++            goto fail_current;
++        }
++        pool->v1_loop_count = i + 1;
++        continue;
++
++fail_current:
++        /* Loops already started are closed by sp_pool_stop; clean the one
++         * that failed here. */
++        if (L->ev != NULL) {
++            sp_ev_loop_free(L->ev);
++            L->ev = NULL;
++        }
++        if (L->listen_fd >= 0) {
++            close(L->listen_fd);
++            L->listen_fd = -1;
++        }
++        return -1;
++    }
++    SP_LOGI(pool->log, "stratum listening coin=%s port=%u ioThreads=%zu",
++            pool->coin->symbol, (unsigned)port, n);
++    return 0;
++}
++
+ int sp_pool_start(struct sp_pool *pool, char *err, size_t errcap)
+ {
+     if (pool->coin->stratum_port != 0) {
+-        if (pool_start_listener(pool, pool->coin->stratum_port, SP_LISTEN_V1,
+-                                &pool->listen_fd, &pool->listen_thread, 1,
+-                                "stratum", err, errcap) != 0) {
++        if (v1_loops_start(pool, pool->coin->stratum_port, err, errcap) != 0) {
+             return -1;
+         }
+     }
+@@ -1752,9 +2224,12 @@ int sp_pool_stop(struct sp_pool *pool)
+     }
+     __atomic_store_n(&pool->shutdown, 1, __ATOMIC_RELAXED);
+ 
+-    /* Wake poll()/accept() without closing the fd under the listener thread. */
+-    if (pool->listen_fd >= 0) {
+-        shutdown(pool->listen_fd, SHUT_RDWR);
++    /* Wake poll()/accept()/epoll_wait() without closing the fd under the
++     * listener threads. */
++    for (size_t i = 0; i < pool->v1_loop_count; i++) {
++        if (pool->v1_loops[i].ev != NULL) {
++            sp_ev_wake(pool->v1_loops[i].ev);
++        }
+     }
+     if (pool->tls_listen_fd >= 0) {
+         shutdown(pool->tls_listen_fd, SHUT_RDWR);
+@@ -1762,10 +2237,20 @@ int sp_pool_stop(struct sp_pool *pool)
+     if (pool->sv2_listen_fd >= 0) {
+         shutdown(pool->sv2_listen_fd, SHUT_RDWR);
+     }
+-    if (pool->threads_started & 1) {
+-        pthread_join(pool->listen_thread, NULL);
+-        pool->threads_started &= ~1;
++    for (size_t i = 0; i < pool->v1_loop_count; i++) {
++        struct sp_v1_loop *L = &pool->v1_loops[i];
++
++        pthread_join(L->tid, NULL);
++        if (L->ev != NULL) {
++            sp_ev_loop_free(L->ev);
++            L->ev = NULL;
++        }
++        if (L->listen_fd >= 0) {
++            close(L->listen_fd);
++            L->listen_fd = -1;
++        }
+     }
++    pool->v1_loop_count = 0;
+     if (pool->threads_started & 2) {
+         pthread_join(pool->tls_thread, NULL);
+         pool->threads_started &= ~2;
+@@ -1774,10 +2259,6 @@ int sp_pool_stop(struct sp_pool *pool)
+         pthread_join(pool->sv2_thread, NULL);
+         pool->threads_started &= ~4;
+     }
+-    if (pool->listen_fd >= 0) {
+-        close(pool->listen_fd);
+-        pool->listen_fd = -1;
+-    }
+     if (pool->tls_listen_fd >= 0) {
+         close(pool->tls_listen_fd);
+         pool->tls_listen_fd = -1;
+@@ -1839,6 +2320,8 @@ void sp_pool_destroy(struct sp_pool *pool)
+     OPENSSL_cleanse(pool->rpc.password, sizeof(pool->rpc.password));
+     sp_sv2_keys_wipe(&pool->sv2_keys);
+     sp_job_manager_destroy(&pool->job);
++    free(pool->v1_loops);
++    pool->v1_loops = NULL;
+     pthread_mutex_destroy(&pool->dups_lock);
+     pthread_mutex_destroy(&pool->node_info_lock);
+     pthread_cond_destroy(&pool->shutdown_cond);
+@@ -1921,13 +2404,14 @@ void sp_pool_stats_get(struct sp_pool *pool, struct sp_pool_stats *out)
+     }
+     memset(out, 0, sizeof(*out));
+     pthread_mutex_lock(&pool->stats_lock);
+-    out->accepted = pool->accepted;
+-    out->rejected = pool->rejected;
+-    out->stale = pool->stale;
+-    out->low_difficulty = pool->low_difficulty;
+-    out->invalid = pool->invalid;
+-    out->duplicates = pool->duplicates;
+-    out->blocks_found = pool->blocks_found;
++    out->accepted = atomic_load_explicit(&pool->accepted, memory_order_relaxed);
++    out->rejected = atomic_load_explicit(&pool->rejected, memory_order_relaxed);
++    out->stale = atomic_load_explicit(&pool->stale, memory_order_relaxed);
++    out->low_difficulty =
++        atomic_load_explicit(&pool->low_difficulty, memory_order_relaxed);
++    out->invalid = atomic_load_explicit(&pool->invalid, memory_order_relaxed);
++    out->duplicates = atomic_load_explicit(&pool->duplicates, memory_order_relaxed);
++    out->blocks_found = atomic_load_explicit(&pool->blocks_found, memory_order_relaxed);
+     out->best_difficulty = pool->best_difficulty;
+     out->started = pool->started;
+     {
+diff --git a/src/stratum.h b/src/stratum.h
+index 26d4630..5f70416 100644
+--- a/src/stratum.h
++++ b/src/stratum.h
+@@ -2,6 +2,7 @@
+ #define SP_STRATUM_H
+ 
+ #include <pthread.h>
++#include <stdatomic.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <time.h>
+@@ -100,10 +101,8 @@ struct sp_pool {
+     int test_mode;
+     struct sp_db *db;
+ 
+-    int listen_fd;
+     int tls_listen_fd;
+     struct sp_tls_ctx *tls_ctx;
+-    pthread_t listen_thread;
+     pthread_t tls_thread;
+     int threads_started;
+     int shutdown;
+@@ -116,13 +115,14 @@ struct sp_pool {
+     size_t live_sessions;
+ 
+     pthread_mutex_t stats_lock;
+-    uint64_t accepted;
+-    uint64_t rejected;
+-    uint64_t stale;
+-    uint64_t low_difficulty;
+-    uint64_t invalid;
+-    uint64_t duplicates;
+-    uint64_t blocks_found;
++    _Atomic uint64_t accepted;
++    _Atomic uint64_t rejected;
++    _Atomic uint64_t stale;
++    _Atomic uint64_t low_difficulty;
++    _Atomic uint64_t invalid;
++    _Atomic uint64_t duplicates;
++    _Atomic uint64_t blocks_found;
++    _Atomic uint64_t slow_peer_drops; /* output cap hit: peer disconnected */
+     double best_difficulty;
+     uint8_t best_hash[SP_SHA256_LEN];
+     time_t started;
+@@ -148,6 +148,10 @@ struct sp_pool {
+     int sv2_keys_ok;
+     int sv2_listen_fd;
+     pthread_t sv2_thread;
++
++    /* Edge-triggered epoll loops for plain Stratum V1 (ioThreads of them). */
++    struct sp_v1_loop *v1_loops;
++    size_t v1_loop_count;
+ };
+ 
+ int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *coin,
+diff --git a/src/sv2_session.c b/src/sv2_session.c
+index 25b32b7..95556ae 100644
+--- a/src/sv2_session.c
++++ b/src/sv2_session.c
+@@ -51,6 +51,7 @@ struct sv2_channel {
+     uint8_t prefix[SP_SV2_STD_EXTRANONCE];
+     size_t prefix_len;
+     size_t extranonce_size;
++    struct sp_share_cache share_cache;
+ 
+     struct sv2_job_ref jobs[SP_SV2_MAX_JOBS];
+     uint32_t next_job_id;
+@@ -670,9 +671,11 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
+          * pool does the same per job). */
+         struct sp_target share_target;
+         if (sp_difficulty_to_target(ref->difficulty, &share_target) == 0) {
+-            rc = sp_share_validate(&j, &share_target, ch->prefix, SP_SV2_EN1_SIZE,
+-                                   j.id, en2_hex, ntime_hex, nonce_hex, vbits_hex,
+-                                   en2_len, ref->version_rolling, mask, &r);
++            rc = sp_share_validate_cached(&j, &share_target, ch->prefix,
++                                          SP_SV2_EN1_SIZE, j.id, en2_hex,
++                                          ntime_hex, nonce_hex, vbits_hex,
++                                          en2_len, ref->version_rolling, mask,
++                                          &ch->share_cache, &r);
+         }
+     }
+     if (rc != 0) {
+diff --git a/tests/bench.c b/tests/bench.c
+index a305a56..cb4dc05 100644
+--- a/tests/bench.c
++++ b/tests/bench.c
+@@ -3,6 +3,8 @@
+ #include <string.h>
+ #include <time.h>
+ 
++#include <json-c/json.h>
++
+ #include "config.h"
+ #include "crypto.h"
+ #include "job.h"
+@@ -84,6 +86,122 @@ int main(void)
+            ITERS, elapsed, (double)ITERS / elapsed,
+            elapsed * 1e9 / (double)ITERS);
+ 
++    /* target conversion (called once per submit) */
++    {
++        struct sp_target t;
++        volatile int ok = 0;
++
++        t0 = now_seconds();
++        for (int i = 0; i < 1000000; i++) {
++            ok += sp_difficulty_to_target(65536.0 + (double)(i & 0xff), &t);
++        }
++        elapsed = now_seconds() - t0;
++        printf("bench diff->target:  %d iters in %.6f s -> %.1f ns/call (ok=%d)\n",
++               1000000, elapsed, elapsed * 1e9 / 1e6, ok);
++    }
++
++    /* share_validate with the per-session cache warm (same job/en2, nonce
++     * changes like a rolling ASIC): merkle + midstate reused. */
++    {
++        struct sp_share_cache cache;
++        char nonce_hex[9];
++        volatile int accepted_cached = 0;
++
++        sp_share_cache_init(&cache);
++        t0 = now_seconds();
++        for (uint32_t i = 0; i < ITERS; i++) {
++            snprintf(nonce_hex, sizeof(nonce_hex), "%08x", i);
++            if (sp_share_validate_cached(&job, &share_target, en1, sizeof(en1),
++                                         job.id, "0011223344556677", "65b00000",
++                                         nonce_hex, NULL, 8, 0, 0, &cache,
++                                         &r) == 0) {
++                accepted_cached++;
++            }
++        }
++        elapsed = now_seconds() - t0;
++        printf("bench share cached:  %d iters in %.6f s -> %.0f shares/s, "
++               "%.1f ns/share (accepted=%d)\n",
++               ITERS, elapsed, (double)ITERS / elapsed,
++               elapsed * 1e9 / (double)ITERS, accepted_cached);
++    }
++
++    /* Dup set at capacity (the pool-wide ring is full in steady state). */
++    {
++        struct sp_dup_set *d = calloc(1, sizeof(*d));
++        struct sp_share_result r;
++        volatile int dups = 0;
++
++        memset(&r, 0, sizeof(r));
++        r.en2_len = 8;
++        r.ntime = 0x65b00000;
++        r.version = 0x20000000;
++        if (d != NULL) {
++            sp_dup_init(d);
++            for (uint32_t i = 0; i < SP_DUP_SLOTS; i++) {
++                r.nonce = i;
++                (void)sp_dup_check_and_add(d, job.id, &r);
++            }
++            t0 = now_seconds();
++            for (uint32_t i = 0; i < 20000; i++) {
++                r.nonce = 0x10000000u + i; /* miss: scans all 4096 entries */
++                dups += sp_dup_check_and_add(d, job.id, &r);
++            }
++            elapsed = now_seconds() - t0;
++            printf("bench dup(miss):     %d iters in %.6f s -> %.1f ns/check\n",
++                   20000, elapsed, elapsed * 1e9 / 20000.0);
++            t0 = now_seconds();
++            for (uint32_t i = 0; i < 20000; i++) {
++                r.nonce = 0x10000000u + i; /* hit: scans until found */
++                dups += sp_dup_check_and_add(d, job.id, &r);
++            }
++            elapsed = now_seconds() - t0;
++            printf("bench dup(hit):      %d iters in %.6f s -> %.1f ns/check\n",
++                   20000, elapsed, elapsed * 1e9 / 20000.0);
++            printf("bench dup hits=%d\n", dups);
++            free(d);
++        }
++    }
++
++    /* JSON parse of one submit line and JSON build of its response, the way
++     * the session does it per share. */
++    {
++        static const char submit[] =
++            "{\"id\":4242,\"method\":\"mining.submit\",\"params\":[\"load.1\","
++            "\"job-0001\",\"0011223344556677\",\"65b00000\",\"deadbeef\","
++            "\"1fffe000\"]}";
++
++        t0 = now_seconds();
++        for (int i = 0; i < ITERS; i++) {
++            json_tokener *tok = json_tokener_new();
++
++            json_tokener_set_flags(tok, JSON_TOKENER_STRICT);
++            json_object *req = json_tokener_parse_ex(tok, submit,
++                                                   (int)(sizeof(submit) - 1));
++            json_object_put(req);
++            json_tokener_free(tok);
++        }
++        elapsed = now_seconds() - t0;
++        printf("bench json parse:    %d iters in %.6f s -> %.0f ns/msg\n",
++               ITERS, elapsed, elapsed * 1e9 / (double)ITERS);
++
++        t0 = now_seconds();
++        for (int i = 0; i < ITERS; i++) {
++            json_object *resp = json_object_new_object();
++            json_object *arr = json_object_new_array();
++
++            json_object_object_add(resp, "id", json_object_new_int(4242));
++            json_object_object_add(resp, "result", json_object_new_boolean(1));
++            json_object_object_add(resp, "error", json_object_new_null());
++            json_object_array_add(arr, json_object_new_int(0));
++            (void)json_object_to_json_string_ext(resp, JSON_C_TO_STRING_PLAIN);
++            json_object_put(resp);
++            json_object_put(arr);
++        }
++        elapsed = now_seconds() - t0;
++        printf("bench json build:    %d iters in %.6f s -> %.0f ns/msg\n",
++               ITERS, elapsed, elapsed * 1e9 / (double)ITERS);
++    }
++
+     sp_job_manager_destroy(&jm);
+     free(cfg);
+     return 0;
+diff --git a/tests/load_test.py b/tests/load_test.py
+new file mode 100644
+index 0000000..c060f19
+--- /dev/null
++++ b/tests/load_test.py
+@@ -0,0 +1,269 @@
++#!/usr/bin/env python3
++"""End-to-end share-rate soak for spiral-pool-c.
++
++Starts the pool with a static test template, runs the C load generator for a
++soak period, and reports:
++  - achieved shares/s (accepted responses) and rejects/errors
++  - latency p50/p99/max (client side, send -> matching response)
++  - average CPU cores and peak RSS of the pool process
++  - thread count of the pool process
++  - the pool's own accepted counter via the API (cross-check)
++
++The shares are mined for real at a tiny difficulty: the pool-side cost of a
++share (one SHA256d + target compare) does not depend on difficulty, so the
++measured rate is the rate the pool would validate at any difficulty. What the
++test does NOT reproduce is the miner's hash search (documented in
++docs/EHS-DESIGN.md).
++
++Usage:
++  load_test.py --server build/spiral-pool --loadgen build/loadgen
++               [--conns 72] [--rate 3550] [--duration 60] [--tag baseline]
++               [--outdir evidence/ehs] [--log-level warn] [--keep]
++"""
++
++import argparse
++import json
++import os
++import socket
++import subprocess
++import sys
++import tempfile
++import time
++import urllib.request
++
++CB1 = ("0100000001000000000000000000000000000000000000000000000000000000"
++       "0000000000ffffffff1c03ccbbaa0a53706972616c506f6f6c0c")
++CB2 = ("ffffffff01e8030000000000001976a91400000000000000000000000000000000"
++       "000000000088ac00000000")
++BRANCH = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
++
++CONFIG = """\
++version: 1
++global:
++  log_level: {log_level}
++  log_format: text
++  api_enabled: true
++  api_port: {api_port}
++  api_bind_address: "127.0.0.1"
++database:
++  enabled: false
++coins:
++  - symbol: XEC
++    pool_id: xec_load
++    enabled: true
++    address: ""
++    coinbase_text: "Spiral Pool"
++    stratum:
++      port: {port}
++      extranonce2_size: 8
++      difficulty:
++        initial: 0.000000001
++        allowMinerOverride: true
++        varDiff:
++          enabled: {vardiff}
++          minDiff: 0.000000001
++          maxDiff: 1
++          targetTime: 10
++          retargetTime: 30
++      connection:
++        maxConnections: 4096
++        maxConnectionsPerIP: 4096
++        timeout: 300s
++{rate_limit}      ioThreads: {io_threads}
++      job_rebroadcast: 10s
++      banning:
++        enabled: false
++    test_template:
++      job_id: job-load
++      prevhash: "0000000000000000000000000000000000000000000000000000000000000001"
++      coinb1: "{cb1}"
++      coinb2: "{cb2}"
++      merkle:
++        - "{branch}"
++      version: "20000000"
++      nbits: "1d00ffff"
++      ntime: "65b00000"
++"""
++
++
++def free_port():
++    s = socket.socket()
++    s.bind(("127.0.0.1", 0))
++    p = s.getsockname()[1]
++    s.close()
++    return p
++
++
++def wait_port(port, proc, timeout=15.0):
++    deadline = time.time() + timeout
++    while time.time() < deadline:
++        if proc.poll() is not None:
++            raise RuntimeError(f"server exited early (rc={proc.returncode})")
++        try:
++            s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
++            s.close()
++            return
++        except OSError:
++            time.sleep(0.05)
++    raise RuntimeError(f"server did not listen on {port}")
++
++
++CLK_TCK = os.sysconf("SC_CLK_TCK")
++
++
++def proc_snapshot(pid):
++    """Returns (cpu_seconds, rss_kb, threads)."""
++    try:
++        with open(f"/proc/{pid}/stat", "rb") as f:
++            fields = f.read().rsplit(b")", 1)[1].split()
++        utime = int(fields[11])
++        stime = int(fields[12])
++        threads = int(fields[17])
++        rss_pages = int(fields[21])
++        with open(f"/proc/{pid}/status", "rb") as f:
++            rss_kb = 0
++            for line in f:
++                if line.startswith(b"VmRSS:"):
++                    rss_kb = int(line.split()[1])
++        del rss_pages
++        return (utime + stime) / CLK_TCK, rss_kb, threads
++    except (OSError, IndexError, ValueError):
++        return None
++
++
++def api_stats(api_port):
++    try:
++        with urllib.request.urlopen(
++                f"http://127.0.0.1:{api_port}/api/stats", timeout=3) as r:
++            data = json.load(r)
++        return {
++            "accepted": data.get("accepted"),
++            "rejected": data.get("rejected"),
++            "connections": data.get("connections"),
++        }
++    except Exception as exc:  # noqa: BLE001 - diagnostics only
++        return {"error": str(exc)}
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--server", required=True)
++    ap.add_argument("--loadgen", required=True)
++    ap.add_argument("--conns", type=int, default=72)
++    ap.add_argument("--rate", type=float, default=3550.0)
++    ap.add_argument("--duration", type=float, default=60.0)
++    ap.add_argument("--warmup", type=float, default=1.0)
++    ap.add_argument("--tag", default="run")
++    ap.add_argument("--outdir", default="")
++    ap.add_argument("--log-level", default="warn")
++    ap.add_argument("--rate-limit", type=int, default=0,
++                    help="per-session messages/s (0 = pool default)")
++    ap.add_argument("--io-threads", type=int, default=1)
++    ap.add_argument("--vardiff", choices=["true", "false"], default="false")
++    ap.add_argument("--keep", action="store_true")
++    args = ap.parse_args()
++
++    server = os.path.abspath(args.server)
++    loadgen = os.path.abspath(args.loadgen)
++    workdir = tempfile.mkdtemp(prefix=f"spiral-load-{args.tag}-")
++    cfg_path = os.path.join(workdir, "pool.yaml")
++    log_path = os.path.join(workdir, "pool.log")
++    port = free_port()
++    api_port = free_port()
++    rate_limit = (f"        rateLimit: {args.rate_limit}\n"
++                  if args.rate_limit > 0 else "")
++    with open(cfg_path, "w") as f:
++        f.write(CONFIG.format(log_level=args.log_level, api_port=api_port,
++                              port=port, vardiff=args.vardiff,
++                              rate_limit=rate_limit,
++                              io_threads=args.io_threads, cb1=CB1, cb2=CB2,
++                              branch=BRANCH))
++    logf = open(log_path, "wb")
++    proc = subprocess.Popen([server, "-config", cfg_path],
++                            stdout=logf, stderr=logf)
++    result = {"tag": args.tag, "conns": args.conns, "rate_target": args.rate,
++              "duration": args.duration}
++    try:
++        wait_port(port, proc)
++        base = proc_snapshot(proc.pid)
++        if base is None:
++            raise RuntimeError("cannot read /proc for the pool")
++        py = subprocess.Popen(
++            [loadgen, "--port", str(port), "--conns", str(args.conns),
++             "--rate", str(args.rate), "--duration", str(args.duration),
++             "--warmup", str(args.warmup), "--worker-prefix", "load"],
++            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
++        peak_rss = 0
++        max_threads = 0
++        lg_cpu = 0.0
++        lg_base = proc_snapshot(py.pid)
++        lg_last = lg_base
++        t0 = time.time()
++        while py.poll() is None:
++            snap = proc_snapshot(proc.pid)
++            if snap is not None:
++                peak_rss = max(peak_rss, snap[1])
++                max_threads = max(max_threads, snap[2])
++            lsnap = proc_snapshot(py.pid)
++            if lsnap is not None:
++                lg_last = lsnap
++            time.sleep(0.2)
++        out, err = py.communicate(timeout=30)
++        elapsed = time.time() - t0
++        end = proc_snapshot(proc.pid)
++        if lg_base is not None and lg_last is not None:
++            lg_cpu = lg_last[0] - lg_base[0]
++        if err.strip():
++            print(f"loadgen stderr: {err.strip()}", file=sys.stderr)
++        lg = {}
++        for line in out.splitlines():
++            line = line.strip()
++            if line.startswith("{"):
++                lg = json.loads(line)
++        result.update({
++            "loadgen": lg,
++            "pool_cpu_s": round((end[0] - base[0]) if end else -1, 3),
++            "pool_cores_avg": round(((end[0] - base[0]) / elapsed)
++                                    if end and elapsed > 0 else -1, 3),
++            "loadgen_cpu_s": round(lg_cpu, 3),
++            "loadgen_cores_avg": round(lg_cpu / elapsed if elapsed > 0 else -1, 3),
++            "pool_rss_peak_kb": peak_rss,
++            "pool_threads_max": max_threads,
++            "wall_s": round(elapsed, 3),
++            "api": api_stats(api_port),
++        })
++    finally:
++        proc.terminate()
++        try:
++            proc.wait(timeout=20)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++            proc.wait()
++        logf.close()
++
++    log = open(log_path, "rb").read().decode("utf-8", "replace")
++    result["pool_log_rejects"] = log.count("share rejected")
++    result["pool_log_accepted"] = log.count("share accepted")
++    if not args.keep:
++        result["workdir"] = workdir
++
++    line = json.dumps(result, sort_keys=True)
++    print(line)
++    if args.outdir:
++        os.makedirs(args.outdir, exist_ok=True)
++        with open(os.path.join(args.outdir, f"{args.tag}.json"), "w") as f:
++            f.write(line + "\n")
++        with open(os.path.join(args.outdir, f"{args.tag}.log"), "w") as f:
++            f.write(log)
++    if proc.returncode not in (0, -15):
++        print(f"pool exited with {proc.returncode}", file=sys.stderr)
++        return 1
++    lg = result.get("loadgen") or {}
++    if lg.get("errors", 1) != 0 or lg.get("rejected", 1) != 0:
++        print(f"load had errors/rejects: {lg}", file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/loadgen.c b/tests/loadgen.c
+new file mode 100644
+index 0000000..f5d48cc
+--- /dev/null
++++ b/tests/loadgen.c
+@@ -0,0 +1,738 @@
++/* Stratum V1 load generator for the pool.
++ *
++ * Opens M real Stratum V1 connections, subscribes/authorizes, and submits
++ * shares at a configurable aggregate rate for a soak period. Shares are
++ * mined for real against the session target (the pool validates them), so
++ * the measured rate is the rate the pool actually parsed, validated,
++ * credited and answered.
++ *
++ * The generator links the pool's own crypto/share objects, so its notion of
++ * target and header is byte-for-byte the pool's (no second implementation
++ * that could drift).
++ *
++ * Usage:
++ *   loadgen --port N [--host H] [--conns M] [--rate R] [--duration S]
++ *           [--warmup S] [--worker-prefix P] [--json FILE]
++ *
++ * --rate is aggregate shares/s. Per connection the pacing interval is
++ * conns/rate seconds (one outstanding share per connection: per-connection
++ * throughput is bounded by the round trip, which is fine for the rates the
++ * pool's per-session rate limit allows).
++ */
++#include <arpa/inet.h>
++#include <errno.h>
++#include <json-c/json.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "crypto.h"
++#include "stratum.h"
++
++#define LG_MAX_CONNS 4096
++#define LG_MAX_MERKLE SP_MAX_MERKLE
++#define LG_RBUF 65536
++
++struct lg_job {
++    int valid;
++    char id[SP_MAX_ID];
++    uint8_t prevhash[SP_SHA256_LEN]; /* Stratum wire format, as received */
++    uint8_t coinb1[SP_MAX_CB1];
++    size_t coinb1_len;
++    uint8_t coinb2[SP_MAX_CB2];
++    size_t coinb2_len;
++    uint8_t merkle[LG_MAX_MERKLE][SP_SHA256_LEN];
++    size_t merkle_count;
++    uint32_t version;
++    uint32_t nbits;
++    uint32_t ntime;
++};
++
++struct lg_conn {
++    int id;
++    int fd;
++    char rbuf[LG_RBUF];
++    size_t rlen;
++    uint8_t en1[SP_EN1_SIZE];
++    size_t en1_len;
++    size_t en2_size;
++    double difficulty;
++    struct lg_job job;
++    uint64_t en2_seq;
++    uint64_t next_id;
++    uint64_t nonce_seq;
++    uint64_t sent;
++    uint64_t accepted;
++    uint64_t rejected;
++    uint64_t errors;
++    char worker[64];
++};
++
++struct lg_opts {
++    const char *host;
++    int port;
++    int conns;
++    double rate;
++    double duration;
++    double warmup;
++    const char *worker_prefix;
++    const char *json_path;
++};
++
++static struct lg_opts g_opts;
++static struct lg_conn *g_conns;
++
++static atomic_ullong g_sent;
++static atomic_ullong g_accepted;
++static atomic_ullong g_rejected;
++static atomic_ullong g_errors;
++static atomic_int g_stop_flag;
++
++/* Latency samples in microseconds, claimed with one atomic increment. */
++static uint32_t *g_lat;
++static size_t g_lat_cap;
++static atomic_size_t g_lat_n;
++
++static double mono_s(void)
++{
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
++}
++
++static uint64_t mono_ns(void)
++{
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++static void lat_record(uint64_t ns)
++{
++    size_t i = atomic_fetch_add_explicit(&g_lat_n, 1, memory_order_relaxed);
++    uint64_t us = ns / 1000;
++
++    if (i < g_lat_cap) {
++        g_lat[i] = us > 0xffffffffull ? 0xffffffffu : (uint32_t)us;
++    }
++}
++
++static int cmp_u32(const void *a, const void *b)
++{
++    uint32_t x = *(const uint32_t *)a;
++    uint32_t y = *(const uint32_t *)b;
++
++    return x < y ? -1 : (x > y ? 1 : 0);
++}
++
++/* ------------------------------------------------------------------ */
++/* Socket helpers                                                      */
++/* ------------------------------------------------------------------ */
++
++static int conn_open(const char *host, int port)
++{
++    struct sockaddr_in sa;
++    int fd;
++    int one = 1;
++
++    memset(&sa, 0, sizeof(sa));
++    sa.sin_family = AF_INET;
++    sa.sin_port = htons((uint16_t)port);
++    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
++        return -1;
++    }
++    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++        return -1;
++    }
++    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
++        close(fd);
++        return -1;
++    }
++    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++    {
++        /* Never let a wedged pool hang the generator: a read that should have
++         * been answered in milliseconds gives up after 10 s. */
++        struct timeval tv = {.tv_sec = 10, .tv_usec = 0};
++
++        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    }
++    return fd;
++}
++
++static int conn_send_all(struct lg_conn *c, const char *buf, size_t len)
++{
++    size_t done = 0;
++
++    while (done < len) {
++        ssize_t n = send(c->fd, buf + done, len - done, MSG_NOSIGNAL);
++
++        if (n < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            return -1;
++        }
++        if (n == 0) {
++            return -1;
++        }
++        done += (size_t)n;
++    }
++    return 0;
++}
++
++/* Reads one '\n'-terminated line. Returns length (without newline) or -1. */
++static ssize_t conn_read_line(struct lg_conn *c, char *out, size_t cap)
++{
++    for (;;) {
++        char *nl = memchr(c->rbuf, '\n', c->rlen);
++        size_t line_len;
++
++        if (nl != NULL) {
++            line_len = (size_t)(nl - c->rbuf);
++            if (line_len >= cap) {
++                line_len = cap - 1;
++            }
++            memcpy(out, c->rbuf, line_len);
++            out[line_len] = '\0';
++            memmove(c->rbuf, nl + 1, c->rlen - (size_t)(nl - c->rbuf) - 1);
++            c->rlen -= (size_t)(nl - c->rbuf) + 1;
++            return (ssize_t)line_len;
++        }
++        if (c->rlen == sizeof(c->rbuf)) {
++            return -1; /* overlong: the pool closes these anyway */
++        }
++        {
++            ssize_t n = recv(c->fd, c->rbuf + c->rlen, sizeof(c->rbuf) - c->rlen, 0);
++
++            if (n < 0) {
++                if (errno == EINTR) {
++                    continue;
++                }
++                return -1;
++            }
++            if (n == 0) {
++                return -1;
++            }
++            c->rlen += (size_t)n;
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Protocol handling                                                   */
++/* ------------------------------------------------------------------ */
++
++static int hex_to_bytes(const char *hex, uint8_t *out, size_t cap, size_t *out_len)
++{
++    if (hex == NULL) {
++        return -1;
++    }
++    return sp_hex_decode(hex, strlen(hex), out, cap, out_len);
++}
++
++static uint32_t hex_u32(const char *hex)
++{
++    uint8_t b[4];
++    size_t n = 0;
++
++    if (hex == NULL || sp_hex_decode(hex, 8, b, sizeof(b), &n) != 0 || n != 4) {
++        return 0;
++    }
++    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
++           ((uint32_t)b[2] << 8) | (uint32_t)b[3];
++}
++
++static void job_from_notify(struct lg_conn *c, json_object *params)
++{
++    struct lg_job j;
++    json_object *v;
++    const char *s;
++
++    memset(&j, 0, sizeof(j));
++    if (params == NULL || json_object_array_length(params) < 8) {
++        return;
++    }
++    v = json_object_array_get_idx(params, 0);
++    s = v != NULL ? json_object_get_string(v) : NULL;
++    if (s == NULL || strlen(s) >= sizeof(j.id)) {
++        return;
++    }
++    snprintf(j.id, sizeof(j.id), "%s", s);
++    v = json_object_array_get_idx(params, 1);
++    if (v == NULL ||
++        hex_to_bytes(json_object_get_string(v), j.prevhash, sizeof(j.prevhash),
++                     NULL) != 0) {
++        return;
++    }
++    v = json_object_array_get_idx(params, 2);
++    if (v == NULL ||
++        hex_to_bytes(json_object_get_string(v), j.coinb1, sizeof(j.coinb1),
++                     &j.coinb1_len) != 0) {
++        return;
++    }
++    v = json_object_array_get_idx(params, 3);
++    if (v == NULL ||
++        hex_to_bytes(json_object_get_string(v), j.coinb2, sizeof(j.coinb2),
++                     &j.coinb2_len) != 0) {
++        return;
++    }
++    v = json_object_array_get_idx(params, 4);
++    if (v != NULL && json_object_is_type(v, json_type_array)) {
++        size_t n = json_object_array_length(v);
++
++        if (n > LG_MAX_MERKLE) {
++            return;
++        }
++        for (size_t i = 0; i < n; i++) {
++            json_object *b = json_object_array_get_idx(v, i);
++            size_t blen = 0;
++
++            if (b == NULL ||
++                hex_to_bytes(json_object_get_string(b), j.merkle[i],
++                             sizeof(j.merkle[i]), &blen) != 0 ||
++                blen != SP_SHA256_LEN) {
++                return;
++            }
++        }
++        j.merkle_count = n;
++    }
++    j.version = hex_u32(json_object_get_string(json_object_array_get_idx(params, 5)));
++    j.nbits = hex_u32(json_object_get_string(json_object_array_get_idx(params, 6)));
++    j.ntime = hex_u32(json_object_get_string(json_object_array_get_idx(params, 7)));
++    j.valid = 1;
++    c->job = j;
++}
++
++enum lg_resp { LG_RESP_NONE, LG_RESP_OK, LG_RESP_ERR };
++
++/* Handles one line. Returns the response id (or -1 for notifications) and
++ * sets *resp for responses to our requests. */
++static long long handle_line(struct lg_conn *c, const char *line, enum lg_resp *resp)
++{
++    json_object *req = json_tokener_parse(line);
++    long long id = -1;
++    json_object *v;
++
++    *resp = LG_RESP_NONE;
++    if (req == NULL || !json_object_is_type(req, json_type_object)) {
++        json_object_put(req);
++        return -1;
++    }
++    if (json_object_object_get_ex(req, "id", &v) && v != NULL &&
++        !json_object_is_type(v, json_type_null)) {
++        id = (long long)json_object_get_int64(v);
++    }
++    if (json_object_object_get_ex(req, "method", &v) && v != NULL) {
++        const char *m = json_object_get_string(v);
++        json_object *params = NULL;
++
++        (void)json_object_object_get_ex(req, "params", &params);
++        if (m != NULL && strcmp(m, "mining.notify") == 0) {
++            job_from_notify(c, params);
++        } else if (m != NULL && strcmp(m, "mining.set_difficulty") == 0 &&
++                   params != NULL && json_object_array_length(params) >= 1) {
++            c->difficulty =
++                json_object_get_double(json_object_array_get_idx(params, 0));
++        }
++        id = -1;
++    } else if (id >= 0) {
++        json_object *err = NULL;
++        json_object *res = NULL;
++        int has_err = json_object_object_get_ex(req, "error", &err) &&
++                      err != NULL && !json_object_is_type(err, json_type_null);
++
++        (void)json_object_object_get_ex(req, "result", &res);
++        if (has_err) {
++            *resp = LG_RESP_ERR;
++        } else if (res != NULL && json_object_is_type(res, json_type_boolean) &&
++                   !json_object_get_boolean(res)) {
++            *resp = LG_RESP_ERR; /* submit answered result:false */
++        } else {
++            *resp = LG_RESP_OK; /* result may be an array (subscribe) */
++        }
++    }
++    json_object_put(req);
++    return id;
++}
++
++static int wait_for_id(struct lg_conn *c, long long want)
++{
++    char line[LG_RBUF];
++
++    for (;;) {
++        ssize_t n = conn_read_line(c, line, sizeof(line));
++        enum lg_resp resp;
++
++        if (n < 0) {
++            return -1;
++        }
++        if (handle_line(c, line, &resp) == want) {
++            return resp == LG_RESP_OK ? 0 : 1;
++        }
++    }
++}
++
++static int wait_ready(struct lg_conn *c)
++{
++    char line[LG_RBUF];
++    int have_notify = 0;
++    int have_diff = 0;
++    char msg[256];
++    int len;
++
++    {
++        static const char sub[] =
++            "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"loadgen/1.0\"]}\n";
++
++        if (conn_send_all(c, sub, sizeof(sub) - 1) != 0) {
++            return -1;
++        }
++    }
++    for (;;) {
++        ssize_t n = conn_read_line(c, line, sizeof(line));
++        enum lg_resp resp;
++        long long id = n < 0 ? -1 : handle_line(c, line, &resp);
++
++        if (n < 0) {
++            return -1;
++        }
++        if (id == 1 && resp != LG_RESP_ERR) {
++            json_object *req = json_tokener_parse(line);
++            json_object *res = NULL;
++
++            if (req != NULL &&
++                json_object_object_get_ex(req, "result", &res) && res != NULL &&
++                json_object_is_type(res, json_type_array) &&
++                json_object_array_length(res) >= 3) {
++                const char *en1 =
++                    json_object_get_string(json_object_array_get_idx(res, 1));
++                size_t n_en1 = 0;
++
++                if (en1 == NULL ||
++                    hex_to_bytes(en1, c->en1, sizeof(c->en1), &n_en1) != 0) {
++                    json_object_put(req);
++                    return -1;
++                }
++                c->en1_len = n_en1;
++                c->en2_size = (size_t)json_object_get_int(
++                    json_object_array_get_idx(res, 2));
++            }
++            json_object_put(req);
++        }
++        if (c->difficulty > 0) {
++            have_diff = 1;
++        }
++        if (c->job.valid) {
++            have_notify = 1;
++        }
++        if (have_diff && have_notify && c->en1_len > 0 && c->en2_size > 1) {
++            break;
++        }
++    }
++    len = snprintf(msg, sizeof(msg),
++                   "{\"id\":2,\"method\":\"mining.authorize\",\"params\":"
++                   "[\"%s\",\"x\"]}\n",
++                   c->worker);
++    if (len <= 0 || (size_t)len >= sizeof(msg) ||
++        conn_send_all(c, msg, (size_t)len) != 0) {
++        return -1;
++    }
++    return wait_for_id(c, 2) == 0 ? 0 : -1;
++}
++
++static void en2_bytes(const struct lg_conn *c, uint64_t seq, uint8_t *out)
++{
++    memset(out, 0, c->en2_size);
++    if (c->en2_size >= 2) {
++        out[0] = (uint8_t)(c->id >> 8);
++        out[1] = (uint8_t)c->id;
++    }
++    for (size_t i = 0; i + 2 < c->en2_size && i < 8; i++) {
++        out[c->en2_size - 1 - i] = (uint8_t)(seq >> (8 * i));
++    }
++}
++
++/* Sends one share and consumes its response. Returns 0 accepted, 1 rejected,
++ * -1 transport error. */
++static int send_one_share(struct lg_conn *c)
++{
++    struct sp_target target;
++    uint8_t en2[32];
++    char en2_hex[65];
++    uint8_t merkle[SP_SHA256_LEN];
++    uint8_t coinbase[SP_MAX_COINBASE];
++    size_t cb_len = 0;
++    uint8_t cb_hash[SP_SHA256_LEN];
++    uint8_t header[SP_HEADER_LEN];
++    uint8_t hash[SP_SHA256_LEN];
++    char msg[512];
++    int len;
++    uint64_t id;
++    uint64_t t0;
++    int rc;
++
++    if (!c->job.valid || c->difficulty <= 0) {
++        return -1;
++    }
++    if (sp_difficulty_to_target(c->difficulty, &target) != 0) {
++        return -1;
++    }
++    en2_bytes(c, c->en2_seq++, en2);
++    sp_hex_encode(en2, c->en2_size, en2_hex);
++    if (sp_build_coinbase(c->job.coinb1, c->job.coinb1_len, c->en1, c->en1_len,
++                          en2, c->en2_size, c->job.coinb2, c->job.coinb2_len,
++                          coinbase, sizeof(coinbase), &cb_len) != 0 ||
++        sp_sha256d(coinbase, cb_len, cb_hash) != 0 ||
++        sp_merkle_root(cb_hash, c->job.merkle, c->job.merkle_count, merkle) != 0) {
++        return -1;
++    }
++    for (;;) {
++        uint32_t nonce = (uint32_t)c->nonce_seq++;
++
++        sp_build_header(c->job.version, c->job.prevhash, merkle, c->job.ntime,
++                        c->job.nbits, nonce, header);
++        if (sp_hash_header(header, hash) != 0) {
++            return -1;
++        }
++        if (sp_target_meets(hash, &target)) {
++            len = snprintf(msg, sizeof(msg),
++                           "{\"id\":%llu,\"method\":\"mining.submit\",\"params\":"
++                           "[\"%s\",\"%s\",\"%s\",\"%08x\",\"%08x\"]}\n",
++                           (unsigned long long)c->next_id, c->worker, c->job.id,
++                           en2_hex, c->job.ntime, nonce);
++            break;
++        }
++    }
++    id = c->next_id++;
++    if (len <= 0 || (size_t)len >= sizeof(msg)) {
++        return -1;
++    }
++    t0 = mono_ns();
++    if (conn_send_all(c, msg, (size_t)len) != 0) {
++        c->errors++;
++        atomic_fetch_add_explicit(&g_errors, 1, memory_order_relaxed);
++        return -1;
++    }
++    c->sent++;
++    atomic_fetch_add_explicit(&g_sent, 1, memory_order_relaxed);
++    rc = wait_for_id(c, (long long)id);
++    lat_record(mono_ns() - t0);
++    if (rc == 0) {
++        c->accepted++;
++        atomic_fetch_add_explicit(&g_accepted, 1, memory_order_relaxed);
++        return 0;
++    }
++    if (rc == 1) {
++        c->rejected++;
++        atomic_fetch_add_explicit(&g_rejected, 1, memory_order_relaxed);
++        return 1;
++    }
++    c->errors++;
++    atomic_fetch_add_explicit(&g_errors, 1, memory_order_relaxed);
++    return -1;
++}
++
++static void *conn_thread(void *arg)
++{
++    struct lg_conn *c = arg;
++    double interval;
++    double deadline;
++
++    c->fd = conn_open(g_opts.host, g_opts.port);
++    if (c->fd < 0) {
++        c->errors++;
++        atomic_fetch_add_explicit(&g_errors, 1, memory_order_relaxed);
++        return NULL;
++    }
++    if (wait_ready(c) != 0) {
++        c->errors++;
++        atomic_fetch_add_explicit(&g_errors, 1, memory_order_relaxed);
++        close(c->fd);
++        c->fd = -1;
++        return NULL;
++    }
++    if (g_opts.warmup > 0) {
++        struct timespec ts;
++
++        ts.tv_sec = (time_t)g_opts.warmup;
++        ts.tv_nsec = (long)((g_opts.warmup - (double)ts.tv_sec) * 1e9);
++        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
++        }
++    }
++    interval = g_opts.conns > 0 ? (double)g_opts.conns / g_opts.rate : 1.0;
++    deadline = mono_s();
++    while (!atomic_load(&g_stop_flag)) {
++        deadline += interval;
++        (void)send_one_share(c); /* transport errors end the next read anyway */
++        {
++            double now = mono_s();
++
++            if (deadline > now) {
++                struct timespec ts;
++                double wait = deadline - now;
++
++                ts.tv_sec = (time_t)wait;
++                ts.tv_nsec = (long)((wait - (double)ts.tv_sec) * 1e9);
++                while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
++                }
++            } else if (now - deadline > interval) {
++                deadline = now; /* fell behind: do not burst to catch up */
++            }
++        }
++    }
++    close(c->fd);
++    c->fd = -1;
++    return NULL;
++}
++
++int main(int argc, char **argv)
++{
++    pthread_t *tids = NULL;
++    double t_start;
++    double t_end;
++    size_t n_lat;
++    int started = 0;
++
++    memset(&g_opts, 0, sizeof(g_opts));
++    g_opts.host = "127.0.0.1";
++    g_opts.conns = 64;
++    g_opts.rate = 3550.0;
++    g_opts.duration = 60.0;
++    g_opts.warmup = 1.0;
++    g_opts.worker_prefix = "load";
++    for (int i = 1; i < argc; i++) {
++        const char *a = argv[i];
++        const char *v = i + 1 < argc ? argv[i + 1] : NULL;
++
++        if (strcmp(a, "--port") == 0 && v != NULL) {
++            g_opts.port = atoi(v);
++            i++;
++        } else if (strcmp(a, "--host") == 0 && v != NULL) {
++            g_opts.host = v;
++            i++;
++        } else if (strcmp(a, "--conns") == 0 && v != NULL) {
++            g_opts.conns = atoi(v);
++            i++;
++        } else if (strcmp(a, "--rate") == 0 && v != NULL) {
++            g_opts.rate = atof(v);
++            i++;
++        } else if (strcmp(a, "--duration") == 0 && v != NULL) {
++            g_opts.duration = atof(v);
++            i++;
++        } else if (strcmp(a, "--warmup") == 0 && v != NULL) {
++            g_opts.warmup = atof(v);
++            i++;
++        } else if (strcmp(a, "--worker-prefix") == 0 && v != NULL) {
++            g_opts.worker_prefix = v;
++            i++;
++        } else if (strcmp(a, "--json") == 0 && v != NULL) {
++            g_opts.json_path = v;
++            i++;
++        } else {
++            fprintf(stderr, "unknown or incomplete argument: %s\n", a);
++            return 2;
++        }
++    }
++    if (g_opts.port <= 0 || g_opts.conns <= 0 || g_opts.conns > LG_MAX_CONNS ||
++        g_opts.rate <= 0 || g_opts.duration <= 0) {
++        fprintf(stderr,
++                "usage: %s --port N [--host H] [--conns M] [--rate R] "
++                "[--duration S] [--warmup S] [--worker-prefix P] [--json FILE]\n",
++                argv[0]);
++        return 2;
++    }
++
++    g_conns = calloc((size_t)g_opts.conns, sizeof(*g_conns));
++    tids = calloc((size_t)g_opts.conns, sizeof(*tids));
++    g_lat_cap = (size_t)(g_opts.rate * (g_opts.duration + g_opts.warmup) * 2.0) + 1024;
++    g_lat = calloc(g_lat_cap, sizeof(*g_lat));
++    if (g_conns == NULL || tids == NULL || g_lat == NULL) {
++        fprintf(stderr, "out of memory\n");
++        return 2;
++    }
++
++    t_start = mono_s();
++    for (int i = 0; i < g_opts.conns; i++) {
++        struct lg_conn *c = &g_conns[i];
++
++        c->id = i;
++        c->fd = -1;
++        c->next_id = 1000;
++        snprintf(c->worker, sizeof(c->worker), "%s.%d", g_opts.worker_prefix, i);
++        if (pthread_create(&tids[i], NULL, conn_thread, c) != 0) {
++            fprintf(stderr, "cannot start connection thread %d\n", i);
++            break;
++        }
++        started++;
++    }
++
++    {
++        struct timespec ts;
++        double sleep_for = g_opts.warmup + g_opts.duration;
++
++        ts.tv_sec = (time_t)sleep_for;
++        ts.tv_nsec = (long)((sleep_for - (double)ts.tv_sec) * 1e9);
++        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
++        }
++    }
++    atomic_store(&g_stop_flag, 1);
++    for (int i = 0; i < started; i++) {
++        pthread_join(tids[i], NULL);
++    }
++    t_end = mono_s();
++
++    n_lat = atomic_load(&g_lat_n);
++    if (n_lat > g_lat_cap) {
++        n_lat = g_lat_cap;
++    }
++    qsort(g_lat, n_lat, sizeof(*g_lat), cmp_u32);
++    {
++        double elapsed = t_end - t_start - g_opts.warmup;
++        unsigned long long sent = atomic_load(&g_sent);
++        unsigned long long acc = atomic_load(&g_accepted);
++        unsigned long long rej = atomic_load(&g_rejected);
++        unsigned long long err = atomic_load(&g_errors);
++        uint32_t p50 = n_lat ? g_lat[(size_t)((double)n_lat * 0.50)] : 0;
++        uint32_t p99 = n_lat ? g_lat[(size_t)((double)n_lat * 0.99)] : 0;
++        uint32_t pmax = n_lat ? g_lat[n_lat - 1] : 0;
++        char line[1024];
++        int len = snprintf(line, sizeof(line),
++                           "{\"conns\":%d,\"rate_target\":%.3f,\"duration\":%.3f,"
++                           "\"sent\":%llu,\"accepted\":%llu,\"rejected\":%llu,"
++                           "\"errors\":%llu,\"shares_per_s\":%.3f,"
++                           "\"lat_p50_us\":%u,\"lat_p99_us\":%u,\"lat_max_us\":%u,"
++                           "\"lat_samples\":%zu}\n",
++                           started, g_opts.rate,
++                           elapsed > 0 ? elapsed : 0.0, sent, acc, rej, err,
++                           sent / (elapsed > 0 ? elapsed : 1.0), p50, p99, pmax,
++                           n_lat);
++
++        if (len > 0) {
++            fputs(line, stdout);
++            if (g_opts.json_path != NULL) {
++                FILE *f = fopen(g_opts.json_path, "w");
++
++                if (f != NULL) {
++                    fputs(line, f);
++                    fclose(f);
++                }
++            }
++        }
++    }
++    free(g_lat);
++    free(tids);
++    free(g_conns);
++    return 0;
++}
+diff --git a/tests/prop_test.c b/tests/prop_test.c
+index 82374b5..8dd60db 100644
+--- a/tests/prop_test.c
++++ b/tests/prop_test.c
+@@ -308,6 +308,24 @@ static void test_many_outputs(void)
+     CHECK(memcmp(out + got - 4, tx + len - 4, 4) == 0);
+ }
+ 
++/* The midstate after the first 64-byte block must reproduce the full
++ * SHA256d of the 80-byte header exactly. */
++static void test_sha_midstate(void)
++{
++    for (int it = 0; it < 2000; it++) {
++        uint8_t header[SP_HEADER_LEN];
++        uint8_t full[SP_SHA256_LEN];
++        uint8_t mid_hash[SP_SHA256_LEN];
++        struct sp_sha256_midstate ms;
++
++        rnd_fill(header, sizeof(header));
++        CHECK(sp_sha256d(header, sizeof(header), full) == 0);
++        CHECK(sp_sha256_midstate_init(header, &ms) == 0);
++        CHECK(sp_sha256d_from_midstate(&ms, header + 64, 16, mid_hash) == 0);
++        CHECK(memcmp(full, mid_hash, SP_SHA256_LEN) == 0);
++    }
++}
++
+ int main(void)
+ {
+     test_script_num_boundaries();
+@@ -317,6 +335,7 @@ int main(void)
+     test_hex_decode_bounds();
+     test_header_layout();
+     test_many_outputs();
++    test_sha_midstate();
+     if (failures != 0) {
+         fprintf(stderr, "property tests: %d failure(s)\n", failures);
+         return 1;
+diff --git a/tests/unit.c b/tests/unit.c
+index e92720a..eeb3a85 100644
+--- a/tests/unit.c
++++ b/tests/unit.c
+@@ -903,6 +903,58 @@ static void test_share_validation(void)
+         CHECK(strstr(err, "stale") != NULL);
+     }
+ 
++    /* Ring eviction of the hashed duplicate set: after SP_DUP_SLOTS distinct
++     * shares the oldest one is gone (it would be a false negative only for a
++     * share older than the whole ring, same as the previous linear ring). */
++    {
++        struct sp_dup_set dups;
++        struct sp_share_result d;
++
++        sp_dup_init(&dups);
++        memset(&d, 0, sizeof(d));
++        d.en2_len = 8;
++        for (uint32_t i = 0; i < SP_DUP_SLOTS; i++) {
++            d.nonce = i;
++            CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 0);
++        }
++        d.nonce = SP_DUP_SLOTS - 1;
++        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 1);
++        d.nonce = 0xdead0001; /* ring full: this insert evicts the oldest (nonce 0) */
++        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 0);
++        d.nonce = 0;
++        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 0); /* evicted */
++        d.nonce = 0;
++        CHECK(sp_dup_check_and_add(&dups, job.id, &d) == 1); /* re-inserted */
++    }
++
++    /* The per-session cache must not change any result: the same share with
++     * a cold or warm cache returns identical hash/header/version/error. */
++    {
++        struct sp_share_cache cache;
++        struct sp_share_result rc;
++        const uint8_t en1[4] = {0xde, 0xad, 0xbe, 0xef};
++
++        sp_share_cache_init(&cache);
++        for (uint32_t i = 0; i < 8; i++) {
++            char nonce[9];
++            int a;
++            int b;
++
++            snprintf(nonce, sizeof(nonce), "%08x", i * 0x11111111u);
++            a = sp_share_validate(&job, &share_target, en1, sizeof(en1), job.id,
++                                  "0011223344556677", "65b00000", nonce, NULL, 8, 0,
++                                  0, &r);
++            b = sp_share_validate_cached(&job, &share_target, en1, sizeof(en1),
++                                         job.id, "0011223344556677", "65b00000",
++                                         nonce, NULL, 8, 0, 0, &cache, &rc);
++            CHECK(a == b);
++            CHECK(r.error_code == rc.error_code);
++            CHECK(r.version == rc.version);
++            CHECK(memcmp(r.hash, rc.hash, SP_SHA256_LEN) == 0);
++            CHECK(memcmp(r.header, rc.header, SP_HEADER_LEN) == 0);
++        }
++    }
++
+     sp_job_manager_destroy(&jm);
+     free(cfg);
+ }

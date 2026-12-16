@@ -13,8 +13,21 @@ struct sp_target {
     uint8_t be[32];
 };
 
-/* SHA256d via OpenSSL EVP. Returns 0 on success, -1 on failure. */
+/* SHA256d via OpenSSL. Returns 0 on success, -1 on failure. */
 int sp_sha256d(const void *data, size_t len, uint8_t out[SP_SHA256_LEN]);
+
+/* SHA256 state after the first 64-byte block of a header. The rest of the
+ * header (16 bytes) plus the second SHA256 are done per share, saving one
+ * block compression when several shares share the same first block
+ * (same job, extranonce2 and version: only nonce/ntime change). */
+struct sp_sha256_midstate {
+    uint64_t opaque[16];
+};
+int sp_sha256_midstate_init(const uint8_t first_block[64],
+                           struct sp_sha256_midstate *ms);
+int sp_sha256d_from_midstate(const struct sp_sha256_midstate *ms,
+                            const void *rest, size_t rest_len,
+                            uint8_t out[SP_SHA256_LEN]);
 
 /* Strict hex helpers. sp_hex_decode rejects odd length, bad chars and
  * overflow of out_cap. out_len may be NULL. Returns 0 on success. */

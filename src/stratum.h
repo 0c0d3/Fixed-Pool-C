@@ -2,6 +2,7 @@
 #define SP_STRATUM_H
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
@@ -100,10 +101,8 @@ struct sp_pool {
     int test_mode;
     struct sp_db *db;
 
-    int listen_fd;
     int tls_listen_fd;
     struct sp_tls_ctx *tls_ctx;
-    pthread_t listen_thread;
     pthread_t tls_thread;
     int threads_started;
     int shutdown;
@@ -116,13 +115,14 @@ struct sp_pool {
     size_t live_sessions;
 
     pthread_mutex_t stats_lock;
-    uint64_t accepted;
-    uint64_t rejected;
-    uint64_t stale;
-    uint64_t low_difficulty;
-    uint64_t invalid;
-    uint64_t duplicates;
-    uint64_t blocks_found;
+    _Atomic uint64_t accepted;
+    _Atomic uint64_t rejected;
+    _Atomic uint64_t stale;
+    _Atomic uint64_t low_difficulty;
+    _Atomic uint64_t invalid;
+    _Atomic uint64_t duplicates;
+    _Atomic uint64_t blocks_found;
+    _Atomic uint64_t slow_peer_drops; /* output cap hit: peer disconnected */
     double best_difficulty;
     uint8_t best_hash[SP_SHA256_LEN];
     time_t started;
@@ -148,6 +148,10 @@ struct sp_pool {
     int sv2_keys_ok;
     int sv2_listen_fd;
     pthread_t sv2_thread;
+
+    /* Edge-triggered epoll loops for plain Stratum V1 (ioThreads of them). */
+    struct sp_v1_loop *v1_loops;
+    size_t v1_loop_count;
 };
 
 int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *coin,

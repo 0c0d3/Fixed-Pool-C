@@ -1,38 +1,79 @@
 #include "crypto.h"
 
 #include <math.h>
-#include <openssl/evp.h>
+#include <openssl/crypto.h>
+#include <openssl/sha.h>
 #include <string.h>
 
 int sp_sha256d(const void *data, size_t len, uint8_t out[SP_SHA256_LEN])
 {
     uint8_t tmp[SP_SHA256_LEN];
-    unsigned int mdlen = SP_SHA256_LEN;
-    EVP_MD_CTX *ctx;
-    int ok = 0;
 
     if (out == NULL || (data == NULL && len != 0)) {
         return -1;
     }
-
-    ctx = EVP_MD_CTX_new();
-    if (ctx == NULL) {
+    /* One-shot OpenSSL SHA256: same primitive as EVP without allocating a
+     * digest context per call (the pool hashes several times per share). */
+    if (SHA256((const unsigned char *)data, len, tmp) == NULL ||
+        SHA256(tmp, SP_SHA256_LEN, out) == NULL) {
+        OPENSSL_cleanse(tmp, sizeof(tmp));
         return -1;
     }
-
-    if (EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
-        EVP_DigestUpdate(ctx, data, len) == 1 &&
-        EVP_DigestFinal_ex(ctx, tmp, &mdlen) == 1 && mdlen == SP_SHA256_LEN &&
-        EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
-        EVP_DigestUpdate(ctx, tmp, SP_SHA256_LEN) == 1 &&
-        EVP_DigestFinal_ex(ctx, out, &mdlen) == 1 && mdlen == SP_SHA256_LEN) {
-        ok = 1;
-    }
-
-    EVP_MD_CTX_free(ctx);
     OPENSSL_cleanse(tmp, sizeof(tmp));
-    return ok ? 0 : -1;
+    return 0;
 }
+
+/* The midstate needs the low-level SHA256_CTX (the one-shot SHA256() used by
+ * sp_sha256d cannot stop after a block). OpenSSL 3 marks Init/Update/Final
+ * deprecated in favour of EVP; they are still shipped and functional, and the
+ * alternative (copying an EVP context per share) allocates in the hot path.
+ * The deprecation is confined to this block. */
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+_Static_assert(sizeof(SHA256_CTX) <=
+                   sizeof(((struct sp_sha256_midstate *)0)->opaque),
+               "sp_sha256_midstate opaque buffer too small");
+
+int sp_sha256_midstate_init(const uint8_t first_block[64],
+                           struct sp_sha256_midstate *ms)
+{
+    SHA256_CTX *ctx;
+
+    if (first_block == NULL || ms == NULL) {
+        return -1;
+    }
+    ctx = (SHA256_CTX *)(void *)ms->opaque;
+    if (SHA256_Init(ctx) != 1 || SHA256_Update(ctx, first_block, 64) != 1) {
+        return -1;
+    }
+    return 0;
+}
+
+int sp_sha256d_from_midstate(const struct sp_sha256_midstate *ms,
+                            const void *rest, size_t rest_len,
+                            uint8_t out[SP_SHA256_LEN])
+{
+    SHA256_CTX ctx;
+    uint8_t tmp[SP_SHA256_LEN];
+
+    if (ms == NULL || out == NULL || (rest == NULL && rest_len != 0)) {
+        return -1;
+    }
+    memcpy(&ctx, ms->opaque, sizeof(ctx));
+    if (SHA256_Update(&ctx, rest, rest_len) != 1 ||
+        SHA256_Final(tmp, &ctx) != 1 ||
+        SHA256(tmp, SP_SHA256_LEN, out) == NULL) {
+        OPENSSL_cleanse(tmp, sizeof(tmp));
+        return -1;
+    }
+    OPENSSL_cleanse(tmp, sizeof(tmp));
+    return 0;
+}
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 static int hex_nibble(char c)
 {

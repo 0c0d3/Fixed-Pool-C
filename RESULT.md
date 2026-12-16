@@ -98,8 +98,8 @@ final, comparado contra el costo criptográfico teórico.
 | writev/batch de notificaciones | Hecho (parcial) | `sendmsg` con iovec para el JSON + `\n` en sockets planos; TLS sigue con dos `SSL_write` bajo el lock de escritura. |
 | Sin malloc por share | Ya cumplido | La validación usa buffers de stack acotados; el snapshot del job es una copia fija (~9 KB). |
 | Insert de DB batch/asíncrono | No hecho | Cambia la semántica de durabilidad/orden; el INSERT sigue siendo síncrono en el hilo de sesión con pool de conexiones y timeout. Documentado como pendiente. |
-| epoll edge-triggered | No aplica | La arquitectura es thread-por-conexión con `poll` por sesión, no un event loop único. |
-| Midstate SHA256d precomputado | No hecho | Con justificación técnica: el merkle root (y con version rolling la versión) cambia en cada share, así que los primeros 64 bytes del header no se repiten entre shares. El midstate solo rinde al iterar nonces sobre un mismo header (lado minero), no en la validación de un share único del pool. |
+| epoll edge-triggered | Hecho (Track AE) | Loop epoll ET para Stratum V1 TCP plano (TLS/SV2 siguen con hilo por conexión); ver [docs/EHS-DESIGN.md](docs/EHS-DESIGN.md). |
+| Midstate SHA256d precomputado | Hecho (Track AE) | Cache por sesión con clave (version, merkle root) + cache del merkle root por (job, en2): 1.65 µs/share vs 7.0. |
 | `-flto` | Hecho | `-flto=auto` en release; sin warnings. |
 | Socket Unix de PostgreSQL | Hecho | `database.host` con path se pasa nativo a libpq; probado en `tests/db_test.sh` (TCP + Unix socket). |
 | Flags documentados | Hecho | Ver `evidence/hardening.txt` (PIE, RELRO, BIND_NOW, NX stack). |
@@ -557,3 +557,60 @@ Detalle completo en `BUG-HUNT-REPORT.md` (pasada 3).
 100 000 (0 crashes), `make bench`, `make diff` (5 x 400, 0 diferencias),
 `make diff-asan` (200, 0 reports) y `gcc -fanalyzer` sobre 13 módulos sin
 warnings. Evidencia en `evidence/final-audit-2026-12-15/`.
+
+## Track AE: shares de escala EH/s (epoll + validación cacheada, 2026-12-16)
+
+Objetivo: sostener la validación de shares equivalente a **>= 1 EH/s** de poder
+de hash (3 552.7 shares/s a diff 65536) y medir el costo del pool con CPU y
+memoria acotadas. Diseño completo, matemática EH→shares/s y límites en
+[docs/EHS-DESIGN.md](docs/EHS-DESIGN.md).
+
+### Qué cambió
+
+- **I/O V1 event-driven**: `src/eventloop.{c,h}` (epoll ET + eventfd) y en
+  `stratum.c` un loop que acepta, lee, escribe y ejecuta el protocolo de todas
+  sus sesiones sin un hilo por conexión. Salida bufferizada no bloqueante con
+  tope explícito de 64 KiB por sesión (backpressure: peer que no lee se
+  desconecta, contador atómico `slow_peer_drops`, warning rate-limited).
+  `stratum.ioThreads` (default 1, 1-64) levanta varios loops con
+  `SO_REUSEPORT`. TLS y SV2 siguen con hilo por conexión (justificado en el
+  doc: state machine TLS por sesión y pocas conexiones SV2, sin medición que
+  justifique moverlos).
+- **Validación**: `sp_sha256d` usa SHA256 one-shot sin allocar `EVP_MD_CTX`;
+  midstate SHA256 y merkle root cacheados por sesión (1.67 µs/share vs 7.05);
+  `sp_difficulty_to_target` extrae la mantisa exacta del `long double` (74 ns
+  vs 1 993 ns); set de duplicados con fingerprints de 64 bits e índice hash
+  encadenado (60 ns vs 7 031 ns, mismo anillo de 4096 y misma semántica de
+  ack sin doble crédito).
+- **Contadores atómicos** en el pool y `stratum.connection.rateLimit`
+  configurable (default 100 msg/s por sesión).
+
+### Medición
+
+Microbench (`make bench`): validación 142 k shares/s; con cache de sesión
+598 k shares/s (1.67 µs/share); duplicado 60 ns; target 74 ns.
+
+Carga real (`tests/loadgen.c` + `tests/load_test.py`, 20 s, loopback, sin DB):
+
+| Corrida | shares/s | CPU pool | Hilos pool | RSS | p50 / p99 |
+|---|---|---|---|---|---|
+| Antes, 72 conns | 3 547 | 0.427 cores | 78 | 19.9 MB | 165 µs / 395 µs |
+| **Después, 72 conns (1 EH/s eq.)** | **3 546** | **0.190 cores** | **6** | **15.4 MB** | 1.02 ms / 2.07 ms |
+| Antes, 288 conns | 28 433 | 2.040 cores | 294 | 35.2 MB | 100 µs / 596 µs |
+| Después, 288 conns | 28 717 | 0.838 cores | 6 | 18.2 MB | 1.69 ms / 3.99 ms |
+| Antes, 576 conns | 48 445 | 3.551 cores | 582 | 55.9 MB | 348 µs / 38.1 ms |
+| Después, 4 loops, 288 conns | 87 705 | 2.921 cores | 9 | 18.5 MB | 2.83 ms / 7.55 ms |
+
+En la tasa objetivo: 2.25x menos CPU, 13x menos hilos (78 -> 6; los hilos son
+fijos, no crecen con las conexiones) y 23% menos RSS. Saturación del loop
+nuevo: ~35 200 shares/s con un loop (~9.9 EH/s eq.) y 87 700 shares/s con 4
+loops (~24.7 EH/s eq.).
+
+### Gates
+
+`make` sin warnings, `make test`, `make test-asan`, `make tsan` (0 races),
+`make fuzz` 100 000 (0 crashes) y la corrida de carga de 60 s documentada en
+`evidence/ehs/`. Soak de 60 s a 3550 shares/s (1 EH/s eq., 72 conns): 212 982
+shares aceptadas, 0 rechazadas, 0.215 cores, 6 hilos, 15.5 MB, p50 727 µs,
+p99 1.77 ms. Soak de 60 s a 20 000 shares/s (5.6 EH/s eq.): 1 199 793 shares
+aceptadas, 0 rechazadas, 0.642 cores, p99 776 µs. Reproducir con `make load`.

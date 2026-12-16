@@ -89,6 +89,10 @@ $(BUILD)/db_test-asan: tests/db_test.c $(SAN_CORE_OBJS)
 $(BUILD)/bench: tests/bench.c $(CORE_OBJS)
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
+# Real Stratum V1 load generator (mines valid shares, measures rate/latency).
+$(BUILD)/loadgen: tests/loadgen.c $(CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
 # Differential harness against the Go reference pool (see tests/diff_test.sh).
 # job.c is recompiled with -DSP_TEST_BUILD to expose build_gbt_job; the normal
 # build never defines it.
@@ -200,6 +204,13 @@ fuzz: $(BUILD)/spiral-pool-asan
 
 bench: $(BUILD)/bench
 	./$(BUILD)/bench
+
+# 60 s soak at the share rate equivalent to 1 EH/s at difficulty 65536.
+# Override with: make load LOAD_ARGS="--conns 144 --rate 7100 --duration 120"
+LOAD_ARGS ?= --conns 72 --rate 3550 --duration 60 --tag soak
+load: $(BUILD)/spiral-pool $(BUILD)/loadgen
+	python3 tests/load_test.py --server ./$(BUILD)/spiral-pool \
+		--loadgen ./$(BUILD)/loadgen --outdir evidence/ehs $(LOAD_ARGS)
 
 clean:
 	rm -rf $(BUILD)
