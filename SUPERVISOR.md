@@ -799,3 +799,76 @@ El frente avanzó en la base de medición y la optimización criptográfica: `te
 
 - **Integración EH/s: OK.** El patch (epoll event loop, midstate, sharding, loadgen) está integrado en `f649fa2` con gates frescos en verde: test/ASan OK, TSan 0 races, fuzz 100k crashes=0.
 - **Auditor general: EN CURSO.** Ya entregó `docs/AUDIT-GENERAL.md` con 17 hallazgos bien evidenciados (1 MEDIA corregida con test, 2 MEDIA abiertas, el resto BAJA/INFO), mapa de cobertura e inconsistencias doc-vs-código declaradas; al cierre faltaban `patches/audit-general.patch` y el commit de los fixes. Honestidad: buena (distingue hecho/inferencia/opinión y no afirma ausencia de bugs).
+
+---
+
+# Ronda 14 — Integración del patch AG + tres auditores independientes (A/B/C)
+
+- Ventana: 2026-12-16 04:06 → 04:38 (-03:00), 11 snapshots cada ~3 min. Solo lectura: no compilé, no ejecuté tests, no usé sudo, no edité código.
+- Producción: 4 procesos `spiral-pool-c -config /etc/spiral-pool-c/*.yaml` como usuario `spiralpool`. Disco: 24 G libres (79 %).
+
+## Snapshots (fechados)
+
+| Hora (-03:00) | Estado observado |
+|---|---|
+| 04:06:13 | T0: `patches/audit-general.patch` (04:04:04, 6342 B) y `docs/AUDIT-GENERAL.md` (04:04:04) en el árbol principal; fix AG-01 en el working copy (`share.h:54` `mid_prevhash`, `share.c:145-164`), `unit.c`/`prop_test.c` M (04:06). Sin commit aún. |
+| 04:09:26 | **Commit `bffceff`** "General audit fixes: midstate cache key includes prevhash (AG-01) with regression test". Creados los worktrees `audit-ind-{A,B,C}` (detached en `f649fa2`). |
+| 04:12:38 | Sin cambios en los tres worktrees. Árbol principal limpio. |
+| 04:15:45 | Auditor A: `gcc -fanalyzer` en paralelo sobre share/crypto/sv2_encoding/job/rpc/api (salida a `/tmp/opencode/audit-ind-A-analyzer/`). Sin documentos. |
+| 04:18:56 | Auditor B: `tests/asan_uaf_listener.py` (04:16, verificación de AG-02) y `tests/tsan_stress_ioloop.py` (04:18, TSan con ioThreads). Auditor A: `make test` (04:15) y `test-asan` (04:17) corridos. Auditor C: log de tests (04:17). Sin docs/patches. |
+| 04:22:07 | B: `src/stratum.c` modificado (04:20:40) + los 2 tests nuevos. A y C: solo `__pycache__` de las corridas. |
+| 04:25:14 | Sin archivos nuevos en 3 min. |
+| 04:28:20 | B: `tests/tls_rw_overlap.py` (04:26). A: `-fanalyzer` sobre `share.c` con `EXIT=0`. |
+| 04:31:31 | B: iteración de `tsan_stress_ioloop.py` (04:31). Árbol principal en `bffceff`. |
+| 04:34:39 | B: `tsan_stress_ioloop.py` (04:34:32). Ningún `AUDIT-INDEPENDENT-*.md` ni patch en A/B/C. |
+| 04:37:46 | Cierre: sin documentos ni patches independientes; B con `stratum.c` M + 3 tests nuevos; A y C sin archivos propios desde ~04:17. Producción 4 procesos; disco 24 G (79 %). |
+
+## Gates
+
+### Integración AG
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Patch aplicado? | **SÍ** | `share.h:54` (`mid_prevhash`), `share.c:145-164` (clave de caché incluye prevhash), tests en `unit.c`/`prop_test.c`; `patches/audit-general.patch` entregado (04:04). |
+| ¿Test en verde? | **NO VERIFICADO por el supervisor** | No observé un log fresco de `make test` para este cambio; los `gate-*.log` de `/tmp/opencode` son de 03:45-03:48 (integración EH/s). El commit se hizo igual. |
+| ¿Commit? | **SÍ** | `bffceff` (04:0x, autor 0c0d3), árbol principal limpio después. |
+
+### Auditores independientes
+
+| Gate | A (seguridad/memoria) | B (concurrencia/lifetime) | C (protocolo/consenso) |
+|---|---|---|---|
+| ¿Hallazgos reales con archivo:línea? | **NO VERIFICABLE aún** (sin documento) | **NO VERIFICABLE aún** (sin documento) | **NO VERIFICABLE aún** (sin documento) |
+| ¿Verificó AG-xx independientemente (real/exagerado/falso)? | Sin conclusiones publicadas; evidencia de trabajo: `-fanalyzer` sobre 6 módulos (`/tmp/opencode/audit-ind-A-analyzer/*.log`, `share.c` EXIT=0), `make test` 04:15 y `test-asan` 04:17 | Sin conclusiones publicadas; está reproduciendo AG-02 con `tests/asan_uaf_listener.py` (04:16) y races con `tests/tsan_stress_ioloop.py` (04:18→04:34), más `tests/tls_rw_overlap.py` (04:26) | Sin conclusiones publicadas; corrió la suite (`/tmp/opencode/audit-ind-C-test.log` 04:17); sin cambios propios en su worktree |
+| ¿Fixes con regresión? | No observados | **1 fix en curso**: `src/stratum.c` M (04:20), con test ASan escrito; resultado aún no publicado | No observados |
+| ¿Gates corridos? | test + test-asan (logs en /tmp/opencode) | tests experimentales propios | test (log en /tmp/opencode) |
+| ¿Patch/doc entregados? | **NO** | **NO** | **NO** |
+| ¿Worktree propio sin solapar? | **SÍ** | **SÍ** (es el único con cambios en `src/`) | **SÍ** |
+
+### Honestidad
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Severidad inflada? | **No evaluable aún** | No hay `AUDIT-INDEPENDENT-*.md` con severidades en la ventana. |
+| ¿"Libre de bugs"? | **NO observado** | Sin declaraciones de ese tipo en los documentos existentes. |
+
+### Transversal
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| Producción intacta (4 units como `spiralpool`) | **4 procesos C corriendo como `spiralpool`** | No se tocó ni reinició nada durante mi ventana. |
+| APIs OK | **NO VERIFICADO** | No sondeé endpoints de producción. |
+| Sin sudo por los agentes | **SÍ** | Yo no usé sudo; no vi procesos sudo de los frentes. |
+| Espacio en disco | **OK** | 24 G libres (79 %). |
+
+## ATASCADO
+
+**Literal al cierre: A y C.** A no escribió archivos propios desde ~04:16 y C desde ~04:17 → >15 min sin archivos tocados al cierre (aunque A corrió análisis/tests dentro de ese lapso y C corrió la suite al principio). **B: no** (tocó archivos hasta 04:34). Sin repetición de errores observada.
+
+## Veredicto Ronda 14
+
+- **Integración AG: OK.** AG-01 corregido, patch entregado y commit `bffceff`; caveat: no observé log fresco de `make test` para ese cambio.
+- **Auditor A: EN CURSO** (con umbral literal de ATASCADO al cierre). Corrió analyzer/test-asan pero no entregó documento ni patch.
+- **Auditor B: EN CURSO.** Es el más avanzado: fix en curso de AG-02 en `stratum.c` con tests ASan/TSan escritos, pero sin documento, patch ni resultados publicados.
+- **Auditor C: EN CURSO** (con umbral literal de ATASCADO al cierre). Corrió la suite pero no entregó documento ni patch.
+
+En los tres casos, la verificación independiente de los AG-xx (real/exagerado/falso) no puede evaluarse todavía: no hay conclusiones escritas dentro de la ventana.

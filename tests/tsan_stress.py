@@ -29,12 +29,17 @@ coins:
     enabled: true
     stratum:
       port: {port}
+      ioThreads: 4
       extranonce2_size: 8
       difficulty:
         initial: 0.000000001
       connection:
         maxConnections: 512
         maxConnectionsPerIP: 512
+      banning:
+        enabled: true
+        banDuration: 1s
+        invalidSharesThreshold: 2
       job_rebroadcast: 1s
     test_template:
       job_id: job-tsan
@@ -100,6 +105,10 @@ def main():
                 s = socket.create_connection(("127.0.0.1", port), timeout=2)
                 s.sendall(b'{"id":1,"method":"mining.subscribe","params":["churn"]}\n')
                 s.sendall(b'{"id":2,"method":"mining.authorize","params":["w","x"]}\n')
+                # Two malformed lines cross invalidSharesThreshold, so the ban
+                # ring is written while other threads read it on accept.
+                s.sendall(b'not json\n')
+                s.sendall(b'also not json\n')
                 time.sleep(0.01)
                 s.close()
             except OSError:

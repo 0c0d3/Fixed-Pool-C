@@ -121,6 +121,12 @@ static int run_server(const char *config_path, int check_only)
     }
     log_ready = 1;
 
+    /* Ignore SIGPIPE before any thread can write to a closed peer: TLS
+     * (SSL_write) and libpq do not pass MSG_NOSIGNAL, and a broken pipe must
+     * not terminate the pool. Installing it after the listeners start leaves
+     * a window where a fast client disconnect can kill the process. */
+    signal(SIGPIPE, SIG_IGN);
+
     if (sp_db_open(&db, &cfg->db, &log, err, sizeof(err)) < 0) {
         SP_LOGW(&log, "database disabled: %s", err);
         db = NULL;
@@ -176,7 +182,6 @@ static int run_server(const char *config_path, int check_only)
         sigemptyset(&sa.sa_mask);
         (void)sigaction(SIGINT, &sa, NULL);
         (void)sigaction(SIGTERM, &sa, NULL);
-        signal(SIGPIPE, SIG_IGN);
     }
 
     SP_LOGI(&log, "spiral-pool-c %s running (%zu pool(s))", SP_VERSION, pool_count);

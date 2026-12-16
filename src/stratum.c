@@ -538,11 +538,13 @@ static int pool_is_banned(struct sp_pool *pool, const char *ip)
 {
     int banned = 0;
     time_t now = time(NULL);
-    /* ban_count keeps growing so the insertion ring keeps rotating; only the
-     * first SP_MAX_BANS slots exist. */
-    size_t n = pool->ban_count < SP_MAX_BANS ? pool->ban_count : SP_MAX_BANS;
+    size_t n;
 
     pthread_mutex_lock(&pool->sessions_lock);
+    /* ban_count keeps growing so the insertion ring keeps rotating; only the
+     * first SP_MAX_BANS slots exist. Read it under the lock: pool_ban writes it
+     * under the same lock. */
+    n = pool->ban_count < SP_MAX_BANS ? pool->ban_count : SP_MAX_BANS;
     for (size_t i = 0; i < n; i++) {
         if (pool->bans[i].until > now && strcmp(pool->bans[i].ip, ip) == 0) {
             banned = 1;
@@ -1166,9 +1168,22 @@ static void handle_configure(struct sp_session *s, json_object *id, json_object 
         if (exts != NULL && json_object_is_type(exts, json_type_array)) {
             for (size_t i = 0; i < json_object_array_length(exts); i++) {
                 json_object *e = json_object_array_get_idx(exts, i);
-                if (e != NULL && json_object_is_type(e, json_type_string) &&
-                    strcmp(json_object_get_string(e), "version-rolling") == 0) {
+                const char *name;
+
+                if (e == NULL || !json_object_is_type(e, json_type_string)) {
+                    continue;
+                }
+                name = json_object_get_string(e);
+                if (strcmp(name, "version-rolling") == 0) {
                     wants_vr = 1;
+                } else if (strcmp(name, "subscribe-extranonce") == 0) {
+                    /* Acked like mining.extranonce.subscribe; this pool has no
+                     * dynamic extranonce to announce mid-session. */
+                    json_object_object_add(result, name, json_object_new_boolean(1));
+                } else {
+                    /* BIP310: every requested extension gets an answer key;
+                     * unsupported ones (minimum-difficulty included) are false. */
+                    json_object_object_add(result, name, json_object_new_boolean(0));
                 }
             }
         }
@@ -1231,8 +1246,10 @@ static void handle_configure(struct sp_session *s, json_object *id, json_object 
                                json_object_new_boolean(1));
         json_object_object_add(result, "version-rolling.mask",
                                json_object_new_string(mask));
+        /* Honest count: the effective mask can have fewer than 2 bits (miner
+         * request, or bits already fixed by the daemon version). */
         json_object_object_add(result, "version-rolling.min-bit-count",
-                               json_object_new_int(2));
+                               json_object_new_int(__builtin_popcount(effective)));
     } else {
         json_object_object_add(result, "version-rolling",
                                json_object_new_boolean(0));
@@ -1308,6 +1325,11 @@ static void session_handle_message(struct sp_session *s, json_object *req, const
         handle_suggest_difficulty(s, id, params);
     } else if (strcmp(m, "mining.extranonce.subscribe") == 0) {
         send_result_bool(s, id, 1);
+    } else if (strcmp(m, "mining.ping") == 0) {
+        /* Keepalive some miners send; the Go reference answers "pong". */
+        json_object *pong = json_object_new_string("pong");
+        send_response(s, id, pong, NULL);
+        json_object_put(pong);
     } else if (strcmp(m, "mining.get_transactions") == 0) {
         json_object *empty = json_object_new_array();
         send_response(s, id, empty, NULL);
@@ -1651,8 +1673,15 @@ static void loop_accept(struct sp_v1_loop *L)
             continue;
         }
         s->ev_mask = EPOLLIN | EPOLLET | EPOLLRDHUP;
-        SP_LOGI(L->pool->log, "connection coin=%s ip=%s tls=0 sessions=%zu",
-                L->pool->coin->symbol, s->ip, L->pool->session_count);
+        {
+            size_t cnt;
+
+            pthread_mutex_lock(&L->pool->sessions_lock);
+            cnt = L->pool->session_count;
+            pthread_mutex_unlock(&L->pool->sessions_lock);
+            SP_LOGI(L->pool->log, "connection coin=%s ip=%s tls=0 sessions=%zu",
+                    L->pool->coin->symbol, s->ip, cnt);
+        }
     }
 }
 
@@ -1945,28 +1974,36 @@ static void *listen_thread(void *arg)
                 continue;
             }
             {
-                pthread_attr_t attr;
-                pthread_t tid;
-                int created;
-                pthread_attr_init(&attr);
-                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                created = pthread_create(&tid, &attr,
-                                         kind == SP_LISTEN_SV2 ? sv2_session_thread
-                                                               : session_thread,
-                                         s);
-                pthread_attr_destroy(&attr);
-                if (created != 0) {
-                    session_unlink_and_release(pool, s);
-                    continue;
+                /* The session thread owns the last reference once it starts:
+                 * copy everything we still need (the log line below) before
+                 * handing it over, or it can free the session under us. */
+                char ip[64];
+
+                snprintf(ip, sizeof(ip), "%s", s->ip);
+                {
+                    pthread_attr_t attr;
+                    pthread_t tid;
+                    int created;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    created = pthread_create(&tid, &attr,
+                                             kind == SP_LISTEN_SV2 ? sv2_session_thread
+                                                                   : session_thread,
+                                             s);
+                    pthread_attr_destroy(&attr);
+                    if (created != 0) {
+                        session_unlink_and_release(pool, s);
+                        continue;
+                    }
                 }
-            }
-            {
-                size_t cnt;
-                pthread_mutex_lock(&pool->sessions_lock);
-                cnt = pool->session_count;
-                pthread_mutex_unlock(&pool->sessions_lock);
-                SP_LOGI(pool->log, "connection coin=%s ip=%s tls=%d sessions=%zu",
-                        pool->coin->symbol, s->ip, tls, cnt);
+                {
+                    size_t cnt;
+                    pthread_mutex_lock(&pool->sessions_lock);
+                    cnt = pool->session_count;
+                    pthread_mutex_unlock(&pool->sessions_lock);
+                    SP_LOGI(pool->log, "connection coin=%s ip=%s tls=%d sessions=%zu",
+                            pool->coin->symbol, ip, tls, cnt);
+                }
             }
         }
     }
@@ -2218,6 +2255,7 @@ int sp_pool_start(struct sp_pool *pool, char *err, size_t errcap)
 int sp_pool_stop(struct sp_pool *pool)
 {
     int drained;
+    size_t live = 0;
 
     if (pool == NULL) {
         return 1;
@@ -2284,11 +2322,11 @@ int sp_pool_stop(struct sp_pool *pool)
             }
         }
         drained = pool->live_sessions == 0;
+        live = pool->live_sessions;
     }
     pthread_mutex_unlock(&pool->sessions_lock);
     if (!drained) {
-        SP_LOGE(pool->log, "shutdown: %zu session(s) still live after 120s",
-                pool->live_sessions);
+        SP_LOGE(pool->log, "shutdown: %zu session(s) still live after 120s", live);
     }
     return drained;
 }
@@ -2296,20 +2334,22 @@ int sp_pool_stop(struct sp_pool *pool)
 void sp_pool_destroy(struct sp_pool *pool)
 {
     int busy;
+    size_t live;
 
     if (pool == NULL) {
         return;
     }
     pthread_mutex_lock(&pool->sessions_lock);
-    busy = pool->live_sessions > 0;
+    live = pool->live_sessions;
     pthread_mutex_unlock(&pool->sessions_lock);
+    busy = live > 0;
     if (busy) {
         /* Session threads outlived the shutdown grace period: leak the
          * synchronisation objects on purpose instead of destroying them
          * under a live thread (the process is about to exit). */
         if (pool->log != NULL) {
             SP_LOGW(pool->log, "pool destroy with %zu live session(s); leaking sync objects",
-                    pool->live_sessions);
+                    live);
         }
         return;
     }

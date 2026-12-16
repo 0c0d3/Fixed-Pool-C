@@ -1164,11 +1164,17 @@ int sp_submitblock_result(const char *node_result)
     if (node_result == NULL || node_result[0] == '\0') {
         return SP_SUBMIT_OK;
     }
-    if (strcmp(node_result, "inconclusive") == 0) {
+    /* BIP22 nodes return several inconclusive variants
+     * ("inconclusive", "inconclusive-not-best-prevblk",
+     * "duplicate-inconclusive"): a valid block that did not become the tip.
+     * The Go reference matches the substring, with "duplicate" winning. */
+    if (strstr(node_result, "inconclusive") != NULL) {
+        if (strstr(node_result, "duplicate") != NULL) {
+            return SP_SUBMIT_DUPLICATE;
+        }
         return SP_SUBMIT_INCONCLUSIVE;
     }
-    if (strcmp(node_result, "duplicate") == 0 ||
-        strcmp(node_result, "duplicate-inconclusive") == 0) {
+    if (strcmp(node_result, "duplicate") == 0) {
         return SP_SUBMIT_DUPLICATE;
     }
     return SP_SUBMIT_ERROR;

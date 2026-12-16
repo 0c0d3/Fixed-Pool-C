@@ -1412,6 +1412,17 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
                      coin->symbol);
             return -1;
         }
+        /* The SV2 paths insert exactly 8 extranonce2 bytes (standard channel:
+         * en1 4 + en2 8; extended channel: en2 size 8), while the template's
+         * scriptSig push length is 4 + extranonce2_size. Any other size builds
+         * an invalid coinbase (shares accepted, block unsubmittable). */
+        if (coin->stratum_v2_port != 0 && coin->extranonce2_size != 8) {
+            snprintf(err, errcap,
+                     "coin '%s': stratum.port_v2 requires extranonce2_size 8 "
+                     "(the SV2 extranonce2 is fixed at 8 bytes)",
+                     coin->symbol);
+            return -1;
+        }
         if (coin->stratum_tls_port != 0 &&
             (coin->tls.cert_file[0] == '\0' || coin->tls.key_file[0] == '\0')) {
             snprintf(err, errcap, "coin '%s': port_tls requires tls.cert_file and tls.key_file",
@@ -1420,6 +1431,16 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
         }
         if (coin->initial_difficulty <= 0) {
             snprintf(err, errcap, "coin '%s': difficulty.initial must be > 0", coin->symbol);
+            return -1;
+        }
+        if (coin->stratum_v2_port != 0 && coin->extranonce2_size != 8) {
+            /* sv2_session.c sizes every SV2 extranonce as 4 (prefix) + 8
+             * (miner) while the coinbase script length comes from
+             * extranonce2_size; any other value builds a malformed coinbase
+             * and loses found blocks. */
+            snprintf(err, errcap,
+                     "coin '%s': stratum.port_v2 requires extranonce2_size 8 (got %d)",
+                     coin->symbol, coin->extranonce2_size);
             return -1;
         }
         if (coin->vardiff_enabled && coin->vardiff_min > coin->vardiff_max) {

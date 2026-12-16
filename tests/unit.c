@@ -782,6 +782,13 @@ static void test_config_ports(void)
     CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
     cfg->global.api_port = 8090;
     CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+
+    /* Stratum V2 inserts exactly 8 extranonce2 bytes; any other configured
+     * size would build an invalid coinbase, so it is rejected at config time. */
+    cfg->coins[0].extranonce2_size = 4;
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
+    cfg->coins[0].extranonce2_size = 8;
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
     free(cfg);
 }
 
@@ -1016,6 +1023,8 @@ static void test_submitblock_result(void)
     CHECK(sp_submitblock_result(NULL) == SP_SUBMIT_OK);
     CHECK(sp_submitblock_result("") == SP_SUBMIT_OK);
     CHECK(sp_submitblock_result("inconclusive") == SP_SUBMIT_INCONCLUSIVE);
+    CHECK(sp_submitblock_result("inconclusive-not-best-prevblk") ==
+          SP_SUBMIT_INCONCLUSIVE);
     CHECK(sp_submitblock_result("duplicate") == SP_SUBMIT_DUPLICATE);
     CHECK(sp_submitblock_result("duplicate-inconclusive") == SP_SUBMIT_DUPLICATE);
     CHECK(sp_submitblock_result("bad-txnmrklroot") == SP_SUBMIT_ERROR);
