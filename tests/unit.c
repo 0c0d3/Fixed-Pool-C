@@ -612,6 +612,8 @@ static const char *CONFIG_OK =
     "    pool_id: xec_test\n"
     "    enabled: true\n"
     "    coinbase_text: \"Spiral Pool\"\n"
+    "    fee_address: \"D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z\"\n"
+    "    fee_percent: 1.0\n"
     "    stratum:\n"
     "      port: 3333\n"
     "      extranonce2_size: 8\n"
@@ -649,6 +651,9 @@ static void test_config(void)
     CHECK(cfg->coins[0].test_template.enabled == 1);
     CHECK(cfg->coins[0].test_template.nbits == 0x207fffffu);
     CHECK(cfg->coins[0].test_template.merkle_count == 1);
+    CHECK(cfg->coins[0].fee_percent == 1.0);
+    CHECK(strcmp(cfg->coins[0].fee_address,
+                 "D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z") == 0);
     CHECK(cfg->global.log_level == SP_LOG_DEBUG);
     CHECK(cfg->db.async == 1); /* C extension default: async writer on */
     unlink(path);
@@ -661,6 +666,40 @@ static void test_config(void)
         if (p != NULL) {
             memcpy(p, "nbits: \"zzzzzzzz\"", strlen("nbits: \"zzzzzzzz\""));
         }
+        CHECK(write_temp(bad, path, sizeof(path)) == 0);
+        CHECK(sp_config_load(cfg, path, err, sizeof(err)) != 0);
+        unlink(path);
+    }
+
+    {
+        /* fee_percent must stay below 100... */
+        char bad[8192];
+        const char *old = "fee_percent: 1.0";
+        const char *neu = "fee_percent: 100.0";
+        const char *pos = strstr(CONFIG_OK, old);
+        int n;
+
+        CHECK(pos != NULL);
+        n = snprintf(bad, sizeof(bad), "%.*s%s%s", (int)(pos - CONFIG_OK), CONFIG_OK,
+                     neu, pos + strlen(old));
+        CHECK(n > 0 && (size_t)n < sizeof(bad));
+        CHECK(write_temp(bad, path, sizeof(path)) == 0);
+        CHECK(sp_config_load(cfg, path, err, sizeof(err)) != 0);
+        unlink(path);
+    }
+
+    {
+        /* ...and a fee needs an address. */
+        char bad[8192];
+        const char *old = "fee_address: \"D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z\"";
+        const char *neu = "fee_address: \"\"";
+        const char *pos = strstr(CONFIG_OK, old);
+        int n;
+
+        CHECK(pos != NULL);
+        n = snprintf(bad, sizeof(bad), "%.*s%s%s", (int)(pos - CONFIG_OK), CONFIG_OK,
+                     neu, pos + strlen(old));
+        CHECK(n > 0 && (size_t)n < sizeof(bad));
         CHECK(write_temp(bad, path, sizeof(path)) == 0);
         CHECK(sp_config_load(cfg, path, err, sizeof(err)) != 0);
         unlink(path);

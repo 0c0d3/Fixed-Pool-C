@@ -204,3 +204,10 @@ void sp_tls_session_close(void *session)
     SSL_shutdown(ssl);
     SSL_free(ssl);
 }
+
+int sp_tls_pending(void *session)
+{
+    SSL *ssl = session;
+
+    return ssl != NULL ? SSL_pending(ssl) : 0;
+}

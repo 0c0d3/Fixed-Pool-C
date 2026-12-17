@@ -803,6 +803,10 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
     size_t ss_len = 0;
     size_t pos;
     struct sp_target target;
+    uint8_t fee_script[SP_MAX_ADDR];
+    size_t fee_script_len = 0;
+    uint64_t fee_value = 0;
+    int include_fee = 0;
     struct {
         uint64_t value;
         uint8_t script[SP_MAX_ADDR];
@@ -968,6 +972,35 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
         }
     }
 
+    /* Optional pool fee, matching the Go reference exactly: the percentage is
+     * taken from the reward left after mandatory outputs, and the fee is a
+     * separate coinbase output even when fee_address == address. Rounding is
+     * truncation of value * percent / 100; a zero or whole-reward fee is
+     * dropped. */
+    if (coin->fee_percent != 0) {
+        if (!(coin->fee_percent > 0 && coin->fee_percent < 100) ||
+            coin->fee_address[0] == '\0') {
+            snprintf(err, errcap,
+                     "invalid pool fee configuration (fee_percent=%g fee_address='%s')",
+                     coin->fee_percent, coin->fee_address);
+            return -1;
+        }
+        if (sp_address_to_script(coin->fee_address, coin->symbol, fee_script,
+                                 sizeof(fee_script), &fee_script_len) != 0) {
+            snprintf(err, errcap, "cannot decode fee address '%s'", coin->fee_address);
+            return -1;
+        }
+        if (value > 0) {
+            fee_value = (uint64_t)((double)value * (coin->fee_percent / 100.0));
+            if (fee_value == 0 || fee_value >= value) {
+                fee_value = 0;
+            } else {
+                value -= fee_value;
+                include_fee = 1;
+            }
+        }
+    }
+
     /* scriptSig: height push (BIP34 minimal), tag push, extranonce push opcode */
     {
         size_t n = sp_script_num_push(script_sig, sizeof(script_sig), height);
@@ -1038,7 +1071,8 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
     /* coinb2 = sequence + outputs + locktime */
     {
         struct cb2_writer w = {j->coinb2, sizeof(j->coinb2), 0, 0};
-        size_t out_count = 1 + (j->has_witness ? 1 : 0) + extra_count;
+        size_t out_count = 1 + (include_fee ? 1 : 0) +
+                           (j->has_witness ? 1 : 0) + extra_count;
 
         cb2_le32(&w, 0xffffffffu); /* sequence */
         cb2_varint(&w, out_count);
@@ -1046,6 +1080,13 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
         cb2_le64(&w, value);
         cb2_varint(&w, script_len);
         cb2_bytes(&w, script, script_len);
+        /* Output: pool fee (optional), before the mandatory XEC outputs, as
+         * in the Go reference. */
+        if (include_fee) {
+            cb2_le64(&w, fee_value);
+            cb2_varint(&w, fee_script_len);
+            cb2_bytes(&w, fee_script, fee_script_len);
+        }
         /* XEC MinerFund / StakingRewards (coinbasetxn), as in the Go pool. */
         for (size_t i = 0; i < pre_witness; i++) {
             cb2_le64(&w, extra[i].value);

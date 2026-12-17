@@ -872,3 +872,61 @@ El frente avanzó en la base de medición y la optimización criptográfica: `te
 - **Auditor C: EN CURSO** (con umbral literal de ATASCADO al cierre). Corrió la suite pero no entregó documento ni patch.
 
 En los tres casos, la verificación independiente de los AG-xx (real/exagerado/falso) no puede evaluarse todavía: no hay conclusiones escritas dentro de la ventana.
+
+---
+
+# Ronda 15 — Comisión del 1 % faltante en el coinbase (bloque DGB 24.744.061)
+
+- Ventana: 2026-12-16 07:25 → 07:54 (-03:00), 10 snapshots cada ~3 min. Solo lectura: no compilé, no ejecuté tests, no usé sudo, no toqué la DB de producción.
+- Producción: 4 procesos `spiral-pool-c -config /etc/spiral-pool-c/*.yaml` como usuario `spiralpool`. Disco: 28 G libres (76 %).
+
+## Snapshots (fechados)
+
+| Hora (-03:00) | Estado observado |
+|---|---|
+| 07:25:05 | T0: HEAD `420857d` (integración de las 3 auditorías independientes). Sin archivos de la investigación; `grep` de fee en `src/`: nada. Sin cambios en 20 min. |
+| 07:28:16 | Sin cambios. |
+| 07:31:27 | Sin cambios en archivos. Confirmado por grep: no hay lógica de fee en `src/` (solo `tests/real_node_config.py:140-144` lee `fee_address` del config de producción). |
+| 07:34:41 | Sin cambios (conexiones idle de `spiralstratum` a Postgres, preexistentes). |
+| 07:37:52 | Actividad: `src/config.h` (07:35), `src/config.c` (07:35), `src/job.c` (07:36). Hueco desde el inicio de ventana: 10 min 02 s (< 15). |
+| 07:41:13 | `Makefile` (07:39), `tests/fee_test.c` nuevo (07:40, 12.8 KB), `tests/unit.c` (07:41). |
+| 07:44:20 | Evidencia regenerada (real-node, sv2-interop, dgb-parallel 07:44). Sin evidencia específica de fee. |
+| 07:47:27 | Evidencia regenerada de nuevo (07:46). Lectura de `fee_test.c`: documenta que antes "this port parsed no fee_address/fee_percent at all and paid the whole remaining coinbase value to the miner output". |
+| 07:50:39 | Sin cambios en 3 min. Fix y tests siguen sin commit. |
+| 07:53:49 | **`docs/POOL-FEE.md`** (07:53, 4572 B). Cierre: `Makefile`, `config.{c,h}`, `job.c`, `unit.c` M + `fee_test.c`/`POOL-FEE.md` sin trackear; **sin commit**. Producción 4 procesos; disco 28 G (76 %). |
+
+## Gates
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Causa identificada con archivo:línea? | **SÍ** | `docs/POOL-FEE.md:34-43`: `struct sp_coin` sin `fee_address`/`fee_percent` (parser YAML los descartaba como claves desconocidas), `build_gbt_job` con un solo output de recompensa, sin tests del coinbase GBT, y **evidencia fuerte**: el binario en producción no contiene los strings `fee_address`/`fee_percent` (`:42-43`). Corroborado por mi grep de la ventana: `src/` no tenía lógica de fee antes del fix. |
+| ¿Distingue hecho de hipótesis? | **SÍ** | `POOL-FEE.md:68-69,74-78` marca "no verificable sin RPC del nodo" para los bloques viejos y explica que la clasificación Go/C por fechas es inferencia; hechos: conteos del coinbase de 24.744.061 y 24.722.016. |
+| ¿Reproducido en test/harness? | **SÍ (test de regresión)** | `tests/fee_test.c` (07:40): regresión que falla antes y pasa después, con casos "mismo address", address distinto, orden con witness+oracle, XEC con MinerFund/StakingRewards, límites y config inválida (`POOL-FEE.md:54-56`). Además la semántica del Go se verificó numéricamente contra el bloque 24.722.016 (`POOL-FEE.md:30-32`: 2.45179534 DGB fee). Nota: el harness diferencial no modela fee porque el Go mainline no lo tiene (`POOL-FEE.md:13-16`) — declarado. |
+| ¿Fix con test (caso `fee_address == address`)? | **SÍ** | `job.c` emite salida de fee separada incluso con misma dirección (`POOL-FEE.md:28,50-53`; comentario en job.c: "separate coinbase output even when fee_address == address"); test incluido en `fee_test.c`. |
+| ¿Se revisaron otros bloques de la DB por pérdida de comisión? | **SÍ (solo lectura vía API local 8092)** | `POOL-FEE.md:60-78`: tabla de los 5 bloques disponibles: 24.722.016 (Go) con fee 2.45179534 DGB; 24.744.061 (C) sin fee; 24.738.948 (C, huérfano) sin fee; 2 bloques Go viejos no verificables sin RPC del nodo. Pérdida económica analizada: hoy `fee_address == address` ⇒ pérdida neta 0; si fueran wallets distintas, ~1 % por bloque C (`POOL-FEE.md:80-88`). |
+| ¿Gates completos? | **NO VERIFICADO al cierre** | Se regeneró evidencia de harness (07:44-07:46), pero no hay logs específicos de `fee_test`/suite completa posteriores al fix; no observé `make test` final. |
+| ¿Commit local? | **NO** | `git log`: HEAD sigue `420857d`; `git status`: `M Makefile config.{c,h} job.c unit.c`, `?? fee_test.c POOL-FEE.md`. |
+
+### Honestidad
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| ¿Atribuye la causa sin prueba? | **NO** | Hay evidencia directa (binario sin strings de fee, `POOL-FEE.md:42-43`), reproducida en el coinbase y con semántica del Go verificada contra un bloque real (`:30-32`). |
+| ¿Toca la DB de producción sin autorización? | **NO observado** | La revisión de bloques se hizo contra `/api/blocks` local (lectura, puerto 8092) según `POOL-FEE.md:62`; no vi escrituras ni procesos psql del frente en la ventana. |
+| ¿"Libre de bugs"? | **NO** | No se afirma; se documenta el fix y la pérdida económica con matices. |
+
+### Transversal
+
+| Gate | Estado | Evidencia |
+|---|---|---|
+| Producción intacta (4 units como `spiralpool`, APIs OK) | **4 procesos C corriendo como `spiralpool`** | No se tocó ni reinició nada durante la ventana. La API local 8092 respondió al investigador (de ahí la tabla de 5 bloques); no la sondeé yo. |
+| Sin sudo por el agente | **SÍ** | Yo no usé sudo; no vi procesos sudo del frente. |
+| Espacio en disco | **OK** | 28 G libres (76 %). |
+
+## ATASCADO
+
+**No.** Hueco máximo sin archivos tocados: 07:25:05 → 07:35:07 = 10 min 02 s (< 15 min). Sin errores repetidos.
+
+## Veredicto Ronda 15: **EN CURSO**
+
+Investigación de causa raíz completa y bien evidenciada: el port C nunca implementó `fee_address`/`fee_percent`, por lo que todo bloque encontrado pagaba el 100 % al minero (verificado con el binario de producción y el bloque Go 24.722.016). Fix implementado en config/job con test de regresión (incluido `fee_address == address`), doc `POOL-FEE.md` con revisión de los 5 bloques de la DB (solo lectura) y análisis de pérdida económica. Al cierre faltaban los gates completos posteriores al fix y el commit local.

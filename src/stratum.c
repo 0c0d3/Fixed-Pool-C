@@ -51,6 +51,7 @@ struct sp_session {
     atomic_int tls_ready;
     struct sp_pool *pool;
     pthread_mutex_t write_lock;
+    pthread_t owner; /* TLS: the only thread allowed to touch the SSL object */
     int in_loop; /* immutable: handled by the epoll loop, not a thread */
     struct sp_v1_loop *loop;
     struct sp_session *loop_prev;
@@ -234,6 +235,24 @@ static int session_out_append_locked(struct sp_session *s, const char *a,
     return 0;
 }
 
+/* A peer that stops reading: bounded memory, disconnect, never silent. */
+static void session_output_overflow(struct sp_session *s)
+{
+    static _Atomic long long last_warn;
+    long long now = (long long)time(NULL);
+    long long prev = atomic_load_explicit(&last_warn, memory_order_relaxed);
+
+    atomic_fetch_add_explicit(&s->pool->slow_peer_drops, 1,
+                              memory_order_relaxed);
+    if (now != prev &&
+        atomic_compare_exchange_strong(&last_warn, &prev, now)) {
+        SP_LOGW(s->pool->log,
+                "slow peer ip=%s: output cap %d KiB exceeded, disconnecting",
+                s->ip, SP_SESSION_OUT_MAX / 1024);
+    }
+    atomic_store(&s->closing, 1);
+}
+
 /* Non-blocking write path for loop sessions: queue and try to send now when
  * running in the loop thread, otherwise let the loop flush on wakeup. */
 static int session_loop_write(struct sp_session *s, const char *a, size_t alen,
@@ -245,19 +264,7 @@ static int session_loop_write(struct sp_session *s, const char *a, size_t alen,
     rc = session_out_append_locked(s, a, alen, b, blen);
     pthread_mutex_unlock(&s->write_lock);
     if (rc != 0) {
-        static _Atomic long long last_warn;
-        long long now = (long long)time(NULL);
-        long long prev = atomic_load_explicit(&last_warn, memory_order_relaxed);
-
-        atomic_fetch_add_explicit(&s->pool->slow_peer_drops, 1,
-                                  memory_order_relaxed);
-        if (now != prev &&
-            atomic_compare_exchange_strong(&last_warn, &prev, now)) {
-            SP_LOGW(s->pool->log,
-                    "slow peer ip=%s: output cap %d KiB exceeded, disconnecting",
-                    s->ip, SP_SESSION_OUT_MAX / 1024);
-        }
-        atomic_store(&s->closing, 1);
+        session_output_overflow(s);
         return -1;
     }
     if (pthread_equal(pthread_self(), s->loop->tid)) {
@@ -266,6 +273,33 @@ static int session_loop_write(struct sp_session *s, const char *a, size_t alen,
         sp_ev_wake(s->loop->ev);
     }
     return 0;
+}
+
+/* TLS output is written only by the session thread (OpenSSL SSL objects are
+ * not thread safe). Other threads queue into the same bounded buffer the
+ * epoll path uses; the owner flushes it at the top of its loop. */
+static void session_flush_tls(struct sp_session *s)
+{
+    pthread_mutex_lock(&s->write_lock);
+    while (s->out_len > s->out_off && !atomic_load(&s->closing)) {
+        ssize_t n = sp_tls_write(s->tls_session, s->out + s->out_off,
+                                 s->out_len - s->out_off);
+
+        if (n > 0) {
+            s->out_off += (size_t)n;
+            continue;
+        }
+        if (n == -2) {
+            break; /* would block: retried on the next loop iteration */
+        }
+        atomic_store(&s->closing, 1);
+        break;
+    }
+    if (s->out_off == s->out_len) {
+        s->out_off = 0;
+        s->out_len = 0;
+    }
+    pthread_mutex_unlock(&s->write_lock);
 }
 
 static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
@@ -282,36 +316,23 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
     if (s->in_loop) {
         return session_loop_write(s, a, alen, b, blen);
     }
-    pthread_mutex_lock(&s->write_lock);
     if (s->tls) {
-        const char *parts[2] = {a, b};
-        size_t lens[2] = {alen, blen};
+        int rc;
 
-        for (int p = 0; p < 2; p++) {
-            size_t done = 0;
-            while (done < lens[p]) {
-                ssize_t n = sp_tls_write(s->tls_session, parts[p] + done,
-                                         lens[p] - done);
-                if (n == -2) {
-                    struct pollfd pfd = {.fd = s->fd, .events = POLLOUT};
-                    if (poll(&pfd, 1, 5000) <= 0 ||
-                        time(NULL) - last_progress > stall_limit) {
-                        atomic_store(&s->closing, 1);
-                        pthread_mutex_unlock(&s->write_lock);
-                        return -1;
-                    }
-                    continue;
-                }
-                if (n <= 0) {
-                    atomic_store(&s->closing, 1);
-                    pthread_mutex_unlock(&s->write_lock);
-                    return -1;
-                }
-                done += (size_t)n;
-                last_progress = time(NULL);
-            }
+        pthread_mutex_lock(&s->write_lock);
+        rc = session_out_append_locked(s, a, alen, b, blen);
+        pthread_mutex_unlock(&s->write_lock);
+        if (rc != 0) {
+            session_output_overflow(s);
+            return -1;
         }
-    } else {
+        if (pthread_equal(pthread_self(), s->owner)) {
+            session_flush_tls(s);
+        }
+        return 0;
+    }
+    pthread_mutex_lock(&s->write_lock);
+    {
         struct iovec iov[2] = {
             {.iov_base = (void *)a, .iov_len = alen},
             {.iov_base = (void *)b, .iov_len = blen},
@@ -1795,6 +1816,7 @@ static void *session_thread(void *arg)
     char err[256];
     int tls_ok = !s->tls;
 
+    s->owner = pthread_self();
     session_mark_activity(s);
     if (s->tls) {
         void *tls_session = NULL;
@@ -1816,7 +1838,13 @@ static void *session_thread(void *arg)
         struct pollfd pfd = {.fd = s->fd, .events = POLLIN};
         ssize_t n;
 
-        if (poll(&pfd, 1, 5000) < 0 && errno != EINTR) {
+        /* Flush output queued by other threads (job broadcaster) and poll with
+         * a short timeout so a queued mining.notify is not delayed: without a
+         * per-session wakeup fd the 250 ms tick is the latency bound. */
+        if (s->tls) {
+            session_flush_tls(s);
+        }
+        if (poll(&pfd, 1, s->tls ? 250 : 5000) < 0 && errno != EINTR) {
             break;
         }
         if (atomic_load(&s->closing) ||
@@ -1836,32 +1864,40 @@ static void *session_thread(void *arg)
                 break;
             }
         }
-        if ((pfd.revents & POLLIN) == 0) {
+        if ((pfd.revents & POLLIN) == 0 &&
+            !(s->tls && s->tls_session != NULL &&
+              sp_tls_pending(s->tls_session) > 0)) {
             continue;
         }
-        if (s->tls) {
-            n = sp_tls_read(s->tls_session, buf, sizeof(buf), err, sizeof(err));
-        } else {
-            n = recv(s->fd, buf, sizeof(buf), 0);
-        }
-        if (n > 0) {
-            session_mark_activity(s);
-            session_feed(s, buf, (size_t)n);
-            continue;
-        }
-        if (n == 0) {
+        for (;;) {
+            if (s->tls) {
+                n = sp_tls_read(s->tls_session, buf, sizeof(buf), err, sizeof(err));
+            } else {
+                n = recv(s->fd, buf, sizeof(buf), 0);
+            }
+            if (n > 0) {
+                session_mark_activity(s);
+                session_feed(s, buf, (size_t)n);
+                /* SSL_read may leave decrypted bytes buffered while the socket
+                 * has no new edge: keep reading them before polling again. */
+                if (s->tls && sp_tls_pending(s->tls_session) > 0 &&
+                    !atomic_load(&s->closing)) {
+                    continue;
+                }
+                break;
+            }
+            if (n == -2) {
+                break; /* TLS would block; poll again */
+            }
+            if (!s->tls && errno == EINTR) {
+                continue;
+            }
+            if (!s->tls && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            }
+            atomic_store(&s->closing, 1);
             break;
         }
-        if (n == -2) {
-            continue; /* TLS would block; poll again */
-        }
-        if (!s->tls && errno == EINTR) {
-            continue;
-        }
-        if (!s->tls && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            continue;
-        }
-        break;
     }
 
     session_unlink_and_release(pool, s);
