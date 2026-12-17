@@ -120,6 +120,7 @@ struct sp_global {
     char api_cors_origin[SP_MAX_HOST];
     char dashboard_dir[SP_MAX_PATH];
     char stratum_v2_key_dir[SP_MAX_PATH];
+    char block_spool_dir[SP_MAX_PATH]; /* pending block persistence; empty = auto */
 };
 
 struct sp_config {

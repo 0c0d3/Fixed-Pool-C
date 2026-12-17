@@ -23,6 +23,7 @@ failures = 0
 submitted_blocks = []
 rpc_calls = []
 auth_seen = []
+SUBMIT_FAIL_UNTIL = [0.0]
 LONG_USER = "u" * 127
 LONG_PASS = "p" * 255
 
@@ -150,6 +151,12 @@ class MockNode(BaseHTTPRequestHandler):
                     },
                 }
         elif method == "submitblock":
+            if time.time() < SUBMIT_FAIL_UNTIL[0]:
+                # Simulated node outage: the pool must retry, not lose the block.
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             submitted_blocks.append(req["params"][0])
             # First block: a competing block already won this height, so the
             # node answers BIP22 "inconclusive". Second: accepted (null).
@@ -189,6 +196,7 @@ global:
   api_enabled: true
   api_port: {api_port}
   api_bind_address: 127.0.0.1
+  blockSpoolDir: "{spool_dir}"
 database:
   enabled: false
 coins:
@@ -310,6 +318,7 @@ def main():
     mock_thread.start()
 
     workdir = tempfile.mkdtemp(prefix="spiral-pool-c-rpc-")
+    spool_dir = os.path.join(workdir, "spool")
     cfg_path = os.path.join(workdir, "pool.yaml")
     log_path = os.path.join(workdir, "pool.log")
     port2 = free_port()
@@ -359,6 +368,7 @@ def main():
     with open(cfg_path, "w") as f:
         f.write(CONFIG.format(api_port=api_port, port=stratum_port, rpc_port=rpc_port,
                               coinbase_script=COINBASE_SCRIPT, coin2=coin2,
+                              spool_dir=spool_dir,
                               user="rpcuser", password="rpcpass"))
     logf = open(log_path, "wb")
     proc = subprocess.Popen([server_bin, "-config", cfg_path], stdout=logf, stderr=logf)
@@ -494,6 +504,15 @@ def main():
         # must not be sent with clean_jobs=true (miners would drop in-flight
         # work), and the poll must keep the job_rebroadcast cadence instead of
         # firing every second once the job is older than the interval.
+        # Drop anything queued while the block shares were processed so the
+        # count below measures only the next 5 seconds (ASan runs are slower
+        # and would otherwise accumulate notifies from the earlier phase).
+        c.sock.settimeout(0.3)
+        try:
+            while True:
+                c.read()
+        except (TimeoutError, EOFError, OSError):
+            pass
         c.sock.settimeout(6)
         clean_after = 0
         notify_count = 0
@@ -545,14 +564,28 @@ def main():
                                   int(nbitsx, 16), net_target)
         check(noncex is not None, "mined an XEC block-level share")
         if noncex is not None:
+            # Node outage while the block is found: submitblock answers HTTP
+            # 500 for a few seconds. The block must be spooled and retried,
+            # never lost.
+            SUBMIT_FAIL_UNTIL[0] = time.time() + 6
             cx.send({"id": 3, "method": "mining.submit",
                      "params": ["xec.rig", jobx, EN2, ntimex, f"{noncex:08x}"]})
             res = cx.read_until(lambda m: m.get("id") == 3)
             check(res.get("result") is True, "XEC share accepted")
+            spooled = []
             deadline = time.time() + 10
-            while len(submitted_blocks) < 3 and time.time() < deadline:
+            while time.time() < deadline:
+                spooled = [f for f in os.listdir(spool_dir) if f.endswith(".blk")]
+                if spooled:
+                    break
                 time.sleep(0.1)
-            check(len(submitted_blocks) == 3, "XEC submitblock called")
+            check(bool(spooled), "found block is spooled while submitblock fails")
+            deadline = time.time() + 30
+            while len(submitted_blocks) < 3 and time.time() < deadline:
+                time.sleep(0.2)
+            check(len(submitted_blocks) == 3, "XEC submitblock retried after outage")
+            check(not [f for f in os.listdir(spool_dir) if f.endswith(".blk")],
+                  "spool file removed after the block was submitted")
             if len(submitted_blocks) == 3:
                 bx = bytes.fromhex(submitted_blocks[2])
                 check(bx[:80] == hdrx, "XEC submitted header matches mined header")
@@ -568,6 +601,14 @@ def main():
         check(stats["acceptedShares"] >= 1, "API shows accepted share")
         check(stats["blocksFound"] >= 1, "API shows found block")
         check(stats["blockHeight"] == HEIGHT, "API block height from template")
+        check(stats["networkHashrate"] == 123456.0,
+              "/api/pools/<id>/stats networkHashrate from node RPC")
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{api_port}/api/pools/xec_valid/network",
+                timeout=5) as resp:
+            net = json.loads(resp.read())
+        check(net["hashrate"] == 123456.0,
+              "/api/pools/<id>/network hashrate from node RPC")
         with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/api/stats",
                                     timeout=5) as resp:
             panel = json.loads(resp.read())

@@ -162,6 +162,9 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
 	python3 tests/dgb_parallel_local_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client ./$(BUILD)/sv2_pubkey
 	python3 tests/final_prod_local_test.py
 	sh tests/db_test.sh ./$(BUILD)/db_test
+	python3 tests/unit_file_test.py
+	python3 tests/notify_test.py ./$(BUILD)/spiral-pool
+	python3 tests/failover_test.py ./$(BUILD)/spiral-pool
 
 test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-asan $(SANBUILD)/dbq_test $(BUILD)/sv2_client $(BUILD)/fee_test-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \

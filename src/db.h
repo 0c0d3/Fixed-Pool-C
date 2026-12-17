@@ -70,8 +70,13 @@ int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
                         struct sp_db_block *out, size_t cap, uint64_t *total_out);
 
 int sp_db_record_poolstats(struct sp_db *db, const char *pool_id,
-                           int connected_miners, double pool_hashrate,
-                           double shares_per_second, double network_difficulty,
-                           uint64_t block_height);
+                           int connected_miners, int connected_peers,
+                           double pool_hashrate, double shares_per_second,
+                           double network_difficulty, uint64_t block_height);
+
+/* Update the status of a block row already recorded (matched by poolid and
+ * hash). Returns the number of updated rows, or -1 on error. */
+int sp_db_update_block_status(struct sp_db *db, const char *pool_id,
+                              const char *hash, const char *status);
 
 #endif /* SP_DB_H */

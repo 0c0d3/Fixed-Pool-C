@@ -144,7 +144,7 @@ int main(int argc, char **argv)
                              "pending", 12.5, "ab");
     rc |= sp_db_upsert_miner(db, "xec_test", "miner1");
     rc |= sp_db_upsert_miner(db, "xec_test", "miner1");
-    rc |= sp_db_record_poolstats(db, "xec_test", 1, 1000.0, 0.5, 0.0000000004, 100);
+    rc |= sp_db_record_poolstats(db, "xec_test", 1, 3, 1000.0, 0.5, 0.0000000004, 100);
     /* Blocks table without the coin column: the second write must not probe
      * the missing column again (the cache remembers it is absent). */
     rc |= sp_db_record_block(db, "xec_nocoin_test", "XEC", 200, 0.5, "miner1",
@@ -322,6 +322,21 @@ int main(int argc, char **argv)
         }
         if (sp_db_recent_blocks(db, "invalid-pool-id!", 8, blocks, 8, &total) != -1) {
             fprintf(stderr, "db_test: invalid pool id was not rejected\n");
+            rc |= 1;
+        }
+    }
+
+    /* PR-01: the reconciler persists the confirmed/orphaned classification
+     * back to the block row. */
+    if (sp_db_update_block_status(db, "xec_test", "ab", "confirmed") < 1) {
+        fprintf(stderr, "db_test: update_block_status affected no rows\n");
+        rc |= 1;
+    } else {
+        struct sp_db_block one;
+        uint64_t total = 0;
+        if (sp_db_recent_blocks(db, "xec_test", 1, &one, 1, &total) != 1 ||
+            strcmp(one.status, "confirmed") != 0) {
+            fprintf(stderr, "db_test: block status was not persisted\n");
             rc |= 1;
         }
     }

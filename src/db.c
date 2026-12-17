@@ -415,7 +415,8 @@ static int upsert_miner_sync(struct sp_db *db, const char *pool_id,
 }
 
 static int record_poolstats_sync(struct sp_db *db, const char *pool_id,
-                                 int connected_miners, double pool_hashrate,
+                                 int connected_miners, int connected_peers,
+                                 double pool_hashrate,
                                  double shares_per_second,
                                  double network_difficulty, uint64_t block_height)
 {
@@ -446,14 +447,18 @@ static int record_poolstats_sync(struct sp_db *db, const char *pool_id,
     vals[3] = c;
     vals[4] = d;
     vals[5] = h;
-    vals[6] = "0";
-    res = PQexecParams(conn,
-                       "INSERT INTO poolstats (poolid, connectedminers, "
-                       "poolhashrate, sharespersecond, networkdifficulty, "
-                       "blockheight, connectedpeers) VALUES "
-                       "($1,$2::int,$3::double precision,$4::double precision,"
-                       "$5::double precision,$6::bigint,$7::int)",
-                       7, NULL, vals, NULL, NULL, 0);
+    {
+        char peers[32];
+        snprintf(peers, sizeof(peers), "%d", connected_peers);
+        vals[6] = peers;
+        res = PQexecParams(conn,
+                           "INSERT INTO poolstats (poolid, connectedminers, "
+                           "poolhashrate, sharespersecond, networkdifficulty, "
+                           "blockheight, connectedpeers) VALUES "
+                           "($1,$2::int,$3::double precision,$4::double precision,"
+                           "$5::double precision,$6::bigint,$7::int)",
+                           7, NULL, vals, NULL, NULL, 0);
+    }
     {
         int rc = result_ok(db, res, "record_poolstats");
         db_release(db, conn);
@@ -723,14 +728,18 @@ static int exec_single(struct sp_db *db, PGconn *conn,
     vals[3] = c;
     vals[4] = d;
     vals[5] = h;
-    vals[6] = "0";
-    res = PQexecParams(conn,
-                       "INSERT INTO poolstats (poolid, connectedminers, "
-                       "poolhashrate, sharespersecond, networkdifficulty, "
-                       "blockheight, connectedpeers) VALUES "
-                       "($1,$2::int,$3::double precision,$4::double precision,"
-                       "$5::double precision,$6::bigint,$7::int)",
-                       7, NULL, vals, NULL, NULL, 0);
+    {
+        char peers[32];
+        snprintf(peers, sizeof(peers), "%d", op->connected_peers);
+        vals[6] = peers;
+        res = PQexecParams(conn,
+                           "INSERT INTO poolstats (poolid, connectedminers, "
+                           "poolhashrate, sharespersecond, networkdifficulty, "
+                           "blockheight, connectedpeers) VALUES "
+                           "($1,$2::int,$3::double precision,$4::double precision,"
+                           "$5::double precision,$6::bigint,$7::int)",
+                           7, NULL, vals, NULL, NULL, 0);
+    }
     return result_ok(db, res, "record_poolstats");
 }
 
@@ -1236,9 +1245,9 @@ int sp_db_upsert_miner(struct sp_db *db, const char *pool_id, const char *addres
 }
 
 int sp_db_record_poolstats(struct sp_db *db, const char *pool_id,
-                           int connected_miners, double pool_hashrate,
-                           double shares_per_second, double network_difficulty,
-                           uint64_t block_height)
+                           int connected_miners, int connected_peers,
+                           double pool_hashrate, double shares_per_second,
+                           double network_difficulty, uint64_t block_height)
 {
     if (db == NULL || !valid_identifier(pool_id)) {
         return -1;
@@ -1250,15 +1259,16 @@ int sp_db_record_poolstats(struct sp_db *db, const char *pool_id,
         op.kind = SP_DBQ_POOLSTATS;
         copy_str(op.pool_id, sizeof(op.pool_id), pool_id);
         op.connected_miners = connected_miners;
+        op.connected_peers = connected_peers;
         op.pool_hashrate = pool_hashrate;
         op.shares_per_second = shares_per_second;
         op.network_difficulty = network_difficulty;
         op.block_height = block_height;
         return db_enqueue(db, &op);
     }
-    return record_poolstats_sync(db, pool_id, connected_miners, pool_hashrate,
-                                 shares_per_second, network_difficulty,
-                                 block_height);
+    return record_poolstats_sync(db, pool_id, connected_miners, connected_peers,
+                                 pool_hashrate, shares_per_second,
+                                 network_difficulty, block_height);
 }
 
 int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
@@ -1311,6 +1321,44 @@ int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
         out[i].created = (int64_t)strtoll(PQgetvalue(res, i, 5), NULL, 10);
         if (total_out != NULL) {
             *total_out = (uint64_t)strtoull(PQgetvalue(res, i, 6), NULL, 10);
+        }
+    }
+    PQclear(res);
+    db_release(db, conn);
+    return rows;
+}
+
+int sp_db_update_block_status(struct sp_db *db, const char *pool_id,
+                              const char *hash, const char *status)
+{
+    PGconn *conn;
+    PGresult *res;
+    char table[80];
+    char sql[256];
+    const char *vals[3];
+    int rows = -1;
+
+    if (db == NULL || hash == NULL || status == NULL || !valid_identifier(pool_id)) {
+        return -1;
+    }
+    snprintf(table, sizeof(table), "blocks_%s", pool_id);
+    conn = db_acquire(db);
+    if (conn == NULL) {
+        return -1;
+    }
+    snprintf(sql, sizeof(sql),
+             "UPDATE %s SET status=$1 WHERE poolid=$2 AND hash=$3", table);
+    vals[0] = status;
+    vals[1] = pool_id;
+    vals[2] = hash;
+    res = PQexecParams(conn, sql, 3, NULL, vals, NULL, NULL, 0);
+    if (res != NULL && PQresultStatus(res) == PGRES_COMMAND_OK) {
+        rows = atoi(PQcmdTuples(res));
+    } else {
+        result_ok(db, res, "update_block_status");
+        if (res == NULL) {
+            db_release(db, conn);
+            return -1;
         }
     }
     PQclear(res);

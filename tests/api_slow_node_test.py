@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 CONFIG = """\
@@ -133,9 +134,15 @@ def http_get(url, timeout):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
             r.read()
-        return time.time() - t0, True
+            return time.time() - t0, r.status
+    except urllib.error.HTTPError as e:
+        try:
+            e.read()
+        except OSError:
+            pass
+        return time.time() - t0, e.code
     except OSError:
-        return time.time() - t0, False
+        return time.time() - t0, 0
 
 
 def main():
@@ -167,8 +174,14 @@ def main():
             except OSError:
                 time.sleep(0.05)
         base = f"http://127.0.0.1:{api_port}"
-        elapsed, ok = http_get(base + "/health", timeout=2)
-        check(ok and elapsed < 1.0, f"baseline /health answers promptly ({elapsed:.2f}s)")
+        elapsed, status = http_get(base + "/live", timeout=2)
+        check(status == 200 and elapsed < 1.0,
+              f"baseline /live answers 200 promptly ({elapsed:.2f}s)")
+        elapsed, status = http_get(base + "/health", timeout=2)
+        # Readiness may legitimately be 503 (the fake node never returns a
+        # template); what matters here is that it answers without waiting.
+        check(status in (200, 503) and elapsed < 1.0,
+              f"baseline /health answers promptly ({elapsed:.2f}s, {status})")
 
         slow_result = {}
 
@@ -179,11 +192,11 @@ def main():
         slow.start()
         check(node.slow_started.wait(timeout=10),
               "the node received the getmininginfo request and is delaying it")
-        elapsed, ok = http_get(base + "/health", timeout=1.5)
-        check(ok and elapsed < 1.0,
+        elapsed, status = http_get(base + "/health", timeout=1.5)
+        check(status in (200, 503) and elapsed < 1.0,
               f"/health answered while /api/stats waits on the node ({elapsed:.2f}s)")
         slow.join(timeout=30)
-        check(slow_result.get("result", (0, False))[1],
+        check(slow_result.get("result", (0, 0))[1] != 0,
               "/api/stats eventually completes")
     finally:
         node.stop.set()

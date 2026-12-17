@@ -81,6 +81,7 @@ struct sv2_session {
     uint8_t *outbuf;
     time_t rate_window;
     unsigned rate_count;
+    time_t connected_at;
 };
 
 static int retarget_channel(struct sv2_session *s, struct sv2_channel *ch,
@@ -742,7 +743,7 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
             (void)sv2_send_logged(s, out_len);
         }
     }
-    SP_LOGI(s->pool->log,
+    SP_LOGD(s->pool->log,
             "sv2 share accepted coin=%s worker=%s height=%llu diff=%.9g actual=%.9g",
             s->pool->coin->symbol, ch->worker, (unsigned long long)j.height,
             ch->difficulty, r.actual_difficulty);
@@ -759,48 +760,30 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
                                "sv2", "stratum-v2", hash_hex);
         }
         if (r.is_block) {
-            int submit_rc = SP_SUBMIT_ERROR;
-            const char *status = "pending";
-            if (s->pool->rpc_ok && !s->pool->test_mode) {
-                char err[256];
-                submit_rc = sp_job_submit_block(&s->pool->job, &j, &s->pool->rpc,
-                                                ch->prefix, SP_SV2_EN1_SIZE, en2,
-                                                en2_len, r.ntime, r.nonce, r.version,
-                                                err, sizeof(err));
-                if (submit_rc == SP_SUBMIT_OK) {
-                    SP_LOGI(s->pool->log,
-                            "sv2 block submitted coin=%s height=%llu worker=%s",
-                            s->pool->coin->symbol, (unsigned long long)j.height,
-                            ch->worker);
-                } else if (submit_rc == SP_SUBMIT_DUPLICATE) {
-                    SP_LOGI(s->pool->log,
-                            "sv2 block already known coin=%s height=%llu worker=%s",
-                            s->pool->coin->symbol, (unsigned long long)j.height,
-                            ch->worker);
-                } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
-                    SP_LOGW(s->pool->log,
-                            "sv2 block orphaned coin=%s height=%llu hash=%s worker=%s: %s",
-                            s->pool->coin->symbol, (unsigned long long)j.height,
-                            hash_hex, ch->worker, err);
-                } else {
-                    SP_LOGW(s->pool->log, "sv2 block submit failed coin=%s: %s",
-                            s->pool->coin->symbol, err);
+            struct sp_block_candidate cand;
+            char berr[256];
+
+            if (sp_job_build_block(&s->pool->job, &j, ch->prefix, SP_SV2_EN1_SIZE,
+                                   en2, en2_len, r.ntime, r.nonce, r.version, &cand,
+                                   berr, sizeof(berr)) == 0) {
+                SP_LOGI(s->pool->log,
+                        "sv2 block found coin=%s height=%llu hash=%s worker=%s: queued",
+                        s->pool->coin->symbol, (unsigned long long)cand.height,
+                        cand.hash, ch->miner_address);
+                sp_pool_submit_block(s->pool, &cand, ch->miner_address);
+            } else {
+                SP_LOGE(s->pool->log,
+                        "sv2 block found but not assemblable coin=%s height=%llu worker=%s: %s",
+                        s->pool->coin->symbol, (unsigned long long)j.height,
+                        ch->miner_address, berr);
+                sp_pool_note_block(s->pool, j.height, hash_hex, ch->miner_address,
+                                   j.network_difficulty, 0);
+                if (s->pool->db != NULL) {
+                    sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
+                                       s->pool->coin->symbol, j.height,
+                                       j.network_difficulty, ch->miner_address,
+                                       "failed", 0.0, hash_hex);
                 }
-            }
-            if (submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE) {
-                status = "submitted";
-            } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
-                status = "orphaned";
-            }
-            sp_pool_note_block(s->pool, j.height, hash_hex, ch->miner_address,
-                               j.network_difficulty,
-                               submit_rc == SP_SUBMIT_OK ||
-                                   submit_rc == SP_SUBMIT_DUPLICATE);
-            if (s->pool->db != NULL) {
-                sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
-                                   s->pool->coin->symbol, j.height,
-                                   j.network_difficulty, ch->miner_address, status,
-                                   0.0, hash_hex);
             }
         }
     }
@@ -1047,6 +1030,7 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
     s->fd = fd;
     s->pool = pool;
     s->rate_window = time(NULL);
+    s->connected_at = s->rate_window;
     ensure_sv2_process();
 
     set_socket_timeouts(fd, 10, 10);
@@ -1128,11 +1112,25 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
             }
             {
                 time_t now = time(NULL);
+                int limit = pool->coin->rate_limit > 0 ? pool->coin->rate_limit : 100;
+
+                /* Binary framing has its own floor: 50 msg/s is the least a
+                   real SV2 session needs for handshake + job + shares. */
+                if (limit < 50) {
+                    limit = 50;
+                }
                 if (now != s->rate_window) {
                     s->rate_window = now;
                     s->rate_count = 0;
                 }
-                if (++s->rate_count > 200) {
+                if (++s->rate_count > (unsigned)limit) {
+                    /* Same ramp-up grace as V1: drop excess messages during
+                     * the first two minutes instead of killing the session;
+                     * the channel vardiff converges meanwhile. */
+                    if (s->channel_count > 0 &&
+                        now - s->connected_at <= 120) {
+                        continue;
+                    }
                     break;
                 }
             }

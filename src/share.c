@@ -216,9 +216,13 @@ int sp_share_validate_cached(const struct sp_job *job,
         snprintf(out->reason, sizeof(out->reason), "Invalid extranonce2");
         return out->error_code;
     }
+    /* ntime may roll forward (ASIC rolling) but never backwards: a block
+     * mined below the job's ntime can fall under the node's median-time-past
+     * and be rejected by submitblock even though the share validated here.
+     * Window: [job.ntime, job.ntime + 7200], matching docs/DESIGN.md. */
     if (parse_hex_u32(ntime_hex, &ntime) != 0 ||
         ntime > SP_MAX_REASONABLE_NTIME || job->ntime > SP_MAX_REASONABLE_NTIME ||
-        (int64_t)ntime - (int64_t)job->ntime < -7200 ||
+        (int64_t)ntime - (int64_t)job->ntime < 0 ||
         (int64_t)ntime - (int64_t)job->ntime > 7200) {
         out->error_code = 20;
         snprintf(out->reason, sizeof(out->reason), "Invalid ntime");
@@ -297,6 +301,11 @@ int sp_share_validate_cached(const struct sp_job *job,
     out->error_code = 23;
     snprintf(out->reason, sizeof(out->reason), "Low difficulty share");
     return out->error_code;
+}
+
+int sp_share_error_counts_for_ban(int rc)
+{
+    return rc != 21 && rc != 23;
 }
 
 void sp_dup_init(struct sp_dup_set *d)

@@ -771,6 +771,10 @@ static int parse_global(const struct yaml_node *root, struct sp_config *cfg,
                     sizeof(cfg->global.stratum_v2_key_dir), c) < 0) {
         return -1;
     }
+    if (get_str_opt(g, "blockSpoolDir", cfg->global.block_spool_dir,
+                    sizeof(cfg->global.block_spool_dir), c) < 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -1023,7 +1027,7 @@ static int parse_coin(const struct yaml_node *cn, struct sp_coin *coin, struct c
     coin->initial_difficulty = 1.0;
     coin->allow_miner_override = 1;
     coin->extranonce2_size = 8;
-    coin->vardiff_enabled = 0;
+    coin->vardiff_enabled = 1;
     coin->vardiff_min = 0.0001;
     coin->vardiff_max = 1e12;
     coin->vardiff_target_time = 10;
@@ -1464,6 +1468,10 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
         if (coin->vardiff_enabled && coin->vardiff_min > coin->vardiff_max) {
             snprintf(err, errcap, "coin '%s': varDiff minDiff > maxDiff", coin->symbol);
             return -1;
+        }
+        if (coin->vardiff_enabled && coin->initial_difficulty > coin->vardiff_max) {
+            /* The session starts at initial, so it must not exceed maxDiff. */
+            coin->initial_difficulty = coin->vardiff_max;
         }
         if (!coin->test_template.enabled) {
             if (coin->node_count == 0) {

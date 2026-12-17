@@ -140,6 +140,8 @@ MINERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(*) FROM miners")
 STATS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(*) FROM poolstats")
+PEERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+    "SELECT count(*) FROM poolstats WHERE connectedpeers = 3")
 WORKERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(DISTINCT worker) FROM shares_xec_test")
 THR=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
@@ -155,10 +157,11 @@ NOCOIN=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
 # so a mismatch here means the shutdown flush is broken. The async run also
 # splits shares between two pools to exercise per-pool batch grouping.
 if [ "$SHARES" != "1529" ] || [ "$SHARES2" != "530" ] || [ "$BLOCKS" != "5" ] || \
-   [ "$MINERS" != "1" ] || [ "$STATS" != "5" ] || [ "$WORKERS" != "2" ] || \
+   [ "$MINERS" != "1" ] || [ "$STATS" != "5" ] || [ "$PEERS" != "$STATS" ] || \
+   [ "$WORKERS" != "2" ] || \
    [ "$THR" != "2000" ] || [ "$THR2" != "2000" ] || [ "$BAD" != "5" ] || \
    [ "$NOCOIN" != "10" ]; then
-    echo "FAIL db test: rows shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS stats=$STATS workers=$WORKERS thr=$THR/$THR2 bad_utf8=$BAD nocoin=$NOCOIN"
+    echo "FAIL db test: rows shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS stats=$STATS peers=$PEERS workers=$WORKERS thr=$THR/$THR2 bad_utf8=$BAD nocoin=$NOCOIN"
     exit 1
 fi
 

@@ -1,5 +1,6 @@
 #include <fcntl.h>
 #include <json-c/json.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 #include "job.h"
 #include "log.h"
 #include "share.h"
+#include "stratum.h"
 #include "sv2.h"
 #include "sv2_noise.h"
 #include "vardiff.h"
@@ -320,17 +322,17 @@ static void test_vardiff(void)
     CHECK(v.last_diff == 1.0);
     CHECK(r.changed == 0);
 
-    /* fast shares: rise after the warm-up, then clamp at maxDiff */
+    /* fast shares: rise after the count-based early retarget, then clamp */
     sp_vardiff_init(&v, 1, 0.001, 100.0, 10, 5, 1.0);
     CHECK(sp_vardiff_on_share(&v, t0, 0, &r) == 0);
     CHECK(sp_vardiff_on_share(&v, t0 + 1, 0, &r) == 0);
     CHECK(sp_vardiff_on_share(&v, t0 + 2, 0, &r) == 0);
-    CHECK(sp_vardiff_on_share(&v, t0 + 3, 0, &r) == 0); /* warm-up not reached */
-    CHECK(v.last_diff == 1.0);
-    CHECK(sp_vardiff_on_share(&v, t0 + 10, 0, &r) == 1);
+    /* 4 shares in 3 s: 4x the expected count for retargetTime 5 / target 10,
+     * so the retarget happens immediately instead of waiting 5 s. */
+    CHECK(sp_vardiff_on_share(&v, t0 + 3, 0, &r) == 1);
     CHECK(r.changed == 1 && r.new_diff > 1.0);
-    CHECK(sp_vardiff_on_share(&v, t0 + 11, 0, &r) == 0); /* retarget gate */
-    for (int i = 12; i < 300; i++) {
+    CHECK(sp_vardiff_on_share(&v, t0 + 4, 0, &r) == 0); /* window reset */
+    for (int i = 5; i < 300; i++) {
         (void)sp_vardiff_on_share(&v, t0 + i, 0, &r);
     }
     CHECK(v.last_diff == 100.0);
@@ -349,6 +351,135 @@ static void test_vardiff(void)
     }
     CHECK(v.last_diff == 4.0);
     CHECK(r.changed == 0);
+}
+
+static void test_vardiff_ramp(void)
+{
+    struct sp_vardiff_state v;
+    struct sp_vardiff_result r;
+    const time_t t0 = 5000;
+    double first;
+
+    /* ASIC on a tiny starting difficulty: hundreds of shares in one second.
+     * The ramp cap (x16) plus count-based retarget must move it by orders of
+     * magnitude without waiting retargetTime. */
+    sp_vardiff_init(&v, 1, 0.001, 1e9, 10, 60, 0.001);
+    first = v.last_diff;
+    for (int i = 0; i < 400; i++) {
+        (void)sp_vardiff_on_share(&v, t0, 0, &r);
+    }
+    CHECK(v.last_diff > first * 100.0);
+    CHECK(v.last_diff <= 1e9);
+
+    /* Forced bump used by the rate-limit guard. */
+    sp_vardiff_init(&v, 1, 0.001, 1e9, 10, 60, 0.001);
+    CHECK(sp_vardiff_force(&v, t0, 64.0, &r) == 1);
+    CHECK(r.changed == 1);
+    CHECK(fabs(r.new_diff - 0.064) < 1e-12);
+    CHECK(fabs(v.last_diff - 0.064) < 1e-12);
+    /* Manual difficulty: no vardiff activity at all. */
+    CHECK(sp_vardiff_on_share(&v, t0, 1, &r) == 0);
+}
+
+static void test_hashrate_window(void)
+{
+    struct sp_pool_stats st;
+    double hr = 0;
+    double sps = 0;
+
+    /* Two workers at diff 512 and 4096: the estimate is the weighted sum and
+     * does not depend on the configured initial difficulty. */
+    memset(&st, 0, sizeof(st));
+    st.d1 = 512.0 + 4096.0;
+    st.n1 = 2;
+    sp_pool_stats_hashrate(&st, &hr, &sps);
+    CHECK(fabs(hr - (512.0 + 4096.0) * 4294967296.0 / 60.0) < 1.0);
+    CHECK(fabs(sps - 2.0 / 60.0) < 1e-12);
+
+    /* Empty 1m window: fall back to 5m, then 15m. */
+    memset(&st, 0, sizeof(st));
+    st.d5 = 1024.0;
+    st.n5 = 1;
+    sp_pool_stats_hashrate(&st, &hr, &sps);
+    CHECK(fabs(hr - 1024.0 * 4294967296.0 / 300.0) < 1.0);
+    CHECK(fabs(sps - 1.0 / 300.0) < 1e-12);
+    memset(&st, 0, sizeof(st));
+    st.d15 = 2048.0;
+    st.n15 = 2;
+    sp_pool_stats_hashrate(&st, &hr, &sps);
+    CHECK(fabs(hr - 2048.0 * 4294967296.0 / 900.0) < 1.0);
+    memset(&st, 0, sizeof(st));
+    sp_pool_stats_hashrate(&st, &hr, &sps);
+    CHECK(hr == 0 && sps == 0);
+    CHECK(sp_hashrate_from_window(0, 60) == 0);
+    CHECK(sp_hashrate_from_window(1, 0) == 0);
+}
+
+static void test_job_history(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    struct sp_job_manager jm;
+    struct sp_job old;
+    struct sp_job got;
+    struct sp_job unknown;
+    struct json_object *gbt = NULL;
+    struct sp_block_candidate cand;
+    char err[256] = "";
+    uint8_t en1[4] = {0xde, 0xad, 0xbe, 0xef};
+    uint8_t en2[8] = {0};
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    sp_config_test_defaults(cfg);
+    CHECK(sp_job_manager_init(&jm, &cfg->coins[0], NULL) == 0);
+    CHECK(sp_job_manager_load_static(&jm) == 0);
+    CHECK(sp_job_manager_snapshot(&jm, &old) == 0);
+
+    /* Simulate a refresh that replaced the job: the old template moves to
+     * the history ring (same bookkeeping sp_job_manager_refresh does). */
+    pthread_rwlock_wrlock(&jm.lock);
+    if (jm.gbt != NULL) {
+        json_object_put(jm.gbt);
+    }
+    jm.gbt = json_object_new_object();
+    json_object_object_add(jm.gbt, "transactions", json_object_new_array());
+    {
+        struct sp_job_history_entry *h = &jm.history[jm.history_next];
+
+        h->job = jm.current;
+        h->gbt = json_object_get(jm.gbt);
+        jm.history_next = (jm.history_next + 1) % SP_JOB_HISTORY;
+        jm.history_count = 1;
+    }
+    jm.current.seq++;
+    snprintf(jm.current.id, sizeof(jm.current.id), "new-job");
+    pthread_rwlock_unlock(&jm.lock);
+
+    /* The validated job is no longer current but is still resolvable. */
+    CHECK(sp_job_manager_template_for(&jm, &old, &got, &gbt) == 0);
+    CHECK(gbt != NULL);
+    CHECK(strcmp(got.id, old.id) == 0);
+    if (gbt != NULL) {
+        json_object_put(gbt);
+    }
+
+    /* And the block can still be assembled from it. */
+    CHECK(sp_job_build_block(&jm, &old, en1, sizeof(en1), en2, sizeof(en2),
+                             old.ntime, 0, old.version, &cand, err,
+                             sizeof(err)) == 0);
+    CHECK(cand.block_hex != NULL);
+    CHECK(cand.height == old.height);
+    CHECK(strlen(cand.hash) == 64);
+    sp_block_candidate_free(&cand);
+
+    /* A job neither current nor in history is refused. */
+    unknown = old;
+    unknown.seq += 1000;
+    CHECK(sp_job_manager_template_for(&jm, &unknown, &got, &gbt) != 0);
+    sp_job_manager_destroy(&jm);
+    free(cfg);
 }
 
 static void test_coinbase_witness(void)
@@ -656,7 +787,27 @@ static void test_config(void)
                  "D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z") == 0);
     CHECK(cfg->global.log_level == SP_LOG_DEBUG);
     CHECK(cfg->db.async == 1); /* C extension default: async writer on */
+    CHECK(cfg->coins[0].vardiff_enabled == 1); /* vardiff on by default (QW-02) */
     unlink(path);
+
+    {
+        /* An explicit varDiff.enabled:false still wins over the default. */
+        char variant[8192];
+        const char *anchor = "        allowMinerOverride: true\n";
+        const char *pos = strstr(CONFIG_OK, anchor);
+        int n;
+
+        CHECK(pos != NULL);
+        n = snprintf(variant, sizeof(variant),
+                     "%.*s%s%s%s", (int)(pos - CONFIG_OK), CONFIG_OK, anchor,
+                     "        varDiff:\n          enabled: false\n",
+                     pos + strlen(anchor));
+        CHECK(n > 0 && (size_t)n < sizeof(variant));
+        CHECK(write_temp(variant, path, sizeof(path)) == 0);
+        CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+        CHECK(cfg->coins[0].vardiff_enabled == 0);
+        unlink(path);
+    }
 
     {
         char bad[8192];
@@ -876,23 +1027,29 @@ static void test_share_validation(void)
         struct sp_target easy;
         char t[9];
 
-        /* Same window as the Go reference: +/- 7200 s around the job time,
+        /* Same window as the Go reference: [job.ntime, job.ntime + 7200],
          * and reject timestamps near the uint32 wrap. An easy target keeps
-         * this about ntime, not about mining luck. */
+         * this about ntime, not about mining luck. Rolling ntime backwards
+         * is rejected: the block could fall under the node MTP and be
+         * refused by submitblock after the share was accepted. */
         CHECK(sp_difficulty_to_target(1e-12, &easy) == 0);
         j2.ntime = 0x65b00000u;
-        snprintf(t, sizeof(t), "%08x", j2.ntime - 7200u);
+        snprintf(t, sizeof(t), "%08x", j2.ntime);
         CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
                                 4, j2.id, "0011223344556677", t, "00000000",
                                 NULL, 8, 0, 0, &r) == 0);
+        snprintf(t, sizeof(t), "%08x", j2.ntime - 1u);
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", t, "00000000",
+                                NULL, 8, 0, 0, &r) == 20);
+        snprintf(t, sizeof(t), "%08x", j2.ntime - 7200u);
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", t, "00000000",
+                                NULL, 8, 0, 0, &r) == 20);
         snprintf(t, sizeof(t), "%08x", j2.ntime + 7200u);
         CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
                                 4, j2.id, "0011223344556677", t, "00000000",
                                 NULL, 8, 0, 0, &r) == 0);
-        snprintf(t, sizeof(t), "%08x", j2.ntime - 7201u);
-        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
-                                4, j2.id, "0011223344556677", t, "00000000",
-                                NULL, 8, 0, 0, &r) == 20);
         snprintf(t, sizeof(t), "%08x", j2.ntime + 7201u);
         CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
                                 4, j2.id, "0011223344556677", t, "00000000",
@@ -1008,6 +1165,13 @@ static void test_share_validation(void)
         CHECK(strstr(err, "stale") != NULL);
     }
 
+    /* Ban policy: low-diff (23) and stale/job-not-found (21) shares are honest
+     * miner behaviour around a retarget or a job switch, not abuse. */
+    CHECK(sp_share_error_counts_for_ban(20) == 1);
+    CHECK(sp_share_error_counts_for_ban(21) == 0);
+    CHECK(sp_share_error_counts_for_ban(22) == 1);
+    CHECK(sp_share_error_counts_for_ban(23) == 0);
+
     sp_job_manager_destroy(&jm);
     free(cfg);
 }
@@ -1084,6 +1248,9 @@ int main(void)
     test_address_scripts();
     test_coinbase_witness();
     test_vardiff();
+    test_vardiff_ramp();
+    test_hashrate_window();
+    test_job_history();
     test_ellswift();
     test_authority_token();
     test_sv2_encoding();

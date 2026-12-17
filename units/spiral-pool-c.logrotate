@@ -1,0 +1,13 @@
+# Log rotation for the per-coin pool log.
+# The service runs as spiralpool with UMask=0077; copytruncate keeps the
+# open descriptor valid without a signal handler in the pool.
+/var/log/spiral-c-*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    create 0640 spiralpool spiralpool
+}

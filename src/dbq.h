@@ -31,6 +31,7 @@ struct sp_dbq_op {
     double actual_difficulty;
     double network_difficulty;
     int connected_miners;
+    int connected_peers;
     double pool_hashrate;
     double shares_per_second;
     uint64_t block_height;

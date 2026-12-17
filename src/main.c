@@ -1,8 +1,12 @@
 #include <errno.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -18,6 +22,46 @@
 #define SP_VERSION "0.1.0-milestone1"
 
 static volatile sig_atomic_t g_stop = 0;
+
+/* Minimal sd_notify without libsystemd: READY/WATCHDOG/STOPPING to the
+ * datagram socket systemd passes in $NOTIFY_SOCKET. */
+static int g_notify_fd = -1;
+static struct sockaddr_un g_notify_addr;
+static socklen_t g_notify_len;
+
+static void notify_init(void)
+{
+    const char *sock = getenv("NOTIFY_SOCKET");
+
+    if (sock == NULL || sock[0] == '\0') {
+        return;
+    }
+    g_notify_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (g_notify_fd < 0) {
+        return;
+    }
+    memset(&g_notify_addr, 0, sizeof(g_notify_addr));
+    g_notify_addr.sun_family = AF_UNIX;
+    if (sock[0] == '@') {
+        g_notify_addr.sun_path[0] = '\0';
+        snprintf(g_notify_addr.sun_path + 1, sizeof(g_notify_addr.sun_path) - 1,
+                 "%s", sock + 1);
+    } else {
+        snprintf(g_notify_addr.sun_path, sizeof(g_notify_addr.sun_path), "%s",
+                 sock);
+    }
+    g_notify_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                               strlen(g_notify_addr.sun_path) + 1);
+}
+
+static void notify_systemd(const char *msg)
+{
+    if (g_notify_fd < 0) {
+        return;
+    }
+    (void)sendto(g_notify_fd, msg, strlen(msg), MSG_NOSIGNAL,
+                 (struct sockaddr *)&g_notify_addr, g_notify_len);
+}
 
 static void on_signal(int sig)
 {
@@ -126,14 +170,16 @@ static int run_server(const char *config_path, int check_only)
      * not terminate the pool. Installing it after the listeners start leaves
      * a window where a fast client disconnect can kill the process. */
     signal(SIGPIPE, SIG_IGN);
+    notify_init();
 
     if (sp_db_open(&db, &cfg->db, &log, err, sizeof(err)) < 0) {
         SP_LOGW(&log, "database disabled: %s", err);
         db = NULL;
     }
 
-    pools = calloc(cfg->coin_count, sizeof(*pools));
-    zmqs = calloc(cfg->coin_count, sizeof(*zmqs));
+    pools = calloc(cfg->coin_count > 0 ? cfg->coin_count : 1, sizeof(*pools));
+    zmqs = calloc((cfg->coin_count > 0 ? cfg->coin_count : 1) * SP_MAX_NODES,
+                  sizeof(*zmqs));
     if (pools == NULL || zmqs == NULL) {
         SP_LOGE(&log, "out of memory");
         goto cleanup;
@@ -154,13 +200,19 @@ static int run_server(const char *config_path, int check_only)
             sp_pool_destroy(&pools[pool_count]);
             goto cleanup;
         }
-        if (coin->node_count > 0 && coin->nodes[0].zmq_enabled &&
-            coin->nodes[0].zmq_endpoint[0] != '\0') {
-            if (sp_zmq_start(&zmqs[zmq_count], coin->nodes[0].zmq_endpoint,
-                             zmq_block_cb, &pools[pool_count], &log) == 0) {
-                zmq_count++;
-            } else {
-                SP_LOGW(&log, "zmq start failed coin=%s", coin->symbol);
+        if (coin->node_count > 0) {
+            for (size_t k = 0; k < coin->node_count; k++) {
+                if (!coin->nodes[k].zmq_enabled ||
+                    coin->nodes[k].zmq_endpoint[0] == '\0') {
+                    continue;
+                }
+                if (sp_zmq_start(&zmqs[zmq_count], coin->nodes[k].zmq_endpoint,
+                                 zmq_block_cb, &pools[pool_count], &log) == 0) {
+                    zmq_count++;
+                } else {
+                    SP_LOGW(&log, "zmq start failed coin=%s node=%s", coin->symbol,
+                            coin->nodes[k].id);
+                }
             }
         }
         pool_count++;
@@ -174,6 +226,7 @@ static int run_server(const char *config_path, int check_only)
         SP_LOGE(&log, "API start failed: %s", err);
         goto cleanup;
     }
+    notify_systemd("READY=1");
 
     {
         struct sigaction sa;
@@ -187,15 +240,20 @@ static int run_server(const char *config_path, int check_only)
     SP_LOGI(&log, "spiral-pool-c %s running (%zu pool(s))", SP_VERSION, pool_count);
     {
         time_t last_stats = time(NULL);
+        time_t last_reconcile = time(NULL);
         time_t last_broadcast[SP_MAX_COINS] = {0};
+        time_t last_attempt[SP_MAX_COINS] = {0};
+        time_t last_rebalance = time(NULL);
         while (!g_stop) {
             sleep(1);
+            notify_systemd("WATCHDOG=1");
             {
                 time_t now = time(NULL);
                 for (size_t i = 0; i < pool_count && i < SP_MAX_COINS; i++) {
                     struct sp_pool *pool = &pools[i];
                     struct sp_job j;
                     int have = sp_job_manager_snapshot(&pool->job, &j) == 0;
+                    int failures;
                     if (pool->test_mode) {
                         /* Rebroadcast keeps the notify/broadcast path exercised
                          * in test mode (used by the TSan stress run). */
@@ -206,39 +264,129 @@ static int run_server(const char *config_path, int check_only)
                         }
                         continue;
                     }
-                    if (pool->rpc_ok &&
-                        (!have || now - j.created >= pool->coin->job_rebroadcast_s)) {
-                        (void)sp_pool_refresh_job(pool);
+                    failures = __atomic_load_n(&pool->gbt_failures, __ATOMIC_RELAXED);
+                    {
+                        int due = !have ||
+                                  now - j.created >= pool->coin->job_rebroadcast_s;
+                        if (failures > 0) {
+                            int backoff = 5 * failures;
+                            if (backoff > 60) {
+                                backoff = 60;
+                            }
+                            due = now - last_attempt[i] >= backoff;
+                        }
+                        if (due) {
+                            last_attempt[i] = now;
+                            (void)sp_pool_refresh_job(pool);
+                        }
+                    }
+                    /* Watchdog: keep serving/telling the truth when the node
+                     * stops producing templates. Sessions are not killed (a
+                     * transient node restart must not disconnect miners), but
+                     * the pool is marked stale and /health reports it. */
+                    if (have && now - j.created > 120) {
+                        if (__atomic_exchange_n(&pool->job_stale, 1,
+                                                __ATOMIC_RELAXED) == 0) {
+                            SP_LOGE(&log,
+                                    "watchdog: job for %s is %llds old; shares may be on a stale prevhash",
+                                    pool->coin->symbol, (long long)(now - j.created));
+                        }
+                    } else {
+                        __atomic_store_n(&pool->job_stale, 0, __ATOMIC_RELAXED);
+                    }
+                }
+                if (now - last_rebalance >= 60) {
+                    last_rebalance = now;
+                    for (size_t i = 0; i < pool_count; i++) {
+                        sp_pool_node_rebalance(&pools[i]);
                     }
                 }
                 if (db != NULL && now - last_stats >= 60) {
                     last_stats = now;
                     for (size_t i = 0; i < pool_count; i++) {
                         struct sp_pool_stats st;
-                        sp_pool_stats_get(&pools[i], &st);
-                        double elapsed = (double)(now - st.started);
+                        struct sp_node_info ni;
+                        double hashrate;
                         double sps;
-                        double diff;
-                        if (elapsed < 1.0) {
-                            elapsed = 1.0;
-                        }
-                        sps = (double)(st.accepted + st.rejected) / elapsed;
-                        /* Same estimate the HTTP API reports: shares/s times
-                         * the share difficulty in hash units. best_difficulty
-                         * is a share difficulty, not a hashrate. */
-                        diff = pools[i].coin->initial_difficulty > 0
-                                   ? pools[i].coin->initial_difficulty
-                                   : 1.0;
+
+                        sp_pool_stats_get(&pools[i], &st);
+                        sp_pool_node_info(&pools[i], &ni);
+                        sp_pool_stats_hashrate(&st, &hashrate, &sps);
                         (void)sp_db_record_poolstats(
-                            db, pools[i].coin->pool_id, (int)st.connections,
-                            sps * diff * 4294967296.0, sps,
+                            db, pools[i].coin->pool_id, (int)st.workers,
+                            ni.connections, hashrate, sps,
                             st.network_difficulty, st.height);
+                    }
+                }
+                /* PR-01 reconciliation: persist the confirmed/orphaned state of
+                 * recent block rows (the API used to recompute it on every
+                 * request and never write it back). Bounded to 20 rows per pool
+                 * every 5 minutes so a slow node cannot stall the loop. */
+                if (db != NULL && now - last_reconcile >= 300) {
+                    last_reconcile = now;
+                    for (size_t i = 0; i < pool_count; i++) {
+                        struct sp_pool *pool = &pools[i];
+                        struct sp_db_block rows[20];
+                        struct sp_rpc_client rpc;
+                        struct sp_node_info ni;
+                        uint64_t total = 0;
+                        int n;
+
+                        if (pool->db == NULL) {
+                            continue;
+                        }
+                        n = sp_db_recent_blocks(pool->db, pool->coin->pool_id, 20,
+                                                rows, 20, &total);
+                        if (n <= 0) {
+                            continue;
+                        }
+                        sp_pool_rpc_copy(pool, &rpc);
+                        if (rpc.host[0] == '\0') {
+                            continue;
+                        }
+                        sp_pool_node_info(pool, &ni);
+                        for (int k = 0; k < n; k++) {
+                            char params[48];
+                            char rerr[160];
+                            struct json_object *res;
+                            const char *node_hash;
+                            const char *next = NULL;
+
+                            if (rows[k].height == 0 ||
+                                (strcasecmp(rows[k].status, "pending") != 0 &&
+                                 strcasecmp(rows[k].status, "submitted") != 0)) {
+                                continue;
+                            }
+                            snprintf(params, sizeof(params), "[%llu]",
+                                     (unsigned long long)rows[k].height);
+                            res = sp_rpc_call(&rpc, "getblockhash", params, rerr,
+                                              sizeof(rerr));
+                            if (res == NULL) {
+                                continue;
+                            }
+                            node_hash = json_object_get_string(res);
+                            if (node_hash != NULL) {
+                                if (strcasecmp(node_hash, rows[k].hash) == 0) {
+                                    next = "confirmed";
+                                } else if (ni.blocks >= rows[k].height) {
+                                    next = "orphaned";
+                                }
+                            }
+                            json_object_put(res);
+                            if (next != NULL &&
+                                strcasecmp(next, rows[k].status) != 0) {
+                                (void)sp_db_update_block_status(
+                                    pool->db, pool->coin->pool_id, rows[k].hash,
+                                    next);
+                            }
+                        }
                     }
                 }
             }
         }
     }
     SP_LOGI(&log, "shutdown requested");
+    notify_systemd("STOPPING=1");
     rc = 0;
 
 cleanup:
