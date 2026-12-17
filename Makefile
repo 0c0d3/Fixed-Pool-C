@@ -151,6 +151,7 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
 	python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool
 	python3 tests/multiport_test.py ./$(BUILD)/spiral-pool
 	python3 tests/tls_test.py ./$(BUILD)/spiral-pool
+	python3 tests/tls_pending_test.py ./$(BUILD)/spiral-pool
 	python3 tests/api_test.py ./$(BUILD)/spiral-pool
 	python3 tests/api_contract_test.py ./$(BUILD)/spiral-pool
 	python3 tests/api_slow_node_test.py ./$(BUILD)/spiral-pool
@@ -177,6 +178,8 @@ test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-as
 		python3 tests/multiport_test.py ./$(BUILD)/spiral-pool-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 		python3 tests/tls_test.py ./$(BUILD)/spiral-pool-asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 tests/tls_pending_test.py ./$(BUILD)/spiral-pool-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 		python3 tests/api_test.py ./$(BUILD)/spiral-pool-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \

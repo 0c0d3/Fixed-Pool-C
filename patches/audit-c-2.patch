@@ -1,0 +1,412 @@
+diff --git a/Makefile b/Makefile
+index 4bae7bd..f4b9460 100644
+--- a/Makefile
++++ b/Makefile
+@@ -151,6 +151,7 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
+ 	python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/multiport_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/tls_test.py ./$(BUILD)/spiral-pool
++	python3 tests/tls_pending_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/api_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/api_contract_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/api_slow_node_test.py ./$(BUILD)/spiral-pool
+@@ -177,6 +178,8 @@ test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-as
+ 		python3 tests/multiport_test.py ./$(BUILD)/spiral-pool-asan
+ 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+ 		python3 tests/tls_test.py ./$(BUILD)/spiral-pool-asan
++	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
++		python3 tests/tls_pending_test.py ./$(BUILD)/spiral-pool-asan
+ 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+ 		python3 tests/api_test.py ./$(BUILD)/spiral-pool-asan
+ 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+diff --git a/src/stratum.c b/src/stratum.c
+index 3e13cbb..f9a663d 100644
+--- a/src/stratum.c
++++ b/src/stratum.c
+@@ -51,6 +51,7 @@ struct sp_session {
+     atomic_int tls_ready;
+     struct sp_pool *pool;
+     pthread_mutex_t write_lock;
++    pthread_t owner; /* TLS: the only thread allowed to touch the SSL object */
+     int in_loop; /* immutable: handled by the epoll loop, not a thread */
+     struct sp_v1_loop *loop;
+     struct sp_session *loop_prev;
+@@ -234,6 +235,24 @@ static int session_out_append_locked(struct sp_session *s, const char *a,
+     return 0;
+ }
+ 
++/* A peer that stops reading: bounded memory, disconnect, never silent. */
++static void session_output_overflow(struct sp_session *s)
++{
++    static _Atomic long long last_warn;
++    long long now = (long long)time(NULL);
++    long long prev = atomic_load_explicit(&last_warn, memory_order_relaxed);
++
++    atomic_fetch_add_explicit(&s->pool->slow_peer_drops, 1,
++                              memory_order_relaxed);
++    if (now != prev &&
++        atomic_compare_exchange_strong(&last_warn, &prev, now)) {
++        SP_LOGW(s->pool->log,
++                "slow peer ip=%s: output cap %d KiB exceeded, disconnecting",
++                s->ip, SP_SESSION_OUT_MAX / 1024);
++    }
++    atomic_store(&s->closing, 1);
++}
++
+ /* Non-blocking write path for loop sessions: queue and try to send now when
+  * running in the loop thread, otherwise let the loop flush on wakeup. */
+ static int session_loop_write(struct sp_session *s, const char *a, size_t alen,
+@@ -245,19 +264,7 @@ static int session_loop_write(struct sp_session *s, const char *a, size_t alen,
+     rc = session_out_append_locked(s, a, alen, b, blen);
+     pthread_mutex_unlock(&s->write_lock);
+     if (rc != 0) {
+-        static _Atomic long long last_warn;
+-        long long now = (long long)time(NULL);
+-        long long prev = atomic_load_explicit(&last_warn, memory_order_relaxed);
+-
+-        atomic_fetch_add_explicit(&s->pool->slow_peer_drops, 1,
+-                                  memory_order_relaxed);
+-        if (now != prev &&
+-            atomic_compare_exchange_strong(&last_warn, &prev, now)) {
+-            SP_LOGW(s->pool->log,
+-                    "slow peer ip=%s: output cap %d KiB exceeded, disconnecting",
+-                    s->ip, SP_SESSION_OUT_MAX / 1024);
+-        }
+-        atomic_store(&s->closing, 1);
++        session_output_overflow(s);
+         return -1;
+     }
+     if (pthread_equal(pthread_self(), s->loop->tid)) {
+@@ -268,6 +275,33 @@ static int session_loop_write(struct sp_session *s, const char *a, size_t alen,
+     return 0;
+ }
+ 
++/* TLS output is written only by the session thread (OpenSSL SSL objects are
++ * not thread safe). Other threads queue into the same bounded buffer the
++ * epoll path uses; the owner flushes it at the top of its loop. */
++static void session_flush_tls(struct sp_session *s)
++{
++    pthread_mutex_lock(&s->write_lock);
++    while (s->out_len > s->out_off && !atomic_load(&s->closing)) {
++        ssize_t n = sp_tls_write(s->tls_session, s->out + s->out_off,
++                                 s->out_len - s->out_off);
++
++        if (n > 0) {
++            s->out_off += (size_t)n;
++            continue;
++        }
++        if (n == -2) {
++            break; /* would block: retried on the next loop iteration */
++        }
++        atomic_store(&s->closing, 1);
++        break;
++    }
++    if (s->out_off == s->out_len) {
++        s->out_off = 0;
++        s->out_len = 0;
++    }
++    pthread_mutex_unlock(&s->write_lock);
++}
++
+ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
+                              const char *b, size_t blen)
+ {
+@@ -282,36 +316,23 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
+     if (s->in_loop) {
+         return session_loop_write(s, a, alen, b, blen);
+     }
+-    pthread_mutex_lock(&s->write_lock);
+     if (s->tls) {
+-        const char *parts[2] = {a, b};
+-        size_t lens[2] = {alen, blen};
+-
+-        for (int p = 0; p < 2; p++) {
+-            size_t done = 0;
+-            while (done < lens[p]) {
+-                ssize_t n = sp_tls_write(s->tls_session, parts[p] + done,
+-                                         lens[p] - done);
+-                if (n == -2) {
+-                    struct pollfd pfd = {.fd = s->fd, .events = POLLOUT};
+-                    if (poll(&pfd, 1, 5000) <= 0 ||
+-                        time(NULL) - last_progress > stall_limit) {
+-                        atomic_store(&s->closing, 1);
+-                        pthread_mutex_unlock(&s->write_lock);
+-                        return -1;
+-                    }
+-                    continue;
+-                }
+-                if (n <= 0) {
+-                    atomic_store(&s->closing, 1);
+-                    pthread_mutex_unlock(&s->write_lock);
+-                    return -1;
+-                }
+-                done += (size_t)n;
+-                last_progress = time(NULL);
+-            }
++        int rc;
++
++        pthread_mutex_lock(&s->write_lock);
++        rc = session_out_append_locked(s, a, alen, b, blen);
++        pthread_mutex_unlock(&s->write_lock);
++        if (rc != 0) {
++            session_output_overflow(s);
++            return -1;
+         }
+-    } else {
++        if (pthread_equal(pthread_self(), s->owner)) {
++            session_flush_tls(s);
++        }
++        return 0;
++    }
++    pthread_mutex_lock(&s->write_lock);
++    {
+         struct iovec iov[2] = {
+             {.iov_base = (void *)a, .iov_len = alen},
+             {.iov_base = (void *)b, .iov_len = blen},
+@@ -1795,6 +1816,7 @@ static void *session_thread(void *arg)
+     char err[256];
+     int tls_ok = !s->tls;
+ 
++    s->owner = pthread_self();
+     session_mark_activity(s);
+     if (s->tls) {
+         void *tls_session = NULL;
+@@ -1816,7 +1838,13 @@ static void *session_thread(void *arg)
+         struct pollfd pfd = {.fd = s->fd, .events = POLLIN};
+         ssize_t n;
+ 
+-        if (poll(&pfd, 1, 5000) < 0 && errno != EINTR) {
++        /* Flush output queued by other threads (job broadcaster) and poll with
++         * a short timeout so a queued mining.notify is not delayed: without a
++         * per-session wakeup fd the 250 ms tick is the latency bound. */
++        if (s->tls) {
++            session_flush_tls(s);
++        }
++        if (poll(&pfd, 1, s->tls ? 250 : 5000) < 0 && errno != EINTR) {
+             break;
+         }
+         if (atomic_load(&s->closing) ||
+@@ -1836,32 +1864,40 @@ static void *session_thread(void *arg)
+                 break;
+             }
+         }
+-        if ((pfd.revents & POLLIN) == 0) {
++        if ((pfd.revents & POLLIN) == 0 &&
++            !(s->tls && s->tls_session != NULL &&
++              sp_tls_pending(s->tls_session) > 0)) {
+             continue;
+         }
+-        if (s->tls) {
+-            n = sp_tls_read(s->tls_session, buf, sizeof(buf), err, sizeof(err));
+-        } else {
+-            n = recv(s->fd, buf, sizeof(buf), 0);
+-        }
+-        if (n > 0) {
+-            session_mark_activity(s);
+-            session_feed(s, buf, (size_t)n);
+-            continue;
+-        }
+-        if (n == 0) {
++        for (;;) {
++            if (s->tls) {
++                n = sp_tls_read(s->tls_session, buf, sizeof(buf), err, sizeof(err));
++            } else {
++                n = recv(s->fd, buf, sizeof(buf), 0);
++            }
++            if (n > 0) {
++                session_mark_activity(s);
++                session_feed(s, buf, (size_t)n);
++                /* SSL_read may leave decrypted bytes buffered while the socket
++                 * has no new edge: keep reading them before polling again. */
++                if (s->tls && sp_tls_pending(s->tls_session) > 0 &&
++                    !atomic_load(&s->closing)) {
++                    continue;
++                }
++                break;
++            }
++            if (n == -2) {
++                break; /* TLS would block; poll again */
++            }
++            if (!s->tls && errno == EINTR) {
++                continue;
++            }
++            if (!s->tls && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++                break;
++            }
++            atomic_store(&s->closing, 1);
+             break;
+         }
+-        if (n == -2) {
+-            continue; /* TLS would block; poll again */
+-        }
+-        if (!s->tls && errno == EINTR) {
+-            continue;
+-        }
+-        if (!s->tls && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+-            continue;
+-        }
+-        break;
+     }
+ 
+     session_unlink_and_release(pool, s);
+diff --git a/src/tls.c b/src/tls.c
+index e009e9a..651b18c 100644
+--- a/src/tls.c
++++ b/src/tls.c
+@@ -204,3 +204,10 @@ void sp_tls_session_close(void *session)
+     SSL_shutdown(ssl);
+     SSL_free(ssl);
+ }
++
++int sp_tls_pending(void *session)
++{
++    SSL *ssl = session;
++
++    return ssl != NULL ? SSL_pending(ssl) : 0;
++}
+diff --git a/src/tls.h b/src/tls.h
+index 757fce1..bf54430 100644
+--- a/src/tls.h
++++ b/src/tls.h
+@@ -18,6 +18,8 @@ int sp_tls_accept(struct sp_tls_ctx *ctx, int fd, void **session_out, char *err,
+                   size_t errcap);
+ ssize_t sp_tls_read(void *session, void *buf, size_t len, char *err, size_t errcap);
+ ssize_t sp_tls_write(void *session, const void *buf, size_t len);
++/* Decrypted bytes already buffered inside the SSL object (SSL_pending). */
++int sp_tls_pending(void *session);
+ void sp_tls_session_close(void *session);
+ 
+ #endif /* SP_TLS_H */
+diff --git a/tests/tls_pending_test.py b/tests/tls_pending_test.py
+new file mode 100644
+index 0000000..361b7e3
+--- /dev/null
++++ b/tests/tls_pending_test.py
+@@ -0,0 +1,127 @@
++#!/usr/bin/env python3
++"""Regression: one TLS record larger than the pool's 4 KiB read buffer.
++
++OpenSSL's SSL_read() returns at most the caller's buffer size and keeps the
++rest of the decrypted record buffered inside the SSL object. If the session
++loop only reads after a new socket edge (epoll/poll), the buffered bytes are
++never processed: the second request in the same record gets no response
++until the slowloris deadline closes the connection.
++
++The client sends mining.subscribe (with a 5 KB user agent) followed by
++mining.authorize in a single write (one TLS record > 4096 bytes) and waits
++for the authorize response.
++
++usage: tls_pending_test.py <path-to-spiral-pool>
++"""
++import json
++import os
++import socket
++import ssl
++import subprocess
++import sys
++import tempfile
++import time
++
++CB1 = ("0100000001000000000000000000000000000000000000000000000000000000"
++       "0000000000ffffffff1c03ccbbaa0a53706972616c506f6f6c0c")
++CB2 = ("ffffffff01e8030000000000001976a91400000000000000000000000000000000"
++       "000000000088ac00000000")
++CONFIG = """\
++version: 1
++global:
++  log_level: warn
++  api_enabled: false
++database:
++  enabled: false
++coins:
++  - symbol: XEC
++    pool_id: xec_tlspending
++    enabled: true
++    stratum:
++      port_tls: {tls_port}
++      tls:
++        cert_file: {cert}
++        key_file: {key}
++      extranonce2_size: 8
++      difficulty:
++        initial: 0.000000001
++      connection:
++        maxConnections: 64
++        maxConnectionsPerIP: 64
++      job_rebroadcast: 60s
++    test_template:
++      job_id: job-tlspending
++      prevhash: "0000000000000000000000000000000000000000000000000000000000000001"
++      coinb1: "{cb1}"
++      coinb2: "{cb2}"
++      version: "20000000"
++      nbits: "207fffff"
++      ntime: "65b00000"
++"""
++
++
++def free_port():
++    s = socket.socket()
++    s.bind(("127.0.0.1", 0))
++    p = s.getsockname()[1]
++    s.close()
++    return p
++
++
++def main():
++    if len(sys.argv) != 2:
++        print("usage: tls_pending_test.py <path-to-spiral-pool>", file=sys.stderr)
++        return 2
++    server = os.path.abspath(sys.argv[1])
++    workdir = tempfile.mkdtemp(prefix="spiral-pool-c-tlspending-")
++    cert = os.path.join(workdir, "cert.pem")
++    key = os.path.join(workdir, "key.pem")
++    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
++                    "-keyout", key, "-out", cert, "-days", "1",
++                    "-subj", "/CN=localhost"], check=True,
++                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    port = free_port()
++    cfg = os.path.join(workdir, "pool.yaml")
++    with open(cfg, "w") as f:
++        f.write(CONFIG.format(tls_port=port, cert=cert, key=key, cb1=CB1, cb2=CB2))
++    proc = subprocess.Popen([server, "-config", cfg],
++                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    ok = False
++    try:
++        time.sleep(1.0)
++        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++        ctx.check_hostname = False
++        ctx.verify_mode = ssl.CERT_NONE
++        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
++        sock = ctx.wrap_socket(raw, server_hostname="localhost")
++        sock.settimeout(5)
++        req = (json.dumps({"id": 1, "method": "mining.subscribe",
++                           "params": ["u" * 5000]}) + "\n" +
++               json.dumps({"id": 2, "method": "mining.authorize",
++                           "params": ["w.1", "x"]}) + "\n")
++        sock.sendall(req.encode())
++        buf = b""
++        deadline = time.time() + 8.0
++        while time.time() < deadline and b'"id":2' not in buf:
++            try:
++                chunk = sock.recv(65536)
++            except socket.timeout:
++                break
++            if not chunk:
++                break
++            buf += chunk
++        ok = b'"id":2' in buf and b'"result":true' in buf.replace(b" ", b"")
++        print(("PASS" if ok else "FAIL") +
++              f": second request of a >4 KiB TLS record answered={ok}")
++    finally:
++        proc.terminate()
++        try:
++            proc.wait(timeout=10)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++            proc.wait()
++    return 0 if ok else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())

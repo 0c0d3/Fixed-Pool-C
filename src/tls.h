@@ -18,6 +18,8 @@ int sp_tls_accept(struct sp_tls_ctx *ctx, int fd, void **session_out, char *err,
                   size_t errcap);
 ssize_t sp_tls_read(void *session, void *buf, size_t len, char *err, size_t errcap);
 ssize_t sp_tls_write(void *session, const void *buf, size_t len);
+/* Decrypted bytes already buffered inside the SSL object (SSL_pending). */
+int sp_tls_pending(void *session);
 void sp_tls_session_close(void *session);
 
 #endif /* SP_TLS_H */
