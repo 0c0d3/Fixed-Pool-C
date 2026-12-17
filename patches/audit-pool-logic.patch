@@ -1,0 +1,688 @@
+diff --git a/Makefile b/Makefile
+index f4b9460..8b00e3b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -133,9 +133,12 @@ $(BUILD)/sv2_pubkey: tests/sv2_pubkey.c $(BUILD)/crypto.o $(BUILD)/sv2_noise.o
+ 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+ 
+ # Includes sv2_session.c to reach its static channel helpers, so it must not
+-# link sv2_session.o as well.
+-$(BUILD)/sv2_channel_test: tests/sv2_channel_test.c $(filter-out $(BUILD)/sv2_session.o,$(CORE_OBJS))
+-	$(CC) $(STD) $(WARN) -Wno-unused-function $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
++# link sv2_session.o as well. sv2_session.c is an explicit prerequisite: the
++# test #includes it, so a change there must rebuild the test binary, but it is
++# not linked as a separate object.
++SV2_CHANNEL_TEST_LINK := tests/sv2_channel_test.c $(filter-out $(BUILD)/sv2_session.o,$(CORE_OBJS))
++$(BUILD)/sv2_channel_test: $(SV2_CHANNEL_TEST_LINK) src/sv2_session.c
++	$(CC) $(STD) $(WARN) -Wno-unused-function $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $(SV2_CHANNEL_TEST_LINK) $(LIBS)
+ 
+ $(BUILD)/sv2_timeout_test: tests/sv2_timeout_test.c $(CORE_OBJS)
+ 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+@@ -148,6 +151,7 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
+ 	./$(BUILD)/sv2_timeout_test
+ 	./$(BUILD)/dbq_test
+ 	python3 tests/client_test.py ./$(BUILD)/spiral-pool
++	python3 tests/ban_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/multiport_test.py ./$(BUILD)/spiral-pool
+ 	python3 tests/tls_test.py ./$(BUILD)/spiral-pool
+@@ -172,6 +176,8 @@ test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-as
+ 		./$(SANBUILD)/dbq_test
+ 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+ 		python3 tests/client_test.py ./$(BUILD)/spiral-pool-asan
++	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
++		python3 tests/ban_test.py ./$(BUILD)/spiral-pool-asan
+ 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+ 		python3 tests/rpc_mock_test.py ./$(BUILD)/spiral-pool-asan
+ 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+diff --git a/src/api.c b/src/api.c
+index 9cd42ed..9fd9446 100644
+--- a/src/api.c
++++ b/src/api.c
+@@ -84,23 +84,11 @@ static void format_hashrate(double h, char *out, size_t cap)
+ 
+ static double pool_shares_per_second(struct sp_pool *pool, const struct sp_pool_stats *st)
+ {
+-    time_t now = time(NULL);
+     (void)pool;
+-    double elapsed = (double)(now - st->started);
+-
+-    if (elapsed < 1.0) {
+-        elapsed = 1.0;
+-    }
+-    return (double)(st->accepted + st->rejected) / elapsed;
+-}
+-
+-static double pool_hashrate_estimate(struct sp_pool *pool,
+-                                     const struct sp_pool_stats *st)
+-{
+-    double sps = pool_shares_per_second(pool, st);
+-    double diff = pool->coin->initial_difficulty > 0 ? pool->coin->initial_difficulty : 1.0;
+-
+-    return sps * diff * 4294967296.0;
++    /* Shares seen in the last minute / 60: the same rolling window the panel
++     * exposes as SPS1m. The lifetime average (accepted+rejected)/uptime is
++     * not a rate and never decays after the miners stop. */
++    return (double)st->n1 / 60.0;
+ }
+ 
+ static json_object *pool_stats_json(struct sp_pool *pool)
+@@ -111,7 +99,7 @@ static json_object *pool_stats_json(struct sp_pool *pool)
+     json_object *o;
+ 
+     sp_pool_stats_get(pool, &st);
+-    hashrate = pool_hashrate_estimate(pool, &st);
++    hashrate = sp_pool_hashrate_estimate(&st);
+     format_hashrate(hashrate, formatted, sizeof(formatted));
+ 
+     o = json_object_new_object();
+@@ -343,14 +331,12 @@ static json_object *panel_pool_json(struct sp_pool *pool)
+     double node_diff;
+     uint64_t node_blocks;
+     const char *subversion;
+-    int node_connections;
+ 
+     sp_pool_stats_get(pool, &st);
+     sp_pool_node_info(pool, &ni);
+     node_diff = ni.difficulty > 0 ? ni.difficulty : st.network_difficulty;
+     node_blocks = ni.blocks > 0 ? ni.blocks : st.height;
+     subversion = ni.subversion[0] != '\0' ? ni.subversion : SP_API_SOFTWARE_VERSION;
+-    node_connections = ni.connections > 0 ? ni.connections : (int)st.connections;
+     blocksfound = st.blocks_found;
+     nworkers = sp_pool_workers_get(pool, workers, 256);
+     blocks = blocks_array_json(pool);
+@@ -453,7 +439,7 @@ static json_object *panel_pool_json(struct sp_pool *pool)
+     json_object_object_add(o, "networkdiff", json_object_new_double(node_diff));
+     json_object_object_add(o, "version", json_new_string(subversion));
+     json_object_object_add(o, "connections",
+-                           json_object_new_int64((int64_t)node_connections));
++                           json_object_new_int64((int64_t)st.connections));
+     json_object_object_add(o, "workers", json_object_new_int64((int64_t)nworkers));
+     json_object_object_add(o, "users", json_object_new_int64((int64_t)nworkers));
+     json_object_object_add(o, "blocksfound",
+diff --git a/src/main.c b/src/main.c
+index 6a04340..f6a5435 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -216,22 +216,13 @@ static int run_server(const char *config_path, int check_only)
+                     for (size_t i = 0; i < pool_count; i++) {
+                         struct sp_pool_stats st;
+                         sp_pool_stats_get(&pools[i], &st);
+-                        double elapsed = (double)(now - st.started);
+-                        double sps;
+-                        double diff;
+-                        if (elapsed < 1.0) {
+-                            elapsed = 1.0;
+-                        }
+-                        sps = (double)(st.accepted + st.rejected) / elapsed;
+-                        /* Same estimate the HTTP API reports: shares/s times
+-                         * the share difficulty in hash units. best_difficulty
+-                         * is a share difficulty, not a hashrate. */
+-                        diff = pools[i].coin->initial_difficulty > 0
+-                                   ? pools[i].coin->initial_difficulty
+-                                   : 1.0;
++                        /* Same rolling-window estimates the HTTP API reports
++                         * (shares of the last minute and their assigned
++                         * difficulties); the lifetime average was wrong
++                         * whenever vardiff moved a session's difficulty. */
+                         (void)sp_db_record_poolstats(
+                             db, pools[i].coin->pool_id, (int)st.connections,
+-                            sps * diff * 4294967296.0, sps,
++                            sp_pool_hashrate_estimate(&st), (double)st.n1 / 60.0,
+                             st.network_difficulty, st.height);
+                     }
+                 }
+diff --git a/src/stratum.c b/src/stratum.c
+index f9a663d..f6f1d07 100644
+--- a/src/stratum.c
++++ b/src/stratum.c
+@@ -1047,11 +1047,17 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
+         } else {
+             sp_pool_stat_inc(s->pool, 4);
+         }
+-        s->invalid_count++;
+-        if (s->pool->coin->banning_enabled &&
+-            s->invalid_count >= s->pool->coin->invalid_shares_threshold) {
+-            pool_ban(s->pool, s->ip, s->pool->coin->ban_duration_s);
+-            atomic_store(&s->closing, 1);
++        /* A share for a job that is no longer current is in-flight work after
++         * a block/clean job, not abuse: counting it towards the IP ban locked
++         * honest miners out for banDuration on every few blocks (DGB: 15 s
++         * blocks). Only malformed shares keep feeding the ban counter. */
++        if (rc != 21) {
++            s->invalid_count++;
++            if (s->pool->coin->banning_enabled &&
++                s->invalid_count >= s->pool->coin->invalid_shares_threshold) {
++                pool_ban(s->pool, s->ip, s->pool->coin->ban_duration_s);
++                atomic_store(&s->closing, 1);
++            }
+         }
+         send_error(s, id, rc, r.reason);
+         return;
+@@ -2532,6 +2538,16 @@ void sp_pool_stats_get(struct sp_pool *pool, struct sp_pool_stats *out)
+     }
+ }
+ 
++double sp_pool_hashrate_estimate(const struct sp_pool_stats *st)
++{
++    if (st == NULL || !(st->d1 > 0)) {
++        return 0.0;
++    }
++    /* d1 is the sum of the difficulties of the shares of the last 60 s: each
++     * unit of difficulty is 2^32 expected hashes. */
++    return st->d1 * 4294967296.0 / 60.0;
++}
++
+ struct sp_worker_window {
+     char worker[SP_MAX_WORKER];
+     double best_share;
+diff --git a/src/stratum.h b/src/stratum.h
+index 5f70416..b63c63a 100644
+--- a/src/stratum.h
++++ b/src/stratum.h
+@@ -179,6 +179,12 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool);
+ void sp_pool_broadcast_job(struct sp_pool *pool, int clean);
+ 
+ void sp_pool_stats_get(struct sp_pool *pool, struct sp_pool_stats *out);
++/* Approximate pool hashrate (H/s) from the rolling share windows: the expected
++ * hashes of the shares seen in the last minute divided by that minute. Uses
++ * the difficulties actually assigned to the shares, so it stays correct while
++ * vardiff moves sessions between difficulties (a shares/s times one fixed
++ * difficulty estimate is wrong by the average/initial difficulty ratio). */
++double sp_pool_hashrate_estimate(const struct sp_pool_stats *st);
+ size_t sp_pool_workers_get(struct sp_pool *pool, struct sp_worker_stat *out, size_t cap);
+ size_t sp_pool_blocks_get(struct sp_pool *pool, struct sp_block_record *out, size_t cap);
+ 
+diff --git a/src/sv2_session.c b/src/sv2_session.c
+index 95556ae..565b726 100644
+--- a/src/sv2_session.c
++++ b/src/sv2_session.c
+@@ -731,7 +731,11 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
+             snprintf(identity, sizeof(identity), "%s.%s", ch->miner_address,
+                      ch->worker);
+         }
+-        sp_pool_note_share_sample(s->pool, identity, ch->difficulty,
++        /* Record the difficulty the share was validated against (the one the
++         * job was sent with), not the channel's current one: a vardiff
++         * retarget between job delivery and submission must not restate the
++         * work of in-flight shares (Go records share.Difficulty = job.difficulty). */
++        sp_pool_note_share_sample(s->pool, identity, share_diff,
+                                   r.actual_difficulty);
+     }
+     {
+@@ -745,7 +749,7 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
+     SP_LOGI(s->pool->log,
+             "sv2 share accepted coin=%s worker=%s height=%llu diff=%.9g actual=%.9g",
+             s->pool->coin->symbol, ch->worker, (unsigned long long)j.height,
+-            ch->difficulty, r.actual_difficulty);
++            share_diff, r.actual_difficulty);
+     {
+         char hash_hex[65];
+         struct sp_target t;
+@@ -753,7 +757,7 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
+         sp_hex_encode(t.be, SP_SHA256_LEN, hash_hex);
+         if (s->pool->db != NULL) {
+             sp_db_record_share(s->pool->db, s->pool->coin->pool_id,
+-                               s->pool->coin->symbol, j.height, ch->difficulty,
++                               s->pool->coin->symbol, j.height, share_diff,
+                                r.actual_difficulty, j.network_difficulty,
+                                ch->miner_address, ch->worker, s->vendor,
+                                "sv2", "stratum-v2", hash_hex);
+@@ -828,10 +832,11 @@ static int retarget_channel(struct sv2_session *s, struct sv2_channel *ch,
+     }
+     ch->difficulty = difficulty;
+     ch->target = target;
+-    sp_vardiff_init(&ch->vardiff, s->pool->coin->vardiff_enabled,
+-                    s->pool->coin->vardiff_min, s->pool->coin->vardiff_max,
+-                    s->pool->coin->vardiff_target_time,
+-                    s->pool->coin->vardiff_retarget_time, difficulty);
++    /* A retarget is not a new session: keep the EMA and share history. A full
++     * sp_vardiff_init() here re-armed the 4-share/target-time warm-up after
++     * every change, so SV2 converged much slower than V1 (which never
++     * resets) and than the Go reference. */
++    sp_vardiff_set_difficulty(&ch->vardiff, difficulty);
+     target_be_to_u256_le(&target, u256);
+     {
+         struct sp_sv2_set_target st = {.channel_id = ch->id};
+diff --git a/tests/ban_test.py b/tests/ban_test.py
+new file mode 100644
+index 0000000..def6aec
+--- /dev/null
++++ b/tests/ban_test.py
+@@ -0,0 +1,182 @@
++#!/usr/bin/env python3
++"""Ban-threshold regression test.
++
++Two stale-share rejects (a share for a job that is no longer current, which is
++unavoidable in-flight work after every clean job) used to count towards
++banning.invalidSharesThreshold and banned the miner's IP. This starts a pool
++with banning enabled and threshold 2 and checks:
++
++  - two rc=21 (Job not found) rejects do not ban: the session still answers;
++  - two malformed JSON lines do ban: the session closes and the IP is refused.
++"""
++
++import os
++import socket
++import subprocess
++import sys
++import tempfile
++import time
++
++PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, os.path.join(PROJ, "tests"))
++import client_test as ct  # noqa: E402
++
++CONFIG = """\
++version: 1
++global:
++  log_level: debug
++  log_format: text
++  api_enabled: false
++database:
++  enabled: false
++coins:
++  - symbol: XEC
++    pool_id: xec_ban
++    enabled: true
++    address: ""
++    coinbase_text: "Spiral Pool"
++    stratum:
++      port: {port}
++      extranonce2_size: 8
++      difficulty:
++        initial: 0.000000001
++      connection:
++        maxConnections: 128
++        timeout: 60s
++      banning:
++        enabled: true
++        banDuration: 600s
++        invalidSharesThreshold: 2
++    test_template:
++      job_id: job-0001
++      prevhash: "{prevhash}"
++      coinb1: "{cb1}"
++      coinb2: "{cb2}"
++      merkle:
++        - "{branch}"
++      version: "20000000"
++      nbits: "207fffff"
++      ntime: "65b00000"
++"""
++
++failures = 0
++
++
++def check(cond, what):
++    global failures
++    if cond:
++        print(f"PASS {what}")
++    else:
++        print(f"FAIL {what}")
++        failures += 1
++
++
++def free_port():
++    s = socket.socket()
++    s.bind(("127.0.0.1", 0))
++    p = s.getsockname()[1]
++    s.close()
++    return p
++
++
++def main():
++    if len(sys.argv) != 2:
++        print("usage: ban_test.py <path-to-spiral-pool>", file=sys.stderr)
++        return 2
++    server = os.path.abspath(sys.argv[1])
++    workdir = tempfile.mkdtemp(prefix="spiral-ban-test-")
++    cfg_path = os.path.join(workdir, "pool.yaml")
++    log_path = os.path.join(workdir, "pool.log")
++    port = free_port()
++    with open(cfg_path, "w") as f:
++        f.write(CONFIG.format(port=port, prevhash=ct.PREVHASH, cb1=ct.CB1,
++                              cb2=ct.CB2, branch=ct.BRANCH))
++    logf = open(log_path, "wb")
++    proc = subprocess.Popen([server, "-config", cfg_path], stdout=logf, stderr=logf)
++    try:
++        deadline = time.time() + 10
++        while time.time() < deadline:
++            try:
++                probe = socket.create_connection(("127.0.0.1", port), timeout=0.5)
++                probe.close()
++                break
++            except OSError:
++                if proc.poll() is not None:
++                    raise RuntimeError("server exited early")
++                time.sleep(0.1)
++        else:
++            raise RuntimeError("server did not listen")
++
++        c = ct.Client("127.0.0.1", port)
++        c.send({"id": 1, "method": "mining.subscribe", "params": ["ban-test"]})
++        c.read_until(lambda m: m.get("id") == 1)
++        c.read_until(lambda m: m.get("method") == "mining.set_difficulty")
++        c.read_until(lambda m: m.get("method") == "mining.notify")
++        c.send({"id": 2, "method": "mining.authorize", "params": ["ban.rig", "x"]})
++        c.read_until(lambda m: m.get("id") == 2)
++
++        # Two stale shares (unknown job id -> rc 21): must not count as abuse.
++        for i in range(2):
++            rid = 10 + i
++            c.send({"id": rid, "method": "mining.submit",
++                    "params": ["ban.rig", "deadbeef", ct.EN2, "65b00000",
++                               "00000000"]})
++            res = c.read_until(lambda m, r=rid: m.get("id") == r)
++            check(res.get("error") is not None and res["error"][0] == 21,
++                  f"stale share {i} rejected with 21")
++
++        # The session must still be alive and served.
++        c.send({"id": 20, "method": "mining.ping", "params": []})
++        alive = False
++        try:
++            pong = c.read_until(lambda m: m.get("id") == 20, timeout=5)
++            alive = pong.get("result") == "pong"
++        except Exception as e:  # noqa: BLE001 - connection closed or timeout
++            print(f"  (ping failed: {e})")
++        check(alive, "session still served after two stale rejects (no ban)")
++
++        if not alive:
++            check(False, "malformed lines trip the ban and close the session (skipped)")
++            check(False, "banned IP is refused on reconnect (skipped)")
++        else:
++            # Two malformed lines do cross the threshold: banned and closed.
++            try:
++                c.send_raw(b"not json\n")
++                c.send_raw(b"also not json\n")
++            except OSError:
++                pass
++            closed = False
++            try:
++                end = time.time() + 5
++                while time.time() < end:
++                    c.read_line()
++            except (EOFError, OSError):
++                closed = True
++            except Exception:  # noqa: BLE001 - timeout means not closed
++                closed = False
++            check(closed, "malformed lines trip the ban and close the session")
++
++            refused = False
++            try:
++                s2 = socket.create_connection(("127.0.0.1", port), timeout=2)
++                s2.settimeout(3)
++                refused = s2.recv(1) == b""
++                s2.close()
++            except OSError:
++                refused = True
++            check(refused, "banned IP is refused on reconnect")
++    finally:
++        proc.terminate()
++        try:
++            proc.wait(timeout=10)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++            proc.wait()
++        logf.close()
++
++    print(f"\nban test: {failures} failure(s), log: {log_path}")
++    return 1 if failures else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/rpc_mock_test.py b/tests/rpc_mock_test.py
+index 99c1836..e21da62 100755
+--- a/tests/rpc_mock_test.py
++++ b/tests/rpc_mock_test.py
+@@ -509,7 +509,10 @@ def main():
+                     clean_after += 1
+         c.sock.settimeout(10)
+         check(clean_after == 0, "periodic rebroadcast does not send clean_jobs")
+-        check(notify_count <= 3,
++        # The read above blocks until the next notify, so the window can overrun
++        # by one notify: with a 2 s cadence at most 3 fit in 5 s plus the one
++        # blocked on. A per-second poll (the bug this guards) yields 5+.
++        check(notify_count <= 4,
+               f"rebroadcast keeps the job_rebroadcast cadence (notifies in 5s: {notify_count})")
+ 
+         # ---- eCash: mandatory MinerFund / StakingRewards coinbase outputs ----
+@@ -579,6 +582,10 @@ def main():
+               "panel node.subversion from node RPC")
+         check(panel["node"]["connections"] == 7,
+               "panel node.connections from node RPC")
++        check(panel["pool"]["connections"] != 7,
++              "panel pool.connections is the pool's, not the node's peer count")
++        check(panel["pool"]["connections"] >= 1,
++              "panel pool.connections counts the live miner sessions")
+         check(panel["node"]["blocks"] == HEIGHT, "panel node.blocks from node RPC")
+         check(panel["networkhashps"] == 123456.0,
+               "panel root networkhashps mirrors the node")
+diff --git a/tests/sv2_channel_test.c b/tests/sv2_channel_test.c
+index bb581de..0ee3dcc 100644
+--- a/tests/sv2_channel_test.c
++++ b/tests/sv2_channel_test.c
+@@ -11,11 +11,25 @@
+  */
+ #include "stratum.h"
+ 
++#include <math.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "../src/sv2_session.c"
+ 
++static void put_u32le(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)v;
++    p[1] = (uint8_t)(v >> 8);
++    p[2] = (uint8_t)(v >> 16);
++    p[3] = (uint8_t)(v >> 24);
++}
++
++/* Outbound message buffer: the protocol handlers encode responses here even
++ * when the send itself fails (fd -1 in this test). */
++static uint8_t g_outbuf[SP_SV2_SESSION_MAX_MSG];
++
+ int main(void)
+ {
+     struct sp_pool pool;
+@@ -34,6 +48,7 @@ int main(void)
+     }
+     pool.log = &log;
+     s.pool = &pool;
++    s.outbuf = g_outbuf;
+ 
+     a = alloc_channel(&s);
+     b = alloc_channel(&s);
+@@ -98,6 +113,142 @@ int main(void)
+         pool.coin = NULL;
+     }
+ 
++    /* A retarget is not a new session: the vardiff EMA and share history must
++     * survive it (a full re-init re-armed the warm-up after every change and
++     * made SV2 converge much slower than V1 and the Go reference). */
++    {
++        struct sp_coin coin;
++
++        memset(&coin, 0, sizeof(coin));
++        pool.coin = &coin;
++        s.noise.fd = -1; /* sends fail after the state was updated */
++        b->has_max_target = 0;
++        b->vardiff.share_count = 7;
++        b->vardiff.have_interval = 1;
++        b->vardiff.ema_interval = 12.5;
++        b->vardiff.last_diff = 5.0;
++        (void)retarget_channel(&s, b, 2.0);
++        if (b->vardiff.share_count != 7 || !b->vardiff.have_interval ||
++            b->vardiff.ema_interval != 12.5 || b->vardiff.last_diff != 2.0) {
++            fprintf(stderr,
++                    "FAIL: retarget reset the vardiff history "
++                    "(count=%d interval=%.3f last=%.3f)\n",
++                    b->vardiff.share_count, b->vardiff.ema_interval,
++                    b->vardiff.last_diff);
++            failures++;
++        }
++        s.noise.fd = 0;
++        pool.coin = NULL;
++    }
++
++    /* An accepted SV2 share is recorded at the difficulty its job was sent
++     * with, not at the channel's current (retargeted) difficulty. */
++    {
++        struct sp_config *cfg = calloc(1, sizeof(*cfg));
++        struct sp_job job;
++        struct sv2_channel *ch;
++        struct sp_target easy;
++        struct sp_share_result r;
++        char ntime_hex[9];
++        char nonce_hex[9];
++        char en2_hex[17];
++        uint8_t en2[8];
++        uint8_t payload[24];
++        uint32_t nonce = 0;
++        int found = 0;
++
++        if (cfg == NULL) {
++            fprintf(stderr, "FAIL: out of memory\n");
++            sp_logger_destroy(&log);
++            return 1;
++        }
++        sp_config_test_defaults(cfg);
++        cfg->coins[0].initial_difficulty = 1e-9;
++        cfg->coins[0].vardiff_enabled = 0;
++        pthread_mutex_init(&pool.stats_lock, NULL);
++        pthread_mutex_init(&pool.dups_lock, NULL);
++        sp_dup_init(&pool.dups);
++        pool.coin = &cfg->coins[0];
++        if (sp_job_manager_init(&pool.job, &cfg->coins[0], &log) != 0 ||
++            sp_job_manager_load_static(&pool.job) != 0 ||
++            sp_job_manager_snapshot(&pool.job, &job) != 0) {
++            fprintf(stderr, "FAIL: could not set up the static job\n");
++            failures++;
++        } else {
++            ch = alloc_channel(&s);
++            if (ch == NULL) {
++                fprintf(stderr, "FAIL: could not allocate a channel\n");
++                failures++;
++            } else {
++                ch->extended = 0;
++                ch->prefix_len = 12;
++                for (size_t i = 0; i < ch->prefix_len; i++) {
++                    ch->prefix[i] = (uint8_t)(0x10 + i);
++                }
++                sp_share_cache_init(&ch->share_cache);
++                /* What a vardiff retarget would have left behind: the share
++                 * below was mined for the older job difficulty. */
++                ch->difficulty = 123456.0;
++                ch->jobs[0].used = 1;
++                ch->jobs[0].sv2_id = 1;
++                snprintf(ch->jobs[0].pool_job_id, sizeof(ch->jobs[0].pool_job_id),
++                         "%s", job.id);
++                ch->jobs[0].difficulty = 1e-9;
++                ch->jobs[0].version_rolling = 0;
++                ch->jobs[0].version_mask = 0;
++                memcpy(en2, ch->prefix + SP_SV2_EN1_SIZE, sizeof(en2));
++                sp_hex_encode(en2, sizeof(en2), en2_hex);
++                snprintf(ntime_hex, sizeof(ntime_hex), "%08x", job.ntime);
++                if (sp_difficulty_to_target(1e-9, &easy) != 0) {
++                    fprintf(stderr, "FAIL: difficulty_to_target\n");
++                    failures++;
++                }
++                for (nonce = 0; nonce < 1000000; nonce++) {
++                    snprintf(nonce_hex, sizeof(nonce_hex), "%08x", nonce);
++                    if (sp_share_validate(&job, &easy, ch->prefix,
++                                          SP_SV2_EN1_SIZE, job.id, en2_hex,
++                                          ntime_hex, nonce_hex, NULL, sizeof(en2),
++                                          0, 0, &r) == 0) {
++                        found = 1;
++                        break;
++                    }
++                }
++                if (!found) {
++                    fprintf(stderr, "FAIL: no valid nonce found\n");
++                    failures++;
++                } else {
++                    put_u32le(payload, ch->id);
++                    put_u32le(payload + 4, 1); /* sequence */
++                    put_u32le(payload + 8, 1); /* job id */
++                    put_u32le(payload + 12, nonce);
++                    put_u32le(payload + 16, job.ntime);
++                    put_u32le(payload + 20, job.version);
++                    handle_submit(&s, 0, payload, sizeof(payload));
++                    if (ch->accepted != 1) {
++                        fprintf(stderr, "FAIL: share was not accepted (%llu)\n",
++                                (unsigned long long)ch->accepted);
++                        failures++;
++                    }
++                    if (pool.share_sample_count != 1 ||
++                        pool.share_samples[0].difficulty != 1e-9) {
++                        fprintf(stderr,
++                                "FAIL: share recorded with difficulty %.9g "
++                                "instead of the job difficulty 1e-9\n",
++                                pool.share_sample_count > 0
++                                    ? pool.share_samples[0].difficulty
++                                    : 0.0);
++                        failures++;
++                    }
++                }
++            }
++        }
++        sp_job_manager_destroy(&pool.job);
++        pthread_mutex_destroy(&pool.stats_lock);
++        pthread_mutex_destroy(&pool.dups_lock);
++        pool.coin = NULL;
++        free(cfg);
++    }
++
+     sp_logger_destroy(&log);
+     if (failures == 0) {
+         printf("OK sv2 channel table\n");
+diff --git a/tests/unit.c b/tests/unit.c
+index 71fcfbb..9f75c0e 100644
+--- a/tests/unit.c
++++ b/tests/unit.c
+@@ -10,6 +10,7 @@
+ #include "job.h"
+ #include "log.h"
+ #include "share.h"
++#include "stratum.h"
+ #include "sv2.h"
+ #include "sv2_noise.h"
+ #include "vardiff.h"
+@@ -351,6 +352,25 @@ static void test_vardiff(void)
+     CHECK(r.changed == 0);
+ }
+ 
++/* Pool hashrate comes from the rolling share windows with the difficulties
++ * actually assigned to each share; a shares/s times initial-difficulty
++ * estimate is wrong by average/initial difficulty as soon as vardiff acts. */
++static void test_hashrate_estimate(void)
++{
++    struct sp_pool_stats st;
++
++    memset(&st, 0, sizeof(st));
++    CHECK(sp_pool_hashrate_estimate(NULL) == 0.0);
++    CHECK(sp_pool_hashrate_estimate(&st) == 0.0);
++    /* 10 shares of difficulty 60 in the last minute: 600 * 2^32 hashes in
++     * 60 s. The value must not depend on the coin's initial difficulty. */
++    st.n1 = 10;
++    st.d1 = 600.0;
++    CHECK(sp_pool_hashrate_estimate(&st) == 600.0 * 4294967296.0 / 60.0);
++    st.d1 = 0.5; /* fractional-difficulty miner */
++    CHECK(sp_pool_hashrate_estimate(&st) == 0.5 * 4294967296.0 / 60.0);
++}
++
+ static void test_coinbase_witness(void)
+ {
+     static const char *legacy_hex =
+@@ -1084,6 +1104,7 @@ int main(void)
+     test_address_scripts();
+     test_coinbase_witness();
+     test_vardiff();
++    test_hashrate_estimate();
+     test_ellswift();
+     test_authority_token();
+     test_sv2_encoding();
