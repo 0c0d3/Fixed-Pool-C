@@ -52,10 +52,16 @@ sudo bash deploy/production.sh rollback /var/backups/spiral-pool-c-production/20
    atomically).
 6. **ZMQ** through `enable-zmq.sh --no-restart` (node `zmqpubhashblock` + pool
    per-node `zmq` block, validated).
-7. **Restart** the node only when its config changed, then the pool.
+7. **Restart** the node only when its config changed, then wait for node RPC
+   (`digibyte-cli -conf=<node conf> getblockchaininfo`) to answer - after a
+   restart the daemon can spend minutes verifying the chain (DigiDollar supply
+   check, block index) and the pool's `/health` is correctly `rpc_down` during
+   that window. Warmup is waited out (default 15 min, `--node-rpc-timeout`),
+   not treated as failure. Only then the pool is restarted.
 8. **Verify**: both units active, pool startup in the journal, ZMQ
-   subscription line, API `/health` (when enabled), and the stratum coinbase
-   tag probe.
+   subscription line, API `/health` retried for a bounded window (default
+   3 min, `--api-timeout`; 503 during warmup is retried with progress
+   messages), and the stratum coinbase tag probe.
 
 If everything is already current (same binary, configs and DB columns), the
 script reports `already up to date` and restarts nothing. `--force-restart`
@@ -103,7 +109,11 @@ backup path printed by the script and the `rollback` command are the recovery.
 --coinbase-text T    default "0c0d3 pool"
 --node-id ID         limit the ZMQ edit to one node
 --api-url URL        override the API check URL
---wait SECS          service/verification wait, default 90
+--node-cli PATH      node CLI for the warmup wait, default digibyte-cli
+--node-datadir PATH  passed to the node CLI when set
+--node-rpc-timeout S max node warmup wait after a restart, default 900
+--api-timeout SECS   max /health retry window, default 180
+--wait SECS          unit/startup wait, default 90
 --dry-run            print the plan; write and restart nothing
 --no-restart         install/edit/migrate only (tests)
 --no-probe           skip the stratum coinbase-tag probe
@@ -123,8 +133,11 @@ path, without root:
   units restarted, backup 0700/0600);
 - second apply is a no-op;
 - manual rollback restores configs and binary;
+- node warmup (RPC "loading" for several checks) is waited out and the pool is
+  only restarted afterwards; API 503s are retried;
 - a failure at each stage triggers the full rollback: DB, fee helper, ZMQ
-  helper, node restart, pool restart, unit not active, ZMQ verification, API;
+  helper, node restart, pool restart, unit not active, ZMQ verification, node
+  RPC timeout, API;
 - sentinel passwords never appear in any output.
 
 The real node/pool restarts and the production database can only be exercised

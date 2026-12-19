@@ -107,14 +107,35 @@ EOF
     cat > "$CASE/bin/curl" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$CURL_LOG"
-[ "${FAIL_CURL:-0}" = 1 ] && exit 22
+n=$(cat "$CURL_COUNTER" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$CURL_COUNTER"
+if [ "$n" -le "${CURL_FAIL_TIMES:-0}" ]; then
+    echo "curl: (22) 503 Service Unavailable" >&2
+    exit 22
+fi
+exit 0
+EOF
+    cat > "$CASE/bin/digibyte-cli" <<'EOF'
+#!/bin/sh
+n=$(cat "$NODE_COUNTER" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$NODE_COUNTER"
+if [ "$n" -lt "${NODE_READY_AFTER:-1}" ]; then
+    echo "error: Loading block index... DigiDollar supply verification" >&2
+    exit 1
+fi
+echo '{"chain":"main","blocks":1000}'
 exit 0
 EOF
     chmod +x "$CASE/bin/systemctl" "$CASE/bin/journalctl" "$CASE/bin/psql" \
-        "$CASE/bin/curl"
+        "$CASE/bin/curl" "$CASE/bin/digibyte-cli"
 
+    echo 0 > "$CASE/node.counter"
+    echo 0 > "$CASE/curl.counter"
     export SYSTEMCTL_LOG="$CASE/systemctl.log" JOURNAL_FILE="$CASE/journal.log"
     export PSQL_LOG="$CASE/psql.log" CURL_LOG="$CASE/curl.log"
+    export NODE_COUNTER="$CASE/node.counter" CURL_COUNTER="$CASE/curl.counter"
     export DB_MARKER="$CASE/db.marker" HEIGHT_FILE="$CASE/height"
     export ZMQ_ENDPOINT=tcp://127.0.0.1:28332
     export POOL_SERVICE=spiral-pool-c@dgb.service
@@ -265,10 +286,45 @@ unset POOL_RESTART_EMITS_SUB
 expect_rolled_back verifyfail
 pass "ZMQ verification failure rolls back"
 
+new_case nodewarmup
+export NODE_READY_AFTER=3
+if run_apply --node-rpc-timeout 60; then
+    pass "node warmup is waited out, not treated as failure"
+else
+    fail "node warmup aborted the apply"
+fi
+unset NODE_READY_AFTER
+grep -q "warming up" "$CASE/out.log" ||
+    fail "nodewarmup: no progress message while waiting"
+grep -q "node RPC is ready" "$CASE/out.log" ||
+    fail "nodewarmup: node readiness was not logged"
+NODE_LINE=$(grep -n "restart $NODE_SERVICE" "$CASE/systemctl.log" | head -1 | cut -d: -f1)
+POOL_LINE=$(grep -n "restart $POOL_SERVICE" "$CASE/systemctl.log" | head -1 | cut -d: -f1)
+[ -n "$NODE_LINE" ] && [ -n "$POOL_LINE" ] && [ "$NODE_LINE" -lt "$POOL_LINE" ] ||
+    fail "nodewarmup: pool was restarted before the node was ready"
+
+new_case apiwarmup
+export CURL_FAIL_TIMES=2
+if run_apply --api-timeout 30; then
+    pass "API warmup is retried, not treated as failure"
+else
+    fail "API warmup aborted the apply"
+fi
+unset CURL_FAIL_TIMES
+grep -q "not ready yet" "$CASE/out.log" ||
+    fail "apiwarmup: no progress message while waiting"
+
+new_case nodetimeout
+export NODE_READY_AFTER=999
+if run_apply --node-rpc-timeout 3; then fail "node warmup timeout did not fail"; fi
+unset NODE_READY_AFTER
+expect_rolled_back nodetimeout
+pass "node RPC timeout rolls back"
+
 new_case apifail
-export FAIL_CURL=1
-if run_apply; then fail "API failure did not fail"; fi
-unset FAIL_CURL
+export CURL_FAIL_TIMES=999
+if run_apply --api-timeout 3; then fail "API failure did not fail"; fi
+unset CURL_FAIL_TIMES
 expect_rolled_back apifail
 pass "API verification failure rolls back"
 

@@ -34,7 +34,11 @@
 #   --api-url URL        override the API check URL
 #   --psql PATH          default psql
 #   --curl PATH          default curl
-#   --wait SECS          service/verification wait, default 90
+#   --node-cli PATH      default digibyte-cli (used to wait for node RPC)
+#   --node-datadir PATH  passed to the node CLI when set
+#   --node-rpc-timeout S max node warmup wait after a restart, default 900
+#   --api-timeout SECS   max /health retry window, default 180
+#   --wait SECS          unit/startup wait, default 90
 #   --dry-run            print the plan; write and restart nothing
 #   --no-restart         install/edit/migrate only (used by tests)
 #   --no-probe           skip the stratum coinbase-tag probe
@@ -60,6 +64,10 @@ NODE_ID=
 API_URL=
 PSQL=psql
 CURL=curl
+NODE_CLI=digibyte-cli
+NODE_DATADIR=
+NODE_RPC_TIMEOUT=900
+API_TIMEOUT=180
 WAIT=90
 DRY_RUN=0
 NO_RESTART=0
@@ -96,6 +104,10 @@ while [ $# -gt 0 ]; do
         --api-url) API_URL=${2:?}; shift ;;
         --psql) PSQL=${2:?}; shift ;;
         --curl) CURL=${2:?}; shift ;;
+        --node-cli) NODE_CLI=${2:?}; shift ;;
+        --node-datadir) NODE_DATADIR=${2:?}; shift ;;
+        --node-rpc-timeout) NODE_RPC_TIMEOUT=${2:?}; shift ;;
+        --api-timeout) API_TIMEOUT=${2:?}; shift ;;
         --wait) WAIT=${2:?}; shift ;;
         --dry-run) DRY_RUN=1 ;;
         --no-restart) NO_RESTART=1 ;;
@@ -173,6 +185,59 @@ wait_log() {
     return 1
 }
 
+node_rpc_ready() {
+    if [ -n "$NODE_DATADIR" ]; then
+        "$NODE_CLI" -datadir="$NODE_DATADIR" -conf="$NODE_CONF" getblockchaininfo
+    else
+        "$NODE_CLI" -conf="$NODE_CONF" getblockchaininfo
+    fi
+}
+
+# After a node restart the daemon can spend minutes verifying the chain
+# (DigiDollar supply check, block index). The pool's /health is rpc_down during
+# that window, so waiting is the correct behaviour, not a failure.
+wait_node_rpc() {
+    local deadline=$(( $(date +%s) + NODE_RPC_TIMEOUT ))
+    local last=0 now
+
+    log "apply: waiting up to ${NODE_RPC_TIMEOUT}s for node RPC (chain warmup is normal)"
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if node_rpc_ready >/dev/null 2>&1; then
+            log "apply: node RPC is ready"
+            return 0
+        fi
+        now=$(date +%s)
+        if [ "$now" -ge $((last + 15)) ]; then
+            log "apply: node RPC not ready yet (warming up), still waiting..."
+            last=$now
+        fi
+        sleep 2
+    done
+    return 1
+}
+
+# /health returns 503 while the pool cannot reach the node. Retry within a
+# bounded window and print progress, so a slow warmup is not mistaken for a
+# hung verification.
+wait_api() {
+    local deadline=$(( $(date +%s) + API_TIMEOUT ))
+    local last=0 now
+
+    log "verify: waiting up to ${API_TIMEOUT}s for $API_URL"
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if "$CURL" -fsS --max-time 5 "$API_URL" >/dev/null 2>&1; then
+            return 0
+        fi
+        now=$(date +%s)
+        if [ "$now" -ge $((last + 10)) ]; then
+            log "verify: $API_URL not ready yet (pool warming up), waiting..."
+            last=$now
+        fi
+        sleep 2
+    done
+    return 1
+}
+
 # Atomically install src at dst. Returns 0 when dst already has identical
 # content, 1 when it was replaced.
 install_atomic() {
@@ -232,6 +297,8 @@ rollback_restore() {
         if [ "$NODE_CHANGED" -eq 1 ]; then
             if systemctl restart "$NODE_SERVICE"; then
                 log "  restarted $NODE_SERVICE with the previous config"
+                wait_node_rpc ||
+                    log "  WARNING: node RPC not ready after rollback; check: systemctl status $NODE_SERVICE"
             else
                 log "  WARNING: could not restart $NODE_SERVICE; check: systemctl status $NODE_SERVICE"
             fi
@@ -288,6 +355,7 @@ do_rollback() {
         if [ "$node_diff" -eq 1 ]; then
             systemctl restart "$NODE_SERVICE"
             wait_unit_active "$NODE_SERVICE" || die "$NODE_SERVICE did not come back"
+            wait_node_rpc || die "node RPC not ready after rollback"
             log "  restarted $NODE_SERVICE"
         fi
         if [ "$pool_diff" -eq 1 ] || [ "$bin_diff" -eq 1 ] || [ "$node_diff" -eq 1 ]; then
@@ -327,6 +395,8 @@ do_apply() {
         if [ "$(systemctl show -p LoadState --value "$NODE_SERVICE" 2>/dev/null || true)" != "loaded" ]; then
             die "unit $NODE_SERVICE is not loaded"
         fi
+        command -v "$NODE_CLI" >/dev/null ||
+            die "node CLI $NODE_CLI not found (use --node-cli)"
     fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -335,7 +405,7 @@ do_apply() {
         log "  would install $BINARY -> $INSTALL_PATH"
         log "  would apply $MIGRATION if the spc_* columns are missing"
         log "  would set fee ${FEE_PERCENT}% for $COIN_UC and ZMQ endpoint $ENDPOINT"
-        log "  would restart $NODE_SERVICE (if changed) then $POOL_SERVICE and verify"
+        log "  would restart $NODE_SERVICE (if changed), wait for node RPC, then $POOL_SERVICE and verify"
         return 0
     fi
 
@@ -468,6 +538,8 @@ do_apply() {
             rollback_restore "$BK" "node restart failed"
         wait_unit_active "$NODE_SERVICE" ||
             rollback_restore "$BK" "node unit did not become active"
+        wait_node_rpc ||
+            rollback_restore "$BK" "node RPC not ready after ${NODE_RPC_TIMEOUT}s"
     else
         log "apply: node config unchanged, node not restarted"
     fi
@@ -493,15 +565,13 @@ do_apply() {
         log "verify: log_level=$level hides info lines, journal checks skipped"
     fi
     if [ -n "$API_URL" ]; then
-        "$CURL" -fsS --max-time 5 "$API_URL" >/dev/null ||
-            rollback_restore "$BK" "API did not respond at $API_URL"
+        wait_api || rollback_restore "$BK" "API did not respond at $API_URL"
         log "verify: API responded at $API_URL"
     elif [ "${SP_API_ENABLED:-0}" = "1" ] && [ -n "${SP_API_PORT:-}" ]; then
         local bind=${SP_API_BIND:-127.0.0.1}
         [ "$bind" != "0.0.0.0" ] || bind=127.0.0.1
         API_URL=http://$bind:$SP_API_PORT/health
-        "$CURL" -fsS --max-time 5 "$API_URL" >/dev/null ||
-            rollback_restore "$BK" "API did not respond at $API_URL"
+        wait_api || rollback_restore "$BK" "API did not respond at $API_URL"
         log "verify: API responded at $API_URL"
     else
         log "verify: API disabled, HTTP check skipped"
