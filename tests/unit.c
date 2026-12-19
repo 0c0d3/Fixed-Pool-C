@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <fcntl.h>
 #include <json-c/json.h>
 #include <math.h>
@@ -7,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <zmq.h>
@@ -1447,10 +1450,144 @@ static void test_zmq_sub(void)
     sp_logger_destroy(&log);
 }
 
+struct wait_probe {
+    int fd;
+    int wake_fd;
+    int timeout_ms;
+    _Atomic int result;
+};
+
+static void *wait_probe_thread(void *arg)
+{
+    struct wait_probe *p = arg;
+
+    atomic_store(&p->result,
+                 sp_sv2_wait_input(p->fd, p->wake_fd, p->timeout_ms));
+    return NULL;
+}
+
+static int count_open_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    int n = 0;
+
+    if (d == NULL) {
+        return -1;
+    }
+    while (readdir(d) != NULL) {
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+static double monotonic_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+/* The SV2 session wait is woken by an eventfd instead of the 1 s poll
+ * timeout; this checks the wake latency, the sticky/drained counter and the
+ * fd lifetime (no leak, close only after join). */
+static void test_sv2_wakeup(void)
+{
+    int sv[2];
+    int wake;
+    struct wait_probe p;
+    pthread_t tid;
+    uint64_t one = 1;
+    double t0;
+    double elapsed;
+    int fds_before = count_open_fds();
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(wake >= 0);
+    memset(&p, 0, sizeof(p));
+    p.fd = sv[0];
+    p.wake_fd = wake;
+    p.timeout_ms = 5000;
+    atomic_init(&p.result, -2);
+    CHECK(pthread_create(&tid, NULL, wait_probe_thread, &p) == 0);
+    usleep(50000); /* let the thread enter poll() */
+    t0 = monotonic_ms();
+    CHECK(write(wake, &one, sizeof(one)) == (ssize_t)sizeof(one));
+    pthread_join(tid, NULL);
+    elapsed = monotonic_ms() - t0;
+    CHECK(atomic_load(&p.result) == 2);
+    CHECK(elapsed < 100.0); /* was up to 1000 ms before the wakeup fd */
+    printf("sv2 wakeup latency: %.3f ms\n", elapsed);
+
+    /* The counter was drained: a second wait times out. */
+    CHECK(sp_sv2_wait_input(sv[0], wake, 20) == 0);
+    /* Socket input still wins. */
+    CHECK(write(sv[1], "x", 1) == 1);
+    CHECK(sp_sv2_wait_input(sv[0], wake, 1000) == 1);
+    {
+        char c;
+        CHECK(read(sv[0], &c, 1) == 1);
+    }
+    /* wake_fd < 0: socket-only fallback. */
+    CHECK(sp_sv2_wait_input(sv[0], -1, 20) == 0);
+
+    close(sv[0]);
+    close(sv[1]);
+    close(wake);
+    CHECK(count_open_fds() == fds_before);
+}
+
+/* Seq-keyed snapshot cache used on the per-share hot path: no-job, fill,
+ * hit (including the in-place `created` advance) and replacement miss. */
+static void test_snapshot_cached(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    struct sp_job_manager jm;
+    struct sp_job cache;
+    uint64_t seq = 0;
+    int valid = 0;
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    sp_config_test_defaults(cfg);
+    memset(&cache, 0, sizeof(cache));
+    CHECK(sp_job_manager_init(&jm, &cfg->coins[0], NULL) == 0);
+    CHECK(sp_job_manager_snapshot_cached(&jm, &cache, &seq, &valid) != 0);
+    CHECK(sp_job_manager_load_static(&jm) == 0);
+
+    CHECK(sp_job_manager_snapshot_cached(&jm, &cache, &seq, &valid) == 0);
+    CHECK(valid == 1);
+    CHECK(seq == jm.current.seq);
+    CHECK(cache.height == jm.current.height);
+
+    /* The unchanged-template refresh advances created without a seq bump;
+     * a cache hit must still return the fresh value (D1). */
+    pthread_rwlock_wrlock(&jm.lock);
+    jm.current.created += 10;
+    pthread_rwlock_unlock(&jm.lock);
+    CHECK(sp_job_manager_snapshot_cached(&jm, &cache, &seq, &valid) == 0);
+    CHECK(cache.created == jm.current.created);
+
+    /* A real replacement bumps seq: the cache is refilled. */
+    pthread_rwlock_wrlock(&jm.lock);
+    jm.current.seq++;
+    jm.current.height += 1;
+    pthread_rwlock_unlock(&jm.lock);
+    CHECK(sp_job_manager_snapshot_cached(&jm, &cache, &seq, &valid) == 0);
+    CHECK(seq == jm.current.seq);
+    CHECK(cache.height == jm.current.height);
+
+    sp_job_manager_destroy(&jm);
+    free(cfg);
+}
+
 int main(void)
 {
-    test_sha256d();
-    test_hex();
+    test_sha256d();    test_hex();
     test_target();
     test_difficulty_target();
     test_coinbase_merkle_header();
@@ -1476,6 +1613,8 @@ int main(void)
     test_version_rolling();
     test_submitblock_result();
     test_zmq_sub();
+    test_sv2_wakeup();
+    test_snapshot_cached();
 
     if (failures != 0) {
         fprintf(stderr, "unit tests: %d failure(s)\n", failures);

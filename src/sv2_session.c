@@ -116,6 +116,51 @@ static void set_socket_timeouts(int fd, int recv_s, int send_s)
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+/* Wait for socket input or a session wakeup (eventfd written by the job
+ * broadcaster). The wakeup counter is drained here and is sticky, so a write
+ * between the drain and the next poll still makes that poll return
+ * immediately (no lost wakeup).
+ *
+ * Returns 1 for socket input, 2 for a wakeup, 0 on timeout, -1 on error.
+ * wake_fd < 0 falls back to socket-only polling. */
+int sp_sv2_wait_input(int fd, int wake_fd, int timeout_ms)
+{
+    struct pollfd pfd[2];
+    nfds_t nfds = 1;
+    int pr;
+
+    if (fd < 0) {
+        return -1;
+    }
+    pfd[0].fd = fd;
+    pfd[0].events = POLLIN;
+    pfd[0].revents = 0;
+    if (wake_fd >= 0) {
+        pfd[1].fd = wake_fd;
+        pfd[1].events = POLLIN;
+        pfd[1].revents = 0;
+        nfds = 2;
+    }
+    pr = poll(pfd, nfds, timeout_ms);
+    if (pr < 0) {
+        return errno == EINTR ? 0 : -1;
+    }
+    if (pr == 0) {
+        return 0;
+    }
+    if (nfds == 2 && (pfd[1].revents & POLLIN) != 0) {
+        uint64_t v;
+
+        while (read(wake_fd, &v, sizeof(v)) > 0) {
+        }
+        return 2;
+    }
+    if ((pfd[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
 static void target_be_to_u256_le(const struct sp_target *t, uint8_t out[32])
 {
     for (size_t i = 0; i < 32; i++) {
@@ -1011,7 +1056,7 @@ static int handle_message(struct sv2_session *s, uint8_t msg_type,
 /* Session entry point                                                 */
 /* ------------------------------------------------------------------ */
 
-int sp_sv2_session_run(int fd, struct sp_pool *pool)
+int sp_sv2_session_run(int fd, struct sp_pool *pool, int wake_fd)
 {
     struct sv2_session *s;
     char err[256];
@@ -1053,8 +1098,7 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
     last_activity = time(NULL);
     setup_started = last_activity;
     while (!__atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int pr;
+        int wake;
         time_t now = time(NULL);
 
         /* Deadlines mirroring the Go V2 server (PreSetupTimeout 10s,
@@ -1072,12 +1116,13 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
             SP_LOGW(pool->log, "sv2 idle timeout coin=%s", pool->coin->symbol);
             break;
         }
-        pr = poll(&pfd, 1, 1000);
-
-        if (pr < 0 && errno != EINTR) {
+        /* The 1 s timeout is only a safety net: a new job (or any
+         * cross-thread event) writes wake_fd and returns immediately. */
+        wake = sp_sv2_wait_input(fd, wake_fd, 1000);
+        if (wake < 0) {
             break;
         }
-        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        if (wake == 1) {
             size_t frame_len = 0;
             uint16_t ext;
             uint8_t msg_type;

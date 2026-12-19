@@ -257,7 +257,7 @@ void sp_pool_node_ok(struct sp_pool *pool, int node_index);
 void sp_pool_node_rebalance(struct sp_pool *pool);
 
 /* Run one accepted Stratum V2 connection (handshake + protocol). */
-int sp_sv2_session_run(int fd, struct sp_pool *pool);
+int sp_sv2_session_run(int fd, struct sp_pool *pool, int wake_fd);
 /* Broadcast the current job without hitting the node. */
 void sp_pool_broadcast_job(struct sp_pool *pool, int clean);
 

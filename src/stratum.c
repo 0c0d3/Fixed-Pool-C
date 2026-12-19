@@ -130,6 +130,7 @@ struct sp_session {
     double target_cache_diff;
     int target_cache_valid;
     int wake_fd; /* thread-owned sessions: wakes poll() for queued output */
+    int sv2;     /* Stratum V2 session: jobs are pulled by the session thread */
 
     int refs; /* protected by pool->sessions_lock */
     int unlinked; /* protected by pool->sessions_lock */
@@ -1810,7 +1811,7 @@ static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s);
  * (the fd is closed). in_loop sessions are owned by an epoll loop; the rest
  * run on their own thread. */
 static struct sp_session *session_new(struct sp_pool *pool, int fd, int tls,
-                                      int in_loop)
+                                      int in_loop, int sv2)
 {
     struct sp_session *s;
     char ip[64];
@@ -1832,6 +1833,7 @@ static struct sp_session *session_new(struct sp_pool *pool, int fd, int tls,
     s->tls = tls;
     s->pool = pool;
     s->in_loop = in_loop;
+    s->sv2 = sv2;
     s->wake_fd = -1;
     if (!in_loop) {
         /* Thread-owned sessions poll with a timeout: a wakeup fd turns a
@@ -1855,7 +1857,10 @@ static struct sp_session *session_new(struct sp_pool *pool, int fd, int tls,
     if (pthread_mutex_init(&s->write_lock, NULL) != 0) {
         /* write_lock was never initialized: do not run session_free
          * (it would destroy an uninitialized mutex). No TLS session
-         * exists yet either. */
+         * exists yet either, but the wake eventfd was already created. */
+        if (s->wake_fd >= 0) {
+            close(s->wake_fd);
+        }
         close(fd);
         free(s);
         return NULL;
@@ -1998,7 +2003,7 @@ static void loop_accept(struct sp_v1_loop *L)
             }
             break;
         }
-        s = session_new(L->pool, fd, 0, 1);
+        s = session_new(L->pool, fd, 0, 1, 0);
         if (s == NULL) {
             continue;
         }
@@ -2294,7 +2299,7 @@ static void *sv2_session_thread(void *arg)
 {
     struct sp_session *s = arg;
 
-    (void)sp_sv2_session_run(s->fd, s->pool);
+    (void)sp_sv2_session_run(s->fd, s->pool, s->wake_fd);
     session_unlink_and_release(s->pool, s);
     return NULL;
 }
@@ -2336,7 +2341,7 @@ static void *listen_thread(void *arg)
                 }
                 break;
             }
-            s = session_new(pool, fd, tls, 0);
+            s = session_new(pool, fd, tls, 0, kind == SP_LISTEN_SV2);
             if (s == NULL) {
                 continue;
             }
@@ -3044,7 +3049,19 @@ void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
         return;
     }
     for (struct sp_session *s = pool->sessions; s != NULL && n < cap; s = s->next) {
-        if (!atomic_load(&s->subscribed) || atomic_load(&s->closing)) {
+        if (atomic_load(&s->closing)) {
+            continue;
+        }
+        if (s->sv2) {
+            /* SV2 sessions pull jobs in their own thread: wake the poll now
+             * instead of letting it wait for the 1 s timeout. */
+            if (s->wake_fd >= 0) {
+                s->refs++;
+                snap[n++] = s;
+            }
+            continue;
+        }
+        if (!atomic_load(&s->subscribed)) {
             continue;
         }
         if (s->tls && !atomic_load_explicit(&s->tls_ready, memory_order_acquire)) {
@@ -3056,7 +3073,9 @@ void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
     pthread_mutex_unlock(&pool->sessions_lock);
 
     for (size_t i = 0; i < n; i++) {
-        if (line != NULL) {
+        if (snap[i]->sv2) {
+            session_wake(snap[i]);
+        } else if (line != NULL) {
             (void)session_raw_write(snap[i], line, line_len, "\n", 1);
         }
         session_put_ref(pool, snap[i]);

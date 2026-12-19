@@ -160,11 +160,12 @@ flush and poll still makes poll return immediately. Measured TLS delay:
 - Event loop: edge-triggered epoll with an eventfd for cross-thread wakes;
   the 250 ms wait is a timer tick, not a latency bound for I/O (wake fd
   preempts it). Left unchanged.
-- Stratum V2 job delivery: SV2 sessions poll their socket with a 1000 ms
-  timeout and call `check_jobs()` after each wakeup, so an idle SV2 miner can
-  learn about a new job up to 1 s late. Fixing it needs a wakeup fd passed
-  into `sp_sv2_session_run` (the session struct is private to `stratum.c`);
-  documented as a proposal instead of widening this commit.
+- Stratum V2 job delivery: SV2 sessions polled their socket with a 1000 ms
+  timeout and called `check_jobs()` after each wakeup, so an idle SV2 miner
+  could learn about a new job up to 1 s late. Fixed after this audit: the
+  per-session eventfd is now registered in the SV2 wait
+  (`sp_sv2_wait_input`), so job delivery wakes the poll immediately
+  (`tests/sv2_latency_test.py`: ~901 ms -> ~1.9 ms median).
 - Startup: `sp_pool_init` fetches `getblockchaininfo` + `getblocktemplate`
   before listeners start, so the first accepted miner already has a job. The
   only cost is two sequential RPC round trips; they were left because

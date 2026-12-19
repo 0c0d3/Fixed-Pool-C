@@ -15,11 +15,13 @@
 #include <sodium.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 struct srv_arg {
     int fd;
+    int wake_fd;
     struct sp_pool *pool;
     int rc;
 };
@@ -28,7 +30,7 @@ static void *server_thread(void *p)
 {
     struct srv_arg *a = p;
 
-    a->rc = sp_sv2_session_run(a->fd, a->pool);
+    a->rc = sp_sv2_session_run(a->fd, a->pool, a->wake_fd);
     close(a->fd);
     return NULL;
 }
@@ -77,12 +79,16 @@ int main(void)
         return 1;
     }
     arg.fd = sv[0];
+    arg.wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     arg.pool = &pool;
     arg.rc = -1;
-    if (pthread_create(&th, NULL, server_thread, &arg) != 0) {
+    if (arg.wake_fd < 0 || pthread_create(&th, NULL, server_thread, &arg) != 0) {
         fprintf(stderr, "FAIL: pthread_create\n");
         close(sv[0]);
         close(sv[1]);
+        if (arg.wake_fd >= 0) {
+            close(arg.wake_fd);
+        }
         sp_logger_destroy(&log);
         return 1;
     }
@@ -133,6 +139,7 @@ int main(void)
     }
     close(sv[1]);
     pthread_join(th, NULL);
+    close(arg.wake_fd);
     sodium_memzero(&keys, sizeof(keys));
     sp_logger_destroy(&log);
     if (failures == 0) {

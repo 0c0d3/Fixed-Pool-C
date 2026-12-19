@@ -34,7 +34,7 @@ SAN_CORE_OBJS := $(filter-out $(SANBUILD)/main.o,$(SAN_OBJS))
 TSAN_OBJS := $(patsubst src/%.c,$(TSANBUILD)/%.o,$(SRCS))
 TSAN_CORE_OBJS := $(filter-out $(TSANBUILD)/main.o,$(TSAN_OBJS))
 
-.PHONY: all test test-asan tsan fuzz bench bench-extra diff diff-asan clean
+.PHONY: all test test-asan tsan fuzz bench bench-extra diff diff-asan clean timing-check
 
 all: $(BUILD)/spiral-pool
 
@@ -144,7 +144,14 @@ $(BUILD)/sv2_channel_test: tests/sv2_channel_test.c $(filter-out $(BUILD)/sv2_se
 $(BUILD)/sv2_timeout_test: tests/sv2_timeout_test.c $(CORE_OBJS)
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey $(BUILD)/sv2_channel_test $(BUILD)/sv2_timeout_test $(BUILD)/fee_test
+# The SP_TIMING probes are compile-time gated and no normal build defines
+# them; compile the instrumented variants here so they cannot rot.
+timing-check:
+	@mkdir -p $(BUILD)/timing
+	$(CC) $(STD) $(WARN) $(OPT) $(DEFS) -DSP_TIMING $(INC) -c src/timing.c -o $(BUILD)/timing/timing.o
+	$(CC) $(STD) $(WARN) $(OPT) $(DEFS) -DSP_TIMING $(INC) -c src/stratum.c -o $(BUILD)/timing/stratum.o
+
+test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey $(BUILD)/sv2_channel_test $(BUILD)/sv2_timeout_test $(BUILD)/fee_test $(BUILD)/zmq_pub timing-check
 	./$(BUILD)/unit_tests
 	./$(BUILD)/fee_test
 	./$(BUILD)/prop_test
@@ -162,6 +169,7 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
 	python3 tests/rpc_error_test.py ./$(BUILD)/spiral-pool
 	python3 tests/real_node_local_test.py ./$(BUILD)/spiral-pool
 	python3 tests/sv2_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client
+	python3 tests/sv2_latency_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client ./$(BUILD)/zmq_pub
 	python3 tests/sv2_interop_local_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client ./$(BUILD)/sv2_pubkey
 	python3 tests/dgb_parallel_local_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client ./$(BUILD)/sv2_pubkey
 	python3 tests/final_prod_local_test.py

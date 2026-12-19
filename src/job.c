@@ -675,6 +675,10 @@ int sp_job_manager_snapshot_cached(struct sp_job_manager *jm, struct sp_job *cac
     pthread_rwlock_rdlock(&jm->lock);
     if (jm->has_job) {
         if (*cache_valid && *cache_seq == jm->current.seq) {
+            /* `created` is advanced in place when the template is unchanged
+             * (poll timer), without a seq bump: refresh it so a hit stays
+             * byte-identical to a fresh snapshot. */
+            cache->created = jm->current.created;
             rc = 0; /* same job: no 9.6 KiB copy */
         } else {
             *cache = jm->current;

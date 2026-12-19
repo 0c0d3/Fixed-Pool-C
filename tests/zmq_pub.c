@@ -33,9 +33,6 @@ int main(int argc, char **argv)
     uint32_t seq = 0;
     struct sigaction sa;
 
-    if (interval_ms <= 0) {
-        interval_ms = 1000;
-    }
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;
     sigemptyset(&sa.sa_mask);
@@ -62,15 +59,30 @@ int main(int argc, char **argv)
     }
     printf("zmq_pub: publishing on %s\n", endpoint);
     fflush(stdout);
-    while (!g_stop) {
-        uint8_t body[32] = {0};
+    if (interval_ms <= 0) {
+        /* Test-controlled mode: publish one hashblock per stdin line. */
+        char line[128];
 
-        memcpy(body, &seq, sizeof(seq));
-        (void)zmq_send(pub, "hashblock", 9, ZMQ_SNDMORE);
-        (void)zmq_send(pub, body, sizeof(body), ZMQ_SNDMORE);
-        (void)zmq_send(pub, &seq, sizeof(seq), 0);
-        seq++;
-        usleep((useconds_t)interval_ms * 1000);
+        while (!g_stop && fgets(line, sizeof(line), stdin) != NULL) {
+            uint8_t body[32] = {0};
+
+            memcpy(body, &seq, sizeof(seq));
+            (void)zmq_send(pub, "hashblock", 9, ZMQ_SNDMORE);
+            (void)zmq_send(pub, body, sizeof(body), ZMQ_SNDMORE);
+            (void)zmq_send(pub, &seq, sizeof(seq), 0);
+            seq++;
+        }
+    } else {
+        while (!g_stop) {
+            uint8_t body[32] = {0};
+
+            memcpy(body, &seq, sizeof(seq));
+            (void)zmq_send(pub, "hashblock", 9, ZMQ_SNDMORE);
+            (void)zmq_send(pub, body, sizeof(body), ZMQ_SNDMORE);
+            (void)zmq_send(pub, &seq, sizeof(seq), 0);
+            seq++;
+            usleep((useconds_t)interval_ms * 1000);
+        }
     }
     zmq_close(pub);
     zmq_ctx_term(ctx);
