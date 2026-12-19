@@ -167,6 +167,7 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
 	python3 tests/final_prod_local_test.py
 	sh tests/db_test.sh ./$(BUILD)/db_test
 	python3 tests/unit_file_test.py
+	python3 tests/dashboard_explorer_test.py
 	python3 tests/notify_test.py ./$(BUILD)/spiral-pool
 	python3 tests/failover_test.py ./$(BUILD)/spiral-pool
 	sh tests/deploy_zmq_test.sh ./$(BUILD)/spiral-pool
@@ -237,4 +238,5 @@ load: $(BUILD)/spiral-pool $(BUILD)/loadgen
 clean:
 	rm -rf $(BUILD)
 
--include $(OBJS:.o=.d) $(SAN_OBJS:.o=.d) $(TSAN_OBJS:.o=.d)
+-include $(OBJS:.o=.d) $(SAN_OBJS:.o=.d) $(TSAN_OBJS:.o=.d) \
+	$(BUILD)/diff/job.d $(SANBUILD)/diff/job.d

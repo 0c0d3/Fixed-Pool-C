@@ -2,6 +2,7 @@
 
 #include "blocksubmit.h"
 #include "db.h"
+#include "explorer.h"
 #include "rpc.h"
 
 #include <arpa/inet.h>
@@ -179,6 +180,12 @@ static json_object *pool_info_json(struct sp_pool *pool)
     json_object_object_add(coin, "type", json_new_string(pool->coin->symbol));
     json_object_object_add(coin, "algorithm", json_new_string(algorithm_for(pool->coin->symbol)));
     json_object_object_add(o, "coin", coin);
+    /* Dashboard explorer link. Re-checked here even though the config
+     * validates it: only an absolute http(s) URL may reach an href. */
+    if (sp_explorer_url_valid(pool->coin->explorer_url)) {
+        json_object_object_add(o, "explorerUrl",
+                               json_new_string(pool->coin->explorer_url));
+    }
     json_object_object_add(ports, "stratum", json_object_new_int((int)pool->coin->stratum_port));
     if (pool->coin->stratum_tls_port != 0) {
         json_object_object_add(ports, "stratumTls",

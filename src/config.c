@@ -11,6 +11,8 @@
 #include <openssl/crypto.h>
 #include <yaml.h>
 
+#include "explorer.h"
+
 #define CFG_MAX_FILE (4u * 1024u * 1024u)
 #define CFG_MAX_DEPTH 32
 #define CFG_MAX_NODES 200000
@@ -1062,6 +1064,19 @@ static int parse_coin(const struct yaml_node *cn, struct sp_coin *coin, struct c
         return -1;
     }
 
+    {
+        struct yaml_node *web = map_get(cn, "web");
+        if (web != NULL) {
+            if (web->kind != Y_MAP) {
+                set_err(c, "'web' must be a mapping (line %d)", web->line);
+                return -1;
+            }
+            if (get_str_opt(web, "explorer_url", coin->explorer_url,
+                            sizeof(coin->explorer_url), c) < 0) {
+                return -1;
+            }
+        }
+    }
     st = map_get(cn, "stratum");
     if (st != NULL) {
         struct yaml_node *d;
@@ -1407,6 +1422,24 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
                 snprintf(err, errcap, "duplicate pool_id '%s'", coin->pool_id);
                 return -1;
             }
+        }
+        /* Dashboard explorer link: a per-coin default when unset, and only
+         * http(s) accepted so a javascript:/data: URL can never reach an
+         * href. */
+        if (coin->explorer_url[0] == '\0') {
+            const char *def = sp_explorer_default_url(coin->symbol);
+
+            if (def != NULL) {
+                snprintf(coin->explorer_url, sizeof(coin->explorer_url), "%s", def);
+            }
+        }
+        if (coin->explorer_url[0] != '\0' &&
+            !sp_explorer_url_valid(coin->explorer_url)) {
+            snprintf(err, errcap,
+                     "coin '%s': web.explorer_url '%s' must be an absolute "
+                     "http:// or https:// URL",
+                     coin->symbol, coin->explorer_url);
+            return -1;
         }
         if (!coin->enabled) {
             continue;

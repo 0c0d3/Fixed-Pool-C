@@ -105,6 +105,12 @@ coins:
     enabled: false
     address: "DCHANGE_ME"
     coinbase_text: "Spiral Pool"
+    # Dashboard explorer link (nav/footer). Optional: when unset the coin
+    # default is used (DGB chainz, BTC blockstream, BCH bchexplorer, XEC
+    # explorer.e.cash). Only absolute http(s) URLs are accepted; anything else
+    # is a config error and no link is ever rendered for it.
+    web:
+      explorer_url: "https://chainz.cryptoid.info/dgb/"
     stratum:
       port: 3334
       difficulty:

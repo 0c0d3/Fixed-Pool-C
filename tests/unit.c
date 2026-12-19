@@ -6,12 +6,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <zmq.h>
 
 #include "config.h"
 #include "crypto.h"
+#include "explorer.h"
 #include "job.h"
 #include "log.h"
 #include "share.h"
@@ -1008,6 +1010,98 @@ static void test_config_ports(void)
     free(cfg);
 }
 
+static void test_explorer_config(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    char path[128];
+    char err[512];
+    static const struct {
+        const char *symbol;
+        const char *url;
+    } defaults[] = {
+        {"DGB", "https://chainz.cryptoid.info/dgb/"},
+        {"BTC", "https://blockstream.info/"},
+        {"BCH", "https://bchexplorer.cash/"},
+        {"XEC", "https://explorer.e.cash/"},
+    };
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    /* The pure helpers. */
+    CHECK(strcasecmp(sp_explorer_default_url("dgb"),
+                     "https://chainz.cryptoid.info/dgb/") == 0);
+    CHECK(sp_explorer_default_url("LTC") == NULL);
+    CHECK(sp_explorer_default_url(NULL) == NULL);
+    CHECK(sp_explorer_url_valid("https://chainz.cryptoid.info/dgb/"));
+    CHECK(sp_explorer_url_valid("http://example.org/x?a=1"));
+    CHECK(!sp_explorer_url_valid(NULL));
+    CHECK(!sp_explorer_url_valid(""));
+    CHECK(!sp_explorer_url_valid("javascript:alert(1)"));
+    CHECK(!sp_explorer_url_valid("data:text/html,<script>x</script>"));
+    CHECK(!sp_explorer_url_valid("ftp://example.org/"));
+    CHECK(!sp_explorer_url_valid("http://"));
+    CHECK(!sp_explorer_url_valid("//example.org/"));
+    CHECK(!sp_explorer_url_valid("https://exa mple.org/"));
+    CHECK(!sp_explorer_url_valid("https://example.org/\"onmouseover=x"));
+
+    /* Default mapping per coin when the config has no web section. */
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+        sp_config_test_defaults(cfg);
+        cfg->coins[0].stratum_port = 3333;
+        snprintf(cfg->coins[0].symbol, sizeof(cfg->coins[0].symbol), "%s",
+                 defaults[i].symbol);
+        cfg->coins[0].explorer_url[0] = '\0';
+        CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+        CHECK(strcmp(cfg->coins[0].explorer_url, defaults[i].url) == 0);
+    }
+    /* A coin without a default gets no link, not a broken one. */
+    sp_config_test_defaults(cfg);
+    cfg->coins[0].stratum_port = 3333;
+    snprintf(cfg->coins[0].symbol, sizeof(cfg->coins[0].symbol), "LTC");
+    cfg->coins[0].explorer_url[0] = '\0';
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+    CHECK(cfg->coins[0].explorer_url[0] == '\0');
+
+    /* Override through the YAML web section. */
+    {
+        static const char *anchor = "    coinbase_text: \"Spiral Pool\"\n";
+        const char *pos = strstr(CONFIG_OK, anchor);
+        char variant[8192];
+        int n;
+
+        CHECK(pos != NULL);
+        n = snprintf(variant, sizeof(variant),
+                     "%.*s%s%s%s", (int)(pos - CONFIG_OK), CONFIG_OK, anchor,
+                     "    web:\n      explorer_url: \"https://example.org/explorer\"\n",
+                     pos + strlen(anchor));
+        CHECK(n > 0 && (size_t)n < sizeof(variant));
+        CHECK(write_temp(variant, path, sizeof(path)) == 0);
+        CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+        CHECK(strcmp(cfg->coins[0].explorer_url, "https://example.org/explorer") == 0);
+        unlink(path);
+    }
+    /* javascript: and other non-http(s) schemes are rejected at load. */
+    {
+        static const char *anchor = "    coinbase_text: \"Spiral Pool\"\n";
+        const char *pos = strstr(CONFIG_OK, anchor);
+        char variant[8192];
+        int n;
+
+        CHECK(pos != NULL);
+        n = snprintf(variant, sizeof(variant),
+                     "%.*s%s%s%s", (int)(pos - CONFIG_OK), CONFIG_OK, anchor,
+                     "    web:\n      explorer_url: \"javascript:alert(1)\"\n",
+                     pos + strlen(anchor));
+        CHECK(n > 0 && (size_t)n < sizeof(variant));
+        CHECK(write_temp(variant, path, sizeof(path)) == 0);
+        CHECK(sp_config_load(cfg, path, err, sizeof(err)) != 0);
+        unlink(path);
+    }
+    free(cfg);
+}
+
 static void test_share_validation(void)
 {
     struct sp_config *cfg = calloc(1, sizeof(*cfg));
@@ -1377,6 +1471,7 @@ int main(void)
     test_config();
     test_config_db_compat();
     test_config_ports();
+    test_explorer_config();
     test_share_validation();
     test_version_rolling();
     test_submitblock_result();
