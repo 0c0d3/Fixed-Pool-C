@@ -54,6 +54,7 @@ struct sp_db {
     int coin_column; /* -1 unknown, 0 no, 1 yes */
     int block_coin_column;
     int block_forensics; /* -1 unknown, 0 columns missing, 1 present */
+    long long block_forensics_probe; /* last time a 0 was observed (re-probe after 5 min) */
 
     /* Async write path. queue == NULL means every write is synchronous. */
     struct sp_dbq *queue;
@@ -1302,6 +1303,17 @@ int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
     snprintf(lim, sizeof(lim), "%d", limit);
     vals[0] = lim;
     with_fx = __atomic_load_n(&db->block_forensics, __ATOMIC_RELAXED) != 0;
+    if (!with_fx) {
+        long long last = __atomic_load_n(&db->block_forensics_probe,
+                                         __ATOMIC_RELAXED);
+        long long now = (long long)time(NULL);
+
+        /* Re-probe every 5 minutes: the migration may be applied while the
+         * pool runs (the flag is shared by all pools' tables). */
+        if (last == 0 || now - last >= 300) {
+            with_fx = 1;
+        }
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
         /* `created` is TIMESTAMP (no zone) filled by NOW(), which PostgreSQL
          * converts to the session's TimeZone: it is wall-clock time, not UTC.
@@ -1327,6 +1339,9 @@ int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
         }
         res = PQexecParams(conn, sql, 1, NULL, vals, NULL, NULL, 0);
         if (res != NULL && PQresultStatus(res) == PGRES_TUPLES_OK) {
+            if (with_fx) {
+                __atomic_store_n(&db->block_forensics, 1, __ATOMIC_RELAXED);
+            }
             break;
         }
         if (res != NULL && with_fx && undefined_column(res)) {
@@ -1335,6 +1350,8 @@ int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
             res = NULL;
             with_fx = 0;
             __atomic_store_n(&db->block_forensics, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&db->block_forensics_probe, (long long)time(NULL),
+                             __ATOMIC_RELAXED);
             continue;
         }
         break;
@@ -1422,7 +1439,17 @@ int sp_db_update_block_forensics(struct sp_db *db, const char *pool_id,
         return -1;
     }
     if (__atomic_load_n(&db->block_forensics, __ATOMIC_RELAXED) == 0) {
-        return -1; /* columns absent (already reported) */
+        long long last = __atomic_load_n(&db->block_forensics_probe,
+                                         __ATOMIC_RELAXED);
+        long long now = (long long)time(NULL);
+
+        /* The migration may be applied while the pool runs: re-probe at most
+         * every 5 minutes instead of caching "missing" for the process
+         * lifetime (the flag is per database, not per pool table). */
+        if (last != 0 && now - last < 300) {
+            return -1;
+        }
+        __atomic_store_n(&db->block_forensics, -1, __ATOMIC_RELAXED);
     }
     ntime[0] = found[0] = started[0] = finished[0] = attempts[0] = '\0';
     if (fx->ntime != 0) {
@@ -1481,12 +1508,25 @@ int sp_db_update_block_forensics(struct sp_db *db, const char *pool_id,
         return rows;
     }
     if (res != NULL && undefined_column(res)) {
+        long long now = (long long)time(NULL);
+        long long prev_probe;
+        int prev;
+
         PQclear(res);
         db_release(db, conn);
-        if (__atomic_exchange_n(&db->block_forensics, 0, __ATOMIC_RELAXED) != 0) {
-            SP_LOGW(db->log,
-                    "database: block forensic columns missing on %s; "
-                    "apply deploy/sql/block-forensics.sql to persist them", table);
+        prev_probe = __atomic_exchange_n(&db->block_forensics_probe, now,
+                                         __ATOMIC_RELAXED);
+        prev = __atomic_exchange_n(&db->block_forensics, 0, __ATOMIC_RELAXED);
+        if (prev != 0) {
+            if (prev_probe == 0) {
+                SP_LOGW(db->log,
+                        "database: block forensic columns missing on %s; "
+                        "apply deploy/sql/block-forensics.sql to persist them",
+                        table);
+            } else {
+                SP_LOGD(db->log, "database: block forensic columns still missing on %s",
+                        table);
+            }
         }
         return -1;
     }

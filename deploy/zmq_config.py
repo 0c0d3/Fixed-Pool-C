@@ -16,8 +16,10 @@ Subcommands:
 """
 
 import argparse
+import os
 import re
 import sys
+import tempfile
 
 
 def fail(msg):
@@ -31,8 +33,36 @@ def read_lines(path):
 
 
 def write_lines(path, lines):
-    with open(path, "w", encoding="utf-8", newline="") as fh:
-        fh.writelines(lines)
+    """Atomically replace path with lines (temp file + fsync + rename).
+
+    The live config is never truncated: a crash, SIGKILL or ENOSPC before the
+    rename leaves the old file intact."""
+    path = os.path.realpath(path)  # replace the target, not a symlink
+    st = os.stat(path)
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".poolcfg-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.writelines(lines)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, st.st_mode & 0o7777)
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except PermissionError:
+            pass
+        os.replace(tmp, path)
+        dfd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def indent_of(line):
@@ -121,18 +151,34 @@ def node_ranges(lines, coin_start, coin_end):
     nodes_i, nodes_indent, rest = found
     if rest:
         return [], nodes_i  # inline value: nothing we can edit safely
-    end = block_end(lines, nodes_i, nodes_indent, coin_end)
-    items = list_items(lines, nodes_i + 1, end, nodes_indent)
-    if not items:
-        # A sequence may be indented deeper than its parent key.
-        for i in range(nodes_i + 1, end):
-            m = re.match(r"^(\s*)-\s", lines[i])
-            if m and not is_blank_or_comment(lines[i]):
-                items = list_items(lines, nodes_i + 1, end, len(m.group(1)))
+    # Locate the sequence dash indent from the first content line.
+    dash = None
+    for i in range(nodes_i + 1, coin_end):
+        if is_blank_or_comment(lines[i]):
+            continue
+        m = re.match(r"^(\s*)-\s", lines[i])
+        if m:
+            dash = len(m.group(1))
+        break
+    if dash is None:
+        return [], nodes_i
+    if dash > nodes_indent:
+        end = block_end(lines, nodes_i, nodes_indent, coin_end)
+    else:
+        # Valid YAML puts the sequence at the same indent as its key:
+        #   nodes:
+        #   - id: primary
+        # block_end() would stop on the first dash, so the block ends at the
+        # first non-item line at or below the dash indent instead.
+        end = coin_end
+        for i in range(nodes_i + 1, coin_end):
+            if is_blank_or_comment(lines[i]):
+                continue
+            if not re.match(r"^\s*-\s", lines[i]) and indent_of(lines[i]) <= dash:
+                end = i
                 break
-    ranges = []
-    for start in items:
-        ranges.append((start, block_end(lines, start, indent_of(lines[start]))))
+    items = list_items(lines, nodes_i + 1, end, dash)
+    ranges = [(s, block_end(lines, s, indent_of(lines[s]))) for s in items]
     return ranges, nodes_i
 
 
@@ -188,6 +234,55 @@ def edit_zmq_block(lines, zmq_i, zmq_end, endpoint):
     return changed
 
 
+def split_inline_map(text):
+    """Split `k: v, k2: v2` respecting quotes. Returns [(k, v), ...]."""
+    parts = []
+    cur = []
+    quote = None
+    for ch in text:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            cur.append(ch)
+        elif ch == ",":
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    out = []
+    for part in parts:
+        if ":" not in part:
+            continue
+        key, value = part.split(":", 1)
+        out.append((key.strip(), value.strip()))
+    return out
+
+
+def expand_inline_zmq(lines, start, end):
+    """Turn `zmq: {enabled: ..., endpoint: ...}` into a block mapping.
+
+    The block editor only understands block mappings; leaving the inline form
+    in place used to make it append a second `zmq:` key, which the YAML parser
+    then rejected as a duplicate. Returns the (possibly grown) block end."""
+    for i in range(start, end):
+        m = re.match(r"^(\s*)zmq:\s*\{(.*)\}\s*(#.*)?$", lines[i])
+        if not m:
+            continue
+        indent = m.group(1)
+        eol = "\r\n" if lines[i].endswith("\r\n") else "\n"
+        block = [f"{indent}zmq:{eol}"]
+        for key, value in split_inline_map(m.group(2)):
+            block.append(f"{indent}  {key}: {value}{eol}")
+        lines[i:i + 1] = block
+        return end + len(block) - 1
+    return end
+
+
 def cmd_pool_apply(args):
     endpoint = args.endpoint
     if not re.match(r"^(tcp|ipc)://\S+$", endpoint):
@@ -216,6 +311,7 @@ def cmd_pool_apply(args):
         selected = ranges
     changed_any = False
     for s, e in reversed(selected):
+        e = expand_inline_zmq(lines, s, e)
         zmq_i = None
         for i in range(s, e):
             if re.match(r"^\s*zmq:\s*(#.*)?$", lines[i]):

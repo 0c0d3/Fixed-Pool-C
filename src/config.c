@@ -1544,12 +1544,23 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
                              coin->symbol, node->id);
                     return -1;
                 }
-                if (strncmp(node->zmq_endpoint, "tcp://", 6) != 0 &&
-                    strncmp(node->zmq_endpoint, "ipc://", 6) != 0) {
-                    snprintf(err, errcap,
-                             "coin '%s': node '%s' zmq.endpoint '%s' must be tcp:// or ipc://",
-                             coin->symbol, node->id, node->zmq_endpoint);
-                    return -1;
+                {
+                    const char *ep = node->zmq_endpoint;
+                    int scheme_ok = strncmp(ep, "tcp://", 6) == 0 ||
+                                    strncmp(ep, "ipc://", 6) == 0;
+
+                    /* Prefix-only used to accept "tcp://", which then made the
+                     * ZMQ thread retry forever while the pool stayed on the
+                     * slow poll. Require a non-empty remainder without
+                     * whitespace. */
+                    if (!scheme_ok || ep[6] == '\0' ||
+                        strpbrk(ep, " \t\r\n") != NULL) {
+                        snprintf(err, errcap,
+                                 "coin '%s': node '%s' zmq.endpoint '%s' must be "
+                                 "tcp://ADDRESS or ipc://PATH",
+                                 coin->symbol, node->id, ep);
+                        return -1;
+                    }
                 }
             }
         }

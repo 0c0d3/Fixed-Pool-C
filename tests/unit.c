@@ -1313,13 +1313,29 @@ static void test_zmq_sub(void)
     }
     CHECK(atomic_load(&counter.blocks) > 0);
 
-    /* A truncated hashblock message must be drained and not delivered. */
+    /* A truncated hashblock message must be drained and not delivered. Wait
+     * for the counter to be stable first: well-formed messages sent by the
+     * loop above can still be queued in the SUB socket. */
     {
-        int before = atomic_load(&counter.blocks);
+        int before;
+        int last = -1;
+        int stable_ms = 0;
 
+        while (stable_ms < 300) {
+            int now = atomic_load(&counter.blocks);
+
+            if (now == last) {
+                stable_ms += 20;
+            } else {
+                stable_ms = 0;
+                last = now;
+            }
+            usleep(20000);
+        }
+        before = atomic_load(&counter.blocks);
         (void)zmq_send(pub, "hashblock", 9, ZMQ_SNDMORE);
         (void)zmq_send(pub, "short", 5, 0);
-        usleep(100000);
+        usleep(150000);
         CHECK(atomic_load(&counter.blocks) == before);
     }
 

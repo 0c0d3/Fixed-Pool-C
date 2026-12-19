@@ -96,7 +96,9 @@ That command:
    config (or only `--node-id ID` when nodes live on different hosts);
 4. validates the edited pool config with `spiral-pool-c --check-config` and
    restores both backups if it does not parse;
-5. restarts the node, waits for RPC, restarts the pool;
+5. restarts only the service whose config changed (node first, then pool),
+   waits for RPC/startup, and on any failure restores both backups and brings
+   the services back on the previous config;
 6. verifies `zmq: subscribed to hashblock on ...` in the pool log and waits for
    the next block to confirm `zmq hashblock received coin=DGB, refreshing job`.
 

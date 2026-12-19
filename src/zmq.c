@@ -10,8 +10,9 @@
 
 #include "crypto.h"
 
-/* Receive timeout: bounds both the stop latency and the reconnect cadence.
- * The stop path also calls zmq_ctx_shutdown, so this is only a fallback. */
+/* Receive timeout: bounds how long the receive loop takes to notice a stop
+ * or reconnect request. The stop path also calls zmq_ctx_shutdown, so this is
+ * only a fallback; a callback already running (RPC) can still delay the join. */
 #define SP_ZMQ_RCVTIMEO_MS 200
 #define SP_ZMQ_RETRY_MIN_MS 250
 #define SP_ZMQ_RETRY_MAX_MS 5000
@@ -151,6 +152,9 @@ static void *zmq_thread(void *arg)
             SP_LOGW(sub->log, "zmq: cannot create SUB socket: %s", zmq_strerror(errno));
             zmq_ctx_term(ctx);
             sleep_ms(sub, backoff_ms);
+            backoff_ms = backoff_ms * 2 > SP_ZMQ_RETRY_MAX_MS
+                             ? SP_ZMQ_RETRY_MAX_MS
+                             : backoff_ms * 2;
             continue;
         }
         {
@@ -162,7 +166,9 @@ static void *zmq_thread(void *arg)
         }
         publish_ctx(sub, ctx);
         if (zmq_connect(sock, sub->endpoint) != 0) {
-            if (!warned) {
+            if (atomic_load_explicit(&sub->stop, memory_order_relaxed)) {
+                /* Shutdown raced the connect: no "retrying" noise. */
+            } else if (!warned) {
                 SP_LOGW(sub->log, "zmq: cannot connect to %s: %s (retrying)",
                         sub->endpoint, zmq_strerror(errno));
                 warned = 1;
@@ -171,8 +177,10 @@ static void *zmq_thread(void *arg)
                         sub->endpoint, zmq_strerror(errno));
             }
         } else if (zmq_setsockopt(sock, ZMQ_SUBSCRIBE, "hashblock", 9) != 0) {
-            SP_LOGW(sub->log, "zmq: subscribe failed on %s: %s (retrying)",
-                    sub->endpoint, zmq_strerror(errno));
+            if (!atomic_load_explicit(&sub->stop, memory_order_relaxed)) {
+                SP_LOGW(sub->log, "zmq: subscribe failed on %s: %s (retrying)",
+                        sub->endpoint, zmq_strerror(errno));
+            }
         } else {
             SP_LOGI(sub->log, "zmq: subscribed to hashblock on %s", sub->endpoint);
             warned = 0;
@@ -247,13 +255,20 @@ void sp_zmq_stop(struct sp_zmq_sub *sub)
     atomic_store_explicit(&sub->stop, 1, memory_order_relaxed);
     /* Wake zmq_msg_recv immediately instead of waiting for the 200 ms
      * timeout. zmq_ctx_shutdown is the documented cross-thread way to do
-     * this; the subscription thread owns zmq_ctx_term afterwards. */
+     * this; the subscription thread owns zmq_ctx_term afterwards. The join
+     * below still waits for a callback already inside sp_pool_refresh_job(),
+     * so shutdown can take up to the RPC timeout, not just 200 ms. */
     pthread_mutex_lock(&sub->ctx_lock);
     if (sub->ctx != NULL) {
         zmq_ctx_shutdown(sub->ctx);
     }
     pthread_mutex_unlock(&sub->ctx_lock);
     pthread_join(sub->thread, NULL);
+    SP_LOGD(sub->log, "zmq: stopped %s received=%lu reconnects=%lu",
+            sub->endpoint,
+            (unsigned long)atomic_load_explicit(&sub->received, memory_order_relaxed),
+            (unsigned long)atomic_load_explicit(&sub->reconnects,
+                                                memory_order_relaxed));
     sub->started = 0;
     pthread_mutex_destroy(&sub->ctx_lock);
 }

@@ -102,17 +102,6 @@ CREATE TABLE blocks_xec_test (
 );
 CREATE TABLE blocks_xec_nocoin_test (LIKE blocks_xec_test INCLUDING ALL);
 ALTER TABLE blocks_xec_nocoin_test DROP COLUMN coin;
--- Keep this table at the Go schema (no C forensic columns) to exercise the
--- pool's fallback path when the additive migration has not been applied.
-DO $$
-DECLARE c text;
-BEGIN
-    FOR c IN SELECT column_name FROM information_schema.columns
-             WHERE table_name = 'blocks_xec_nocoin_test' AND column_name LIKE 'spc\_%'
-    LOOP
-        EXECUTE format('ALTER TABLE blocks_xec_nocoin_test DROP COLUMN %I', c);
-    END LOOP;
-END $$;
 CREATE TABLE miners (
     id              BIGSERIAL PRIMARY KEY,
     poolid          VARCHAR(64) NOT NULL,
@@ -134,6 +123,26 @@ CREATE TABLE poolstats (
     connectedpeers       INTEGER,
     created              TIMESTAMP NOT NULL DEFAULT NOW()
 );
+SQL
+
+# The additive migration must be idempotent and must not disturb anything else.
+MIGRATION=$(cd "$(dirname "$0")/.." && pwd)/deploy/sql/block-forensics.sql
+"$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -v ON_ERROR_STOP=1 -q \
+    -f "$MIGRATION"
+"$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -v ON_ERROR_STOP=1 -q \
+    -f "$MIGRATION"
+# Keep blocks_xec_nocoin_test at the plain Go schema to exercise the pool's
+# fallback path when the migration has not been applied.
+"$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -v ON_ERROR_STOP=1 -q <<'SQL'
+DO $$
+DECLARE c text;
+BEGIN
+    FOR c IN SELECT column_name FROM information_schema.columns
+             WHERE table_name = 'blocks_xec_nocoin_test' AND column_name LIKE 'spc\_%'
+    LOOP
+        EXECUTE format('ALTER TABLE blocks_xec_nocoin_test DROP COLUMN %I', c);
+    END LOOP;
+END $$;
 SQL
 
 run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 0 2

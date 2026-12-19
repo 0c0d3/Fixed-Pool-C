@@ -151,6 +151,149 @@ deploy apply --node-id primary $(config_args)
     fail "--node-id primary did not limit the edit to one node"
 pass "multi-host config requires and honours --node-id"
 
+# --- same-indent YAML sequence (R5) ----------------------------------------
+new_case sameindent
+cat > "$CASE/pool.yaml" <<'EOF'
+version: 1
+global:
+  log_level: info
+  api_enabled: false
+database:
+  enabled: false
+coins:
+  - symbol: DGB
+    pool_id: dgb_test
+    enabled: true
+    address: "DTestWalletAddress"
+    stratum:
+      port: 13334
+    nodes:
+    - id: primary
+      host: 127.0.0.1
+      port: 14022
+      user: rpcuser
+      password: "SAMEINDENT_SECRET"
+EOF
+# shellcheck disable=SC2046
+deploy apply $(config_args)
+"$BIN" --check-config "$CASE/pool.yaml" >/dev/null ||
+    fail "same-indent sequence edit does not parse"
+grep -q 'endpoint: "tcp://127.0.0.1:28332"' "$CASE/pool.yaml" ||
+    fail "same-indent sequence was not edited"
+check_no_secrets sameindent
+pass "YAML sequence at the same indent as nodes: is handled"
+
+# --- inline zmq mapping is expanded, not duplicated (R6) -------------------
+new_case inline
+python3 - "$CASE/pool.yaml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+text = text.replace("        weight: 1\n",
+                    "        weight: 1\n"
+                    "        zmq: {enabled: false, endpoint: \"tcp://old-host:1\"}\n",
+                    1)
+open(path, "w").write(text)
+PY
+# shellcheck disable=SC2046
+deploy apply $(config_args)
+"$BIN" --check-config "$CASE/pool.yaml" >/dev/null ||
+    fail "inline zmq expansion does not parse"
+[ "$(grep -c 'zmq:' "$CASE/pool.yaml")" -eq 2 ] ||
+    fail "inline zmq produced a duplicate key"
+grep -q 'tcp://old-host:1' "$CASE/pool.yaml" &&
+    fail "old inline endpoint was not replaced"
+pass "inline zmq mapping is expanded and updated"
+
+# --- restart policy and rollback-on-failure with fake services ------------
+fake_services() { # case
+    mkdir -p "$1/bin"
+    cat > "$1/bin/systemctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$SYSTEMCTL_LOG"
+case "$1" in
+    is-active) exit 0 ;;
+esac
+if [ "$1" = restart ] && [ -n "${FAIL_RESTART_MATCH:-}" ]; then
+    case "$2" in *"$FAIL_RESTART_MATCH"*) exit 1 ;; esac
+fi
+exit 0
+EOF
+    cat > "$1/bin/journalctl" <<'EOF'
+#!/bin/sh
+echo "zmq: subscribed to hashblock on $ZMQ_ENDPOINT"
+echo "zmq hashblock received coin=DGB, refreshing job"
+EOF
+    cat > "$1/bin/digibyte-cli" <<'EOF'
+#!/bin/sh
+n=$(cat "$HEIGHT_FILE" 2>/dev/null || echo 100)
+n=$((n + 1))
+echo "$n" > "$HEIGHT_FILE"
+echo "$n"
+EOF
+    chmod +x "$1/bin/systemctl" "$1/bin/journalctl" "$1/bin/digibyte-cli"
+    : > "$1/systemctl.log"
+    : > "$1/height"
+    export SYSTEMCTL_LOG="$1/systemctl.log" HEIGHT_FILE="$1/height"
+    export ZMQ_ENDPOINT=tcp://127.0.0.1:28332
+}
+
+new_case restarts
+fake_services "$CASE"
+# shellcheck disable=SC2046
+PATH="$CASE/bin:$PATH" deploy apply --pool-config "$CASE/pool.yaml" \
+    --node-conf "$CASE/digibyte.conf" --backup-dir "$CASE/backups" \
+    --pool-bin "$BIN" --node-cli "$CASE/bin/digibyte-cli"
+grep -q "restart digibyted-dgb.service" "$CASE/systemctl.log" ||
+    fail "node was not restarted when its config changed"
+grep -q "restart spiral-pool-c@dgb.service" "$CASE/systemctl.log" ||
+    fail "pool was not restarted when its config changed"
+# Second run: both configs already configured -> no restart at all.
+BEFORE=$(wc -l < "$CASE/systemctl.log")
+PATH="$CASE/bin:$PATH" deploy apply --pool-config "$CASE/pool.yaml" \
+    --node-conf "$CASE/digibyte.conf" --backup-dir "$CASE/backups" \
+    --pool-bin "$BIN" --node-cli "$CASE/bin/digibyte-cli"
+[ "$(wc -l < "$CASE/systemctl.log")" -eq "$BEFORE" ] ||
+    fail "second apply restarted a service although nothing changed"
+# Only the pool config changes -> node must not be restarted.
+python3 - "$CASE/pool.yaml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+text = text.replace('        zmq:\n          enabled: true\n          endpoint: "tcp://127.0.0.1:28332"\n', "", 1)
+open(path, "w").write(text)
+PY
+NODE_BEFORE=$(grep -c "restart digibyted-dgb.service" "$CASE/systemctl.log" || true)
+PATH="$CASE/bin:$PATH" deploy apply --pool-config "$CASE/pool.yaml" \
+    --node-conf "$CASE/digibyte.conf" --backup-dir "$CASE/backups" \
+    --pool-bin "$BIN" --node-cli "$CASE/bin/digibyte-cli"
+NODE_AFTER=$(grep -c "restart digibyted-dgb.service" "$CASE/systemctl.log" || true)
+[ "$NODE_BEFORE" -eq "$NODE_AFTER" ] ||
+    fail "node was restarted although only the pool config changed"
+grep -q "pool config unchanged, pool not restarted" "$CASE/out.log" &&
+    fail "pool restart policy message is wrong"
+pass "restarts only the service whose config changed (and none when idle)"
+
+# A failing node restart must restore both configs and bring the pool back.
+new_case failrestart
+fake_services "$CASE"
+cp "$CASE/pool.yaml" "$CASE/pool.orig"
+cp "$CASE/digibyte.conf" "$CASE/node.orig"
+if FAIL_RESTART_MATCH=digibyted PATH="$CASE/bin:$PATH" deploy apply \
+        --pool-config "$CASE/pool.yaml" --node-conf "$CASE/digibyte.conf" \
+        --backup-dir "$CASE/backups" --pool-bin "$BIN" \
+        --node-cli "$CASE/bin/digibyte-cli"; then
+    fail "a failing node restart did not fail the apply"
+fi
+grep -q "rolled back" "$CASE/out.log" || fail "no rollback message on failure"
+cmp -s "$CASE/pool.yaml" "$CASE/pool.orig" ||
+    fail "failed apply did not restore the pool config"
+cmp -s "$CASE/digibyte.conf" "$CASE/node.orig" ||
+    fail "failed apply did not restore the node config"
+grep -q "restart spiral-pool-c@dgb.service" "$CASE/systemctl.log" ||
+    fail "rollback did not restart the pool"
+pass "post-edit failure restores configs and services automatically"
+
 if [ "$FAILS" -ne 0 ]; then
     echo "deploy tests: $FAILS failure(s)"
     exit 1

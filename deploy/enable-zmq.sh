@@ -141,6 +141,17 @@ journal_since() {
     journalctl -u "$POOL_SERVICE" --since "@$1" --no-pager -o cat 2>/dev/null || true
 }
 
+# Start of the current pool unit run, so a standalone `verify` still finds a
+# subscription logged hours ago (a fixed 10 min window produced false
+# failures). Falls back to 10 minutes when systemd cannot tell.
+service_start_epoch() {
+    local ts
+    ts=$(systemctl show -p ActiveEnterTimestamp --value "$POOL_SERVICE" 2>/dev/null || true)
+    if [ -n "$ts" ]; then
+        date -d "$ts" +%s 2>/dev/null || true
+    fi
+}
+
 wait_pool_subscribed() {
     local since=$1 deadline=$(( $(date +%s) + 90 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -182,26 +193,53 @@ verify_new_block() {
 
 do_verify() {
     local since=$1
-    local level
+    local level log_check=1
     derive_node_rpc
     level=$(sed -n 's/^[[:space:]]*log_level:[[:space:]]*\([a-zA-Z]*\).*/\1/p' \
         "$POOL_CONFIG" 2>/dev/null | head -1)
     case "$level" in
         warn|warning|error)
-            log "WARNING: global.log_level is '$level'; the ZMQ subscription and"
-            log "         refresh lines are logged at info, so verification may"
-            log "         not see them. Lower the level temporarily if needed."
+            log "verify: global.log_level is '$level', which hides the info ZMQ"
+            log "        lines; only node RPC and unit state are checked"
+            log_check=0
             ;;
     esac
     wait_node || die "node RPC did not come back"
+    if [ "$log_check" -eq 0 ]; then
+        systemctl is-active --quiet "$POOL_SERVICE" ||
+            die "pool unit $POOL_SERVICE is not active"
+        log "verification: pool unit active (journal checks skipped)"
+        return 0
+    fi
     wait_pool_subscribed "$since" || die "pool log has no ZMQ subscription for $ENDPOINT"
     log "verification: pool subscribed to hashblock on $ENDPOINT"
     verify_new_block "$since"
 }
 
 # --- rollback ------------------------------------------------------------
+# Atomically put a backup file back over the live path: same-directory temp
+# file + rename, keeping the live file's mode/owner when it exists.
+restore_file() {
+    local src=$1 dst=$2 tmp
+    tmp=$(mktemp "$(dirname "$dst")/.restore.XXXXXX")
+    cat "$src" > "$tmp"
+    if [ -e "$dst" ]; then
+        chmod "$(stat -c %a "$dst")" "$tmp" 2>/dev/null || true
+        chown "$(stat -c %u:%g "$dst")" "$tmp" 2>/dev/null || true
+    fi
+    mv -f "$tmp" "$dst"
+}
+
+restore_backup() {
+    local bk=$1
+    restore_file "$bk/pool.yaml" "$POOL_CONFIG"
+    restore_file "$bk/node.conf" "$NODE_CONF"
+    log "restored $POOL_CONFIG and $NODE_CONF from $bk"
+}
+
 do_rollback() {
     local dir=${ROLLBACK_DIR:-}
+    local pool_diff=0 node_diff=0
     if [ -z "$dir" ]; then
         dir=$(ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort | tail -1 || true)
     fi
@@ -214,34 +252,64 @@ do_rollback() {
         log "rollback: dry run, would restore $POOL_CONFIG and $NODE_CONF"
         return 0
     fi
-    cat "$dir/pool.yaml" > "$POOL_CONFIG"
-    cat "$dir/node.conf" > "$NODE_CONF"
-    log "rollback: configs restored"
+    cmp -s "$dir/pool.yaml" "$POOL_CONFIG" || pool_diff=1
+    cmp -s "$dir/node.conf" "$NODE_CONF" || node_diff=1
+    restore_backup "$dir"
     if [ "$NO_RESTART" -eq 1 ]; then
         log "rollback: --no-restart, services untouched"
         return 0
     fi
+    if [ "$pool_diff" -eq 0 ] && [ "$node_diff" -eq 0 ]; then
+        log "rollback: configs already match the backup, services untouched"
+        return 0
+    fi
     derive_node_rpc
-    systemctl restart "$NODE_SERVICE"
-    wait_node || die "node RPC did not come back after rollback"
-    systemctl restart "$POOL_SERVICE"
-    sleep 3
-    systemctl is-active --quiet "$POOL_SERVICE" ||
-        die "pool service did not come back after rollback"
-    log "rollback: services restarted (node then pool)"
+    if [ "$node_diff" -eq 1 ]; then
+        systemctl restart "$NODE_SERVICE"
+        wait_node || die "node RPC did not come back after rollback"
+    fi
+    if [ "$pool_diff" -eq 1 ] || [ "$node_diff" -eq 1 ]; then
+        systemctl restart "$POOL_SERVICE"
+        sleep 3
+        systemctl is-active --quiet "$POOL_SERVICE" ||
+            die "pool service did not come back after rollback"
+    fi
+    log "rollback: done (node restarted: $node_diff, pool restarted: $pool_diff)"
 }
 
 # --- apply ---------------------------------------------------------------
-restore_backup() {
-    local bk=$1
+# Any failure after the edits must not leave the node down with the new
+# config: restore both files and bring the services back on the old config.
+apply_rollback() {
+    local bk=$1 node_restarted=$2 reason=$3
 
-    cat "$bk/pool.yaml" > "$POOL_CONFIG"
-    cat "$bk/node.conf" > "$NODE_CONF"
-    log "apply: restored $POOL_CONFIG and $NODE_CONF from $bk"
+    log "apply: FAILED: $reason"
+    log "apply: restoring the previous configs from $bk"
+    restore_backup "$bk"
+    if [ "$NO_RESTART" -eq 1 ]; then
+        die "apply failed; configs restored, services untouched"
+    fi
+    if [ "$node_restarted" -eq 1 ]; then
+        log "apply: restarting node with the previous config"
+        if systemctl restart "$NODE_SERVICE"; then
+            wait_node || log "WARNING: node RPC did not come back after rollback"
+        else
+            log "WARNING: node restart failed after rollback; check: systemctl status $NODE_SERVICE"
+        fi
+    fi
+    log "apply: restarting pool with the previous config"
+    if systemctl restart "$POOL_SERVICE"; then
+        sleep 2
+        systemctl is-active --quiet "$POOL_SERVICE" ||
+            log "WARNING: pool service is not active after rollback"
+    else
+        log "WARNING: pool restart failed after rollback; check: systemctl status $POOL_SERVICE"
+    fi
+    die "apply failed and was rolled back ($reason)"
 }
 
 do_apply() {
-    local stamp bk pool_out node_out pool_changed node_changed since
+    local stamp bk pool_out node_out pool_changed node_changed since node_restarted
 
     [ -r "$POOL_CONFIG" ] || die "pool config $POOL_CONFIG is not readable"
     [ -r "$NODE_CONF" ] || die "node config $NODE_CONF is not readable"
@@ -306,7 +374,9 @@ do_apply() {
     log "apply: edited pool config passes --check-config"
 
     if [ "${pool_changed:-0}" = "0" ] && [ "${node_changed:-0}" = "0" ]; then
-        log "apply: ZMQ was already configured for $ENDPOINT (backup kept)"
+        log "apply: ZMQ was already configured for $ENDPOINT; nothing to change"
+        log "       (backup kept at $bk)"
+        return 0
     fi
     if [ "$NO_RESTART" -eq 1 ]; then
         log "apply: --no-restart, services untouched (rollback: $0 rollback $bk)"
@@ -314,16 +384,32 @@ do_apply() {
     fi
     derive_node_rpc
     since=$(date +%s)
-    log "apply: restarting node $NODE_SERVICE"
-    systemctl restart "$NODE_SERVICE"
-    wait_node || die "node RPC did not come back; rollback with: $0 rollback $bk"
-    log "apply: node RPC is back, restarting pool $POOL_SERVICE"
-    systemctl restart "$POOL_SERVICE"
+    node_restarted=0
+    if [ "${node_changed:-0}" != "0" ]; then
+        log "apply: restarting node $NODE_SERVICE"
+        if ! systemctl restart "$NODE_SERVICE"; then
+            apply_rollback "$bk" 1 "node restart failed"
+        fi
+        node_restarted=1
+        if ! wait_node; then
+            apply_rollback "$bk" 1 "node RPC did not come back"
+        fi
+        log "apply: node RPC is back"
+    else
+        log "apply: node config unchanged, node not restarted"
+    fi
+    if [ "${pool_changed:-0}" != "0" ]; then
+        log "apply: restarting pool $POOL_SERVICE"
+        if ! systemctl restart "$POOL_SERVICE"; then
+            apply_rollback "$bk" "$node_restarted" "pool restart failed"
+        fi
+    else
+        # A node restart alone reconnects the existing ZMQ subscription (the
+        # publisher socket is recreated), so the pool keeps running.
+        log "apply: pool config unchanged, pool not restarted"
+    fi
     if ! do_verify "$since"; then
-        log "apply: configs are applied but verification failed."
-        log "       inspect: journalctl -u $POOL_SERVICE -n 100"
-        log "       rollback: sudo bash $0 rollback $bk"
-        exit 1
+        apply_rollback "$bk" "$node_restarted" "verification failed"
     fi
     log "apply: OK. Rollback: sudo bash $0 rollback $bk"
 }
@@ -331,7 +417,8 @@ do_apply() {
 case "$ACTION" in
     apply) do_apply ;;
     verify)
-        since=$(date -d '-10 minutes' +%s 2>/dev/null || echo $(( $(date +%s) - 600 )))
+        since=$(service_start_epoch)
+        [ -n "$since" ] || since=$(( $(date +%s) - 600 ))
         do_verify "$since"
         ;;
     rollback) do_rollback ;;
