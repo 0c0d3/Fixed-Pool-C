@@ -208,12 +208,25 @@ pass "inline zmq mapping is expanded and updated"
 # --- restart policy and rollback-on-failure with fake services ------------
 fake_services() { # case
     mkdir -p "$1/bin"
+    : > "$1/systemctl.log"
+    : > "$1/height"
+    # A realistic journal: it starts with an old subscription line and the
+    # fake journalctl honours --since, so a check that expects a *new* line
+    # cannot be satisfied by the pool's startup from hours ago.
+    : > "$1/journal.log"
+    echo "1000 zmq: subscribed to hashblock on tcp://127.0.0.1:28332" >> "$1/journal.log"
     cat > "$1/bin/systemctl" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$SYSTEMCTL_LOG"
 case "$1" in
     is-active) exit 0 ;;
+    show) exit 0 ;;
 esac
+if [ "$1" = restart ] && [ "$2" = "$POOL_SERVICE" ]; then
+    if [ "${POOL_RESTART_EMITS_SUB:-1}" = 1 ]; then
+        echo "$(date +%s) zmq: subscribed to hashblock on $ZMQ_ENDPOINT" >> "$JOURNAL_FILE"
+    fi
+fi
 if [ "$1" = restart ] && [ -n "${FAIL_RESTART_MATCH:-}" ]; then
     case "$2" in *"$FAIL_RESTART_MATCH"*) exit 1 ;; esac
 fi
@@ -221,21 +234,35 @@ exit 0
 EOF
     cat > "$1/bin/journalctl" <<'EOF'
 #!/bin/sh
-echo "zmq: subscribed to hashblock on $ZMQ_ENDPOINT"
-echo "zmq hashblock received coin=DGB, refreshing job"
+# Emulates `journalctl -u UNIT --since @EPOCH --no-pager -o cat`.
+since=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --since) since=${2#@}; shift ;;
+    esac
+    shift
+done
+while read -r epoch rest; do
+    [ -n "$epoch" ] || continue
+    if [ "$epoch" -ge "$since" ]; then
+        printf '%s\n' "$rest"
+    fi
+done < "$JOURNAL_FILE"
 EOF
     cat > "$1/bin/digibyte-cli" <<'EOF'
 #!/bin/sh
+echo "$(date +%s) zmq hashblock received coin=DGB, refreshing job" >> "$JOURNAL_FILE"
 n=$(cat "$HEIGHT_FILE" 2>/dev/null || echo 100)
 n=$((n + 1))
 echo "$n" > "$HEIGHT_FILE"
 echo "$n"
 EOF
     chmod +x "$1/bin/systemctl" "$1/bin/journalctl" "$1/bin/digibyte-cli"
-    : > "$1/systemctl.log"
-    : > "$1/height"
     export SYSTEMCTL_LOG="$1/systemctl.log" HEIGHT_FILE="$1/height"
+    export JOURNAL_FILE="$1/journal.log"
     export ZMQ_ENDPOINT=tcp://127.0.0.1:28332
+    export POOL_SERVICE=spiral-pool-c@dgb.service
+    export SP_ZMQ_VERIFY_TIMEOUT=2 SP_ZMQ_BLOCK_POLL=1
 }
 
 new_case restarts
@@ -273,6 +300,46 @@ NODE_AFTER=$(grep -c "restart digibyted-dgb.service" "$CASE/systemctl.log" || tr
 grep -q "pool config unchanged, pool not restarted" "$CASE/out.log" &&
     fail "pool restart policy message is wrong"
 pass "restarts only the service whose config changed (and none when idle)"
+
+# --- node-only change: no pool restart, so no fresh subscription line (F2) -
+new_case nodeonly
+fake_services "$CASE"
+# shellcheck disable=SC2046
+PATH="$CASE/bin:$PATH" deploy apply --pool-config "$CASE/pool.yaml" \
+    --node-conf "$CASE/digibyte.conf" --backup-dir "$CASE/backups" \
+    --pool-bin "$BIN" --node-cli "$CASE/bin/digibyte-cli"
+POOL_BEFORE=$(grep -c "restart spiral-pool-c@dgb.service" "$CASE/systemctl.log" || true)
+sed -i '/zmqpubhashblock/d' "$CASE/digibyte.conf"
+if ! PATH="$CASE/bin:$PATH" deploy apply --pool-config "$CASE/pool.yaml" \
+        --node-conf "$CASE/digibyte.conf" --backup-dir "$CASE/backups" \
+        --pool-bin "$BIN" --node-cli "$CASE/bin/digibyte-cli"; then
+    fail "node-only apply failed verification although the pool was not restarted"
+fi
+POOL_AFTER=$(grep -c "restart spiral-pool-c@dgb.service" "$CASE/systemctl.log" || true)
+[ "$POOL_BEFORE" -eq "$POOL_AFTER" ] ||
+    fail "node-only apply restarted the pool"
+grep -q "restart digibyted-dgb.service" "$CASE/systemctl.log" ||
+    fail "node-only apply did not restart the node"
+pass "node-only apply verifies through the next block without restarting the pool"
+
+# --- verification failure rolls back instead of just exiting (F1) ----------
+new_case verifyfail
+fake_services "$CASE"
+cp "$CASE/pool.yaml" "$CASE/pool.orig"
+cp "$CASE/digibyte.conf" "$CASE/node.orig"
+if POOL_RESTART_EMITS_SUB=0 PATH="$CASE/bin:$PATH" deploy apply \
+        --pool-config "$CASE/pool.yaml" --node-conf "$CASE/digibyte.conf" \
+        --backup-dir "$CASE/backups" --pool-bin "$BIN" \
+        --node-cli "$CASE/bin/digibyte-cli"; then
+    fail "apply reported OK although the pool never logged a subscription"
+fi
+grep -q "rolled back" "$CASE/out.log" ||
+    fail "verification failure did not report a rollback"
+cmp -s "$CASE/pool.yaml" "$CASE/pool.orig" ||
+    fail "verification failure did not restore the pool config"
+cmp -s "$CASE/digibyte.conf" "$CASE/node.orig" ||
+    fail "verification failure did not restore the node config"
+pass "verification failure restores configs and services (F1)"
 
 # A failing node restart must restore both configs and bring the pool back.
 new_case failrestart

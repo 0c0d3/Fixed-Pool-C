@@ -97,10 +97,16 @@ That command:
 4. validates the edited pool config with `spiral-pool-c --check-config` and
    restores both backups if it does not parse;
 5. restarts only the service whose config changed (node first, then pool),
-   waits for RPC/startup, and on any failure restores both backups and brings
-   the services back on the previous config;
-6. verifies `zmq: subscribed to hashblock on ...` in the pool log and waits for
-   the next block to confirm `zmq hashblock received coin=DGB, refreshing job`.
+   waits for RPC/startup, and on any command failure after the edits restores
+   both backups and brings the services back on the previous config;
+6. verifies `zmq: subscribed to hashblock on ...` in the pool log (only when
+   the pool was restarted; a node-only change is proven by the next block) and
+   waits for the next block to confirm
+   `zmq hashblock received coin=DGB, refreshing job`.
+
+A standalone `verify` starts its journal window at the unit's start time, not
+a fixed 10 minutes. `rollback` restores both files but restarts only the unit
+whose config actually differs.
 
 Nothing is printed from either config; the script only reports paths,
 structure and the endpoint.

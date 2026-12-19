@@ -750,7 +750,7 @@ static const char *CONFIG_OK =
     "    pool_id: xec_test\n"
     "    enabled: true\n"
     "    coinbase_text: \"Spiral Pool\"\n"
-    "    fee_address: \"D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z\"\n"
+    "    fee_address: \"ecash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhd4\"\n"
     "    fee_percent: 1.0\n"
     "    stratum:\n"
     "      port: 3333\n"
@@ -791,7 +791,7 @@ static void test_config(void)
     CHECK(cfg->coins[0].test_template.merkle_count == 1);
     CHECK(cfg->coins[0].fee_percent == 1.0);
     CHECK(strcmp(cfg->coins[0].fee_address,
-                 "D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z") == 0);
+                 "ecash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhd4") == 0);
     CHECK(cfg->global.log_level == SP_LOG_DEBUG);
     CHECK(cfg->db.async == 1); /* C extension default: async writer on */
     CHECK(cfg->coins[0].vardiff_enabled == 1); /* vardiff on by default (QW-02) */
@@ -849,7 +849,7 @@ static void test_config(void)
     {
         /* ...and a fee needs an address. */
         char bad[8192];
-        const char *old = "fee_address: \"D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z\"";
+        const char *old = "fee_address: \"ecash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhd4\"";
         const char *neu = "fee_address: \"\"";
         const char *pos = strstr(CONFIG_OK, old);
         int n;

@@ -125,6 +125,53 @@ fi
 cmp -s "$CASE/pool.yaml" "$CASE/pool.orig" || fail "invalid input modified the config"
 pass "invalid fee_percent rejected without touching the config"
 
+# --- invalid fee address is rejected by --check-config (F3) --------------
+new_case badaddr
+cp "$CASE/pool.yaml" "$CASE/pool.orig"
+if fee apply --fee-address "NotAValidAddress123" $(fee_args); then
+    fail "an invalid fee address was accepted"
+fi
+cmp -s "$CASE/pool.yaml" "$CASE/pool.orig" ||
+    fail "invalid fee address modified the config"
+pass "invalid fee address rejected before the live config changes"
+
+# --- symlinked config keeps the link and mode (F4) -------------------------
+new_case symlink
+mv "$CASE/pool.yaml" "$CASE/real.yaml"
+ln -s real.yaml "$CASE/pool.yaml"
+chmod 640 "$CASE/real.yaml"
+# shellcheck disable=SC2046
+fee apply $(fee_args)
+[ -L "$CASE/pool.yaml" ] || fail "apply replaced the config symlink"
+grep -q 'fee_percent: 1$' "$CASE/real.yaml" ||
+    fail "apply did not update the symlink target"
+[ "$(stat -c %a "$CASE/real.yaml")" = "640" ] ||
+    fail "apply did not preserve the config mode"
+pass "symlinked config is edited through the link (mode preserved)"
+
+# --- non-root dry run in a non-writable config directory (F7) -------------
+new_case dryrun_ro
+chmod 500 "$CASE"
+if ! fee apply --dry-run $(fee_args); then
+    fail "dry run failed in a read-only config directory"
+fi
+chmod 700 "$CASE"
+pass "dry run needs no write access to the config directory"
+
+# --- missing final newline does not concatenate the inserted key (F6) -----
+new_case noeol
+printf 'coins:\n  - symbol: DGB\n    pool_id: dgb_test\n    address: "DTestWalletAddress"' \
+    > "$CASE/pool.yaml"
+python3 "$ROOT/deploy/pool_fee_config.py" render --pool-config "$CASE/pool.yaml" \
+    --out "$CASE/out.yaml" --coin DGB --fee-percent 1 \
+    --fee-address D8L5M5ig4zq6BEYfMgLJvwZuaBxaCD3HNr \
+    --coinbase-text "0c0d3 pool" >/dev/null
+grep -q 'address: "DTestWalletAddress"$' "$CASE/out.yaml" ||
+    fail "inserted key was concatenated onto the last line"
+grep -q '^    fee_percent: 1$' "$CASE/out.yaml" ||
+    fail "fee_percent was not inserted as its own line"
+pass "missing final newline is handled before insertion"
+
 # --- a failing restart rolls back automatically ---------------------------
 new_case failrestart
 mkdir -p "$CASE/bin"
@@ -144,6 +191,47 @@ fi
 grep -q "rolled back" "$CASE/out.log" || fail "no rollback message on failure"
 cmp -s "$CASE/pool.yaml" "$CASE/pool.orig" || fail "failed apply did not restore the config"
 pass "post-edit failure restores the config automatically"
+
+# --- the stratum tag probe reads the live coinbase (F3) -------------------
+new_case probe
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+APIPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+python3 - "$ROOT/config/test-static.yaml" "$CASE/pool.yaml" "$PORT" "$APIPORT" <<'PY'
+import sys
+src, dst, port, api = sys.argv[1:5]
+text = open(src).read().replace("port: 3333", "port: " + port, 1)
+text = text.replace("api_port: 8090", "api_port: " + api, 1)
+open(dst, "w").write(text)
+PY
+"$BIN" -config "$CASE/pool.yaml" > "$CASE/pool.log" 2>&1 &
+POOLPID=$!
+if python3 - "$PORT" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+for _ in range(100):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+        sys.exit(0)
+    except OSError:
+        time.sleep(0.1)
+sys.exit(1)
+PY
+then
+    if python3 "$ROOT/deploy/pool_fee_config.py" stratum-tag --port "$PORT" \
+            --expect-tag "SpiralPool"; then
+        pass "stratum tag probe finds the live coinbase tag"
+    else
+        fail "stratum tag probe did not find the live coinbase tag"
+    fi
+    if python3 "$ROOT/deploy/pool_fee_config.py" stratum-tag --port "$PORT" \
+            --expect-tag "wrong tag"; then
+        fail "stratum tag probe accepted a wrong tag"
+    fi
+else
+    fail "the test pool did not listen for the tag probe"
+fi
+kill "$POOLPID" 2>/dev/null || true
+wait "$POOLPID" 2>/dev/null || true
 
 if [ "$FAILS" -ne 0 ]; then
     echo "fee tests: $FAILS failure(s)"

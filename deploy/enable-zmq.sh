@@ -56,7 +56,15 @@ NO_RESTART=0
 log() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
+# Print the leading comment header after the shebang, without code lines.
+usage() {
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+}
+
+# Follow symlinks so edits/restores change the config target, not the link.
+resolve_path() {
+    readlink -f "$1" 2>/dev/null || printf '%s' "$1"
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -153,7 +161,9 @@ service_start_epoch() {
 }
 
 wait_pool_subscribed() {
-    local since=$1 deadline=$(( $(date +%s) + 90 ))
+    local since=$1
+    local timeout=${SP_ZMQ_VERIFY_TIMEOUT:-90}
+    local deadline=$(( $(date +%s) + timeout ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
         if journal_since "$since" | grep -Fq "zmq: subscribed to hashblock on $ENDPOINT"; then
             return 0
@@ -164,12 +174,17 @@ wait_pool_subscribed() {
 }
 
 verify_new_block() {
-    local since=$1 tip0 tip deadline
-    tip0=$(node_rpc getblockcount) || die "cannot read node height"
+    local since=$1
+    local poll=${SP_ZMQ_BLOCK_POLL:-5}
+    local tip0 tip deadline
+    if ! tip0=$(node_rpc getblockcount); then
+        log "verify: cannot read node height"
+        return 1
+    fi
     log "verification: waiting for a new block (tip $tip0, up to ${WAIT_BLOCK}s)"
     deadline=$(( $(date +%s) + WAIT_BLOCK ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        sleep 5
+        sleep "$poll"
         tip=$(node_rpc getblockcount 2>/dev/null || echo "$tip0")
         if [ "$tip" -gt "$tip0" ]; then
             # The ZMQ callback runs right after the node announces the block.
@@ -191,8 +206,15 @@ verify_new_block() {
     return 1
 }
 
+# Verify the deployment. sub_since bounds the "subscribed" line, event_since
+# the "hashblock received" line, and need_sub is 0 when the pool was not
+# restarted (the subscription is then proven by the next block instead of a
+# fresh log line). Returns 1 instead of exiting so the apply path can roll
+# back; the standalone verify action turns that into a fatal error.
 do_verify() {
-    local since=$1
+    local sub_since=$1
+    local event_since=$2
+    local need_sub=$3
     local level log_check=1
     derive_node_rpc
     level=$(sed -n 's/^[[:space:]]*log_level:[[:space:]]*\([a-zA-Z]*\).*/\1/p' \
@@ -204,16 +226,28 @@ do_verify() {
             log_check=0
             ;;
     esac
-    wait_node || die "node RPC did not come back"
+    if ! wait_node; then
+        log "verify: node RPC did not come back"
+        return 1
+    fi
     if [ "$log_check" -eq 0 ]; then
-        systemctl is-active --quiet "$POOL_SERVICE" ||
-            die "pool unit $POOL_SERVICE is not active"
+        if ! systemctl is-active --quiet "$POOL_SERVICE"; then
+            log "verify: pool unit $POOL_SERVICE is not active"
+            return 1
+        fi
         log "verification: pool unit active (journal checks skipped)"
         return 0
     fi
-    wait_pool_subscribed "$since" || die "pool log has no ZMQ subscription for $ENDPOINT"
-    log "verification: pool subscribed to hashblock on $ENDPOINT"
-    verify_new_block "$since"
+    if [ "$need_sub" -eq 1 ]; then
+        if ! wait_pool_subscribed "$sub_since"; then
+            log "verify: pool log has no ZMQ subscription for $ENDPOINT since @$sub_since"
+            return 1
+        fi
+        log "verification: pool subscribed to hashblock on $ENDPOINT"
+    else
+        log "verification: pool not restarted; the next block proves the subscription"
+    fi
+    verify_new_block "$event_since"
 }
 
 # --- rollback ------------------------------------------------------------
@@ -221,6 +255,7 @@ do_verify() {
 # file + rename, keeping the live file's mode/owner when it exists.
 restore_file() {
     local src=$1 dst=$2 tmp
+    dst=$(resolve_path "$dst")
     tmp=$(mktemp "$(dirname "$dst")/.restore.XXXXXX")
     cat "$src" > "$tmp"
     if [ -e "$dst" ]; then
@@ -241,12 +276,14 @@ do_rollback() {
     local dir=${ROLLBACK_DIR:-}
     local pool_diff=0 node_diff=0
     if [ -z "$dir" ]; then
-        dir=$(ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort | tail -1 || true)
+        dir=$(ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort -V | tail -1 || true)
     fi
     [ -n "$dir" ] && [ -d "$dir" ] || die "no backup found under $BACKUP_ROOT"
     [ -r "$dir/meta.env" ] || die "$dir/meta.env missing"
     # shellcheck disable=SC1090
     . "$dir/meta.env"
+    POOL_CONFIG=$(resolve_path "$POOL_CONFIG")
+    NODE_CONF=$(resolve_path "$NODE_CONF")
     log "rollback: using backup $dir"
     if [ "$DRY_RUN" -eq 1 ]; then
         log "rollback: dry run, would restore $POOL_CONFIG and $NODE_CONF"
@@ -267,12 +304,16 @@ do_rollback() {
     if [ "$node_diff" -eq 1 ]; then
         systemctl restart "$NODE_SERVICE"
         wait_node || die "node RPC did not come back after rollback"
+    else
+        log "rollback: node config unchanged, node not restarted"
     fi
-    if [ "$pool_diff" -eq 1 ] || [ "$node_diff" -eq 1 ]; then
+    if [ "$pool_diff" -eq 1 ]; then
         systemctl restart "$POOL_SERVICE"
         sleep 3
         systemctl is-active --quiet "$POOL_SERVICE" ||
             die "pool service did not come back after rollback"
+    else
+        log "rollback: pool config unchanged, pool not restarted"
     fi
     log "rollback: done (node restarted: $node_diff, pool restarted: $pool_diff)"
 }
@@ -310,18 +351,15 @@ apply_rollback() {
 
 do_apply() {
     local stamp bk pool_out node_out pool_changed node_changed since node_restarted
+    local n=1
+    local need_sub=0
 
     [ -r "$POOL_CONFIG" ] || die "pool config $POOL_CONFIG is not readable"
     [ -r "$NODE_CONF" ] || die "node config $NODE_CONF is not readable"
+    # Edit the symlink target, never replace the link with a regular file.
+    POOL_CONFIG=$(resolve_path "$POOL_CONFIG")
+    NODE_CONF=$(resolve_path "$NODE_CONF")
     stamp=$(date +%Y%m%d-%H%M%S)
-    bk=$BACKUP_ROOT/$stamp
-    # Two runs in the same second must never reuse (and overwrite) a backup.
-    local n=1
-    while [ -e "$bk" ]; do
-        bk=$BACKUP_ROOT/$stamp-$n
-        n=$((n + 1))
-    done
-
     if [ "$DRY_RUN" -eq 1 ]; then
         log "apply: dry run on $POOL_CONFIG and $NODE_CONF (endpoint $ENDPOINT)"
         python3 "$HELPER" pool-apply --pool-config "$POOL_CONFIG" --coin "$COIN" \
@@ -331,8 +369,19 @@ do_apply() {
         return 0
     fi
 
-    mkdir -p "$bk"
-    chmod 700 "$BACKUP_ROOT" "$bk"
+    # mkdir (not mkdir -p) makes the timestamp+suffix allocation atomic, so
+    # two concurrent runs can never share one backup directory.
+    mkdir -p "$BACKUP_ROOT"
+    chmod 700 "$BACKUP_ROOT"
+    bk=$BACKUP_ROOT/$stamp
+    while ! mkdir "$bk" 2>/dev/null; do
+        bk=$BACKUP_ROOT/$stamp-$n
+        n=$((n + 1))
+        if [ "$n" -gt 1000 ]; then
+            die "cannot allocate a backup directory under $BACKUP_ROOT"
+        fi
+    done
+    chmod 700 "$bk"
     cp -p "$POOL_CONFIG" "$bk/pool.yaml"
     cp -p "$NODE_CONF" "$bk/node.conf"
     chmod 600 "$bk/pool.yaml" "$bk/node.conf"
@@ -408,7 +457,10 @@ do_apply() {
         # publisher socket is recreated), so the pool keeps running.
         log "apply: pool config unchanged, pool not restarted"
     fi
-    if ! do_verify "$since"; then
+    if [ "${pool_changed:-0}" != "0" ]; then
+        need_sub=1
+    fi
+    if ! do_verify "$since" "$since" "$need_sub"; then
         apply_rollback "$bk" "$node_restarted" "verification failed"
     fi
     log "apply: OK. Rollback: sudo bash $0 rollback $bk"
@@ -419,7 +471,7 @@ case "$ACTION" in
     verify)
         since=$(service_start_epoch)
         [ -n "$since" ] || since=$(( $(date +%s) - 600 ))
-        do_verify "$since"
+        do_verify "$since" "$(date +%s)" 1 || die "verification failed"
         ;;
     rollback) do_rollback ;;
     *) die "unknown action $ACTION" ;;

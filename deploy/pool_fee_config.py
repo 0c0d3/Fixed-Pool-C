@@ -90,6 +90,10 @@ def cmd_render(args):
             changed.append(key)
 
     if missing:
+        # A missing final newline would concatenate the inserted key onto the
+        # last line (invalid YAML), same guard as the node conf editor.
+        if lines and not lines[-1].endswith(("\n", "\r\n")):
+            lines[-1] += eol_of(lines)
         # Insert before the first nested section so the keys stay readable,
         # otherwise at the end of the coin block (still a direct child).
         anchor = coin_end

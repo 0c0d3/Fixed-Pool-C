@@ -33,7 +33,8 @@
 #   --dry-run            plan only; no writes, backups or restarts
 #   --no-restart         edit only (used by tests)
 #   --no-probe           skip the stratum coinbase-tag probe
-#   --strict-probe       treat a probe failure as an apply failure (rollback)
+#   --strict-probe       probe failure fails the apply (default)
+#   --lenient-probe      only warn when the probe fails
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -50,12 +51,22 @@ COINBASE_TEXT="0c0d3 pool"
 DRY_RUN=0
 NO_RESTART=0
 PROBE=1
-STRICT_PROBE=0
+# Strict by default: a probe that cannot see the new tag means the running
+# pool did not pick up the config, which must fail (and roll back) the apply.
+STRICT_PROBE=1
 
 log() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-usage() { sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; }
+# Print the leading comment header after the shebang, without code lines.
+usage() {
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+}
+
+# Follow symlinks so edits/restores change the config target, not the link.
+resolve_path() {
+    readlink -f "$1" 2>/dev/null || printf '%s' "$1"
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -72,6 +83,7 @@ while [ $# -gt 0 ]; do
         --no-restart) NO_RESTART=1 ;;
         --no-probe) PROBE=0 ;;
         --strict-probe) STRICT_PROBE=1 ;;
+        --lenient-probe) STRICT_PROBE=0 ;;
         -h|--help) usage; exit 0 ;;
         /*) ACTION=rollback; ROLLBACK_DIR=$1 ;;
         *) die "unknown argument: $1 (see --help)" ;;
@@ -108,6 +120,7 @@ journal_since() {
 
 restore_file() {
     local src=$1 dst=$2 tmp
+    dst=$(resolve_path "$dst")
     tmp=$(mktemp "$(dirname "$dst")/.restore.XXXXXX")
     cat "$src" > "$tmp"
     if [ -e "$dst" ]; then
@@ -180,12 +193,24 @@ rollback_after_failure() {
 }
 
 do_apply() {
-    local tmp stamp bk out changed since log_check level
+    local tmp stamp bk out changed since log_check level tmpdir
+    local n=1
 
     [ -r "$POOL_CONFIG" ] || die "pool config $POOL_CONFIG is not readable"
-    tmp=$(mktemp "$(dirname "$POOL_CONFIG")/.pool-fee.XXXXXX")
-    # shellcheck disable=SC2064
-    trap "rm -f '$tmp'" EXIT INT TERM
+    # Edit the symlink target, never replace the link with a regular file.
+    POOL_CONFIG=$(resolve_path "$POOL_CONFIG")
+    if [ "$DRY_RUN" -eq 1 ]; then
+        # A dry run may run as non-root: render into a user-writable dir
+        # instead of next to the (root-only) live config.
+        tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/sp-fee-dry.XXXXXX")
+        tmp=$tmpdir/pool.yaml
+        # shellcheck disable=SC2064
+        trap "rm -rf '$tmpdir'" EXIT INT TERM
+    else
+        tmp=$(mktemp "$(dirname "$POOL_CONFIG")/.pool-fee.XXXXXX")
+        # shellcheck disable=SC2064
+        trap "rm -f '$tmp'" EXIT INT TERM
+    fi
     out=$(python3 "$HELPER" render --pool-config "$POOL_CONFIG" --out "$tmp" \
         --coin "$COIN_UC" --fee-percent "$FEE_PERCENT" \
         --fee-address "$FEE_ADDRESS" --coinbase-text "$COINBASE_TEXT") || \
@@ -202,14 +227,19 @@ do_apply() {
     fi
 
     stamp=$(date +%Y%m%d-%H%M%S)
+    # mkdir (not mkdir -p) makes timestamp+suffix allocation atomic: two
+    # concurrent runs can never share one backup directory.
+    mkdir -p "$BACKUP_ROOT"
+    chmod 700 "$BACKUP_ROOT"
     bk=$BACKUP_ROOT/$stamp
-    local n=1
-    while [ -e "$bk" ]; do
+    while ! mkdir "$bk" 2>/dev/null; do
         bk=$BACKUP_ROOT/$stamp-$n
         n=$((n + 1))
+        if [ "$n" -gt 1000 ]; then
+            die "cannot allocate a backup directory under $BACKUP_ROOT"
+        fi
     done
-    mkdir -p "$bk"
-    chmod 700 "$BACKUP_ROOT" "$bk"
+    chmod 700 "$bk"
     cp -p "$POOL_CONFIG" "$bk/pool.yaml"
     chmod 600 "$bk/pool.yaml"
     {
@@ -270,12 +300,13 @@ do_apply() {
 do_rollback() {
     local dir=${ROLLBACK_DIR:-} pool_diff=0
     if [ -z "$dir" ]; then
-        dir=$(ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort | tail -1 || true)
+        dir=$(ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort -V | tail -1 || true)
     fi
     [ -n "$dir" ] && [ -d "$dir" ] || die "no backup found under $BACKUP_ROOT"
     [ -r "$dir/meta.env" ] || die "$dir/meta.env missing"
     # shellcheck disable=SC1090
     . "$dir/meta.env"
+    POOL_CONFIG=$(resolve_path "$POOL_CONFIG")
     log "rollback: using backup $dir"
     if [ "$DRY_RUN" -eq 1 ]; then
         log "rollback: dry run, would restore $POOL_CONFIG"

@@ -12,6 +12,7 @@
 #include <yaml.h>
 
 #include "explorer.h"
+#include "job.h"
 
 #define CFG_MAX_FILE (4u * 1024u * 1024u)
 #define CFG_MAX_DEPTH 32
@@ -1487,6 +1488,20 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
                      "coin '%s': fee_percent %g set but fee_address is empty",
                      coin->symbol, coin->fee_percent);
             return -1;
+        }
+        /* --check-config used to accept any string here; the failure only
+         * surfaced when a job was built, after the pool was already live. */
+        if (coin->fee_address[0] != '\0') {
+            uint8_t script[SP_MAX_COINBASE];
+            size_t script_len = 0;
+
+            if (sp_address_to_script(coin->fee_address, coin->symbol, script,
+                                     sizeof(script), &script_len) != 0) {
+                snprintf(err, errcap,
+                         "coin '%s': fee_address '%s' is not a valid %s address",
+                         coin->symbol, coin->fee_address, coin->symbol);
+                return -1;
+            }
         }
         if (coin->stratum_v2_port != 0 && coin->extranonce2_size != 8) {
             /* sv2_session.c sizes every SV2 extranonce as 4 (prefix) + 8
