@@ -34,7 +34,7 @@ SAN_CORE_OBJS := $(filter-out $(SANBUILD)/main.o,$(SAN_OBJS))
 TSAN_OBJS := $(patsubst src/%.c,$(TSANBUILD)/%.o,$(SRCS))
 TSAN_CORE_OBJS := $(filter-out $(TSANBUILD)/main.o,$(TSAN_OBJS))
 
-.PHONY: all test test-asan tsan fuzz bench diff diff-asan clean
+.PHONY: all test test-asan tsan fuzz bench bench-extra diff diff-asan clean
 
 all: $(BUILD)/spiral-pool
 
@@ -227,6 +227,14 @@ fuzz: $(BUILD)/spiral-pool-asan
 
 bench: $(BUILD)/bench
 	./$(BUILD)/bench
+
+# Per-primitive latency breakdown (share target math, SHA256d, cached vs
+# uncached validation). See docs/TIMING-AUDIT.md.
+$(BUILD)/bench_extra: tests/bench_extra.c $(CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+bench-extra: $(BUILD)/bench_extra
+	./$(BUILD)/bench_extra
 
 # 60 s soak at the share rate equivalent to 1 EH/s at difficulty 65536.
 # Override with: make load LOAD_ARGS="--conns 144 --rate 7100 --duration 120"

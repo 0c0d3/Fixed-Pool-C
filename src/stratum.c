@@ -15,6 +15,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -25,6 +26,24 @@
 
 #include "db.h"
 #include "blocksubmit.h"
+#include "timing.h"
+
+/* Zero-cost when SP_TIMING is not defined: the timestamp variable and every
+ * probe disappear in the release build. */
+#ifdef SP_TIMING
+#define TM_T0() uint64_t _tm0 = sp_tm_now_ns(); uint64_t _tmlast = _tm0
+#define TM_MARK(slot)                                                          \
+    do {                                                                       \
+        uint64_t _tnow = sp_tm_now_ns();                                       \
+        sp_tm_add((slot), _tnow - _tmlast);                                     \
+        _tmlast = _tnow;                                                       \
+    } while (0)
+#define TM_END(slot) sp_tm_add((slot), sp_tm_now_ns() - _tm0)
+#else
+#define TM_T0() ((void)0)
+#define TM_MARK(slot) ((void)0)
+#define TM_END(slot) ((void)0)
+#endif
 #include "eventloop.h"
 #include "tls.h"
 #include "vardiff.h"
@@ -103,6 +122,14 @@ struct sp_session {
     time_t line_started; /* monotonic, for slowloris protection */
     atomic_int closing;
     struct sp_share_cache share_cache; /* session thread only */
+    /* Hot-path caches, private to the thread that runs this session. */
+    struct sp_job job_cache;
+    uint64_t job_cache_seq;
+    int job_cache_valid;
+    struct sp_target target_cache;
+    double target_cache_diff;
+    int target_cache_valid;
+    int wake_fd; /* thread-owned sessions: wakes poll() for queued output */
 
     int refs; /* protected by pool->sessions_lock */
     int unlinked; /* protected by pool->sessions_lock */
@@ -313,6 +340,27 @@ static void session_flush_tls(struct sp_session *s)
     pthread_mutex_unlock(&s->write_lock);
 }
 
+static void session_wake(struct sp_session *s)
+{
+    uint64_t one = 1;
+
+    if (s->wake_fd >= 0) {
+        /* EAGAIN just means a wakeup is already pending. */
+        ssize_t rc = write(s->wake_fd, &one, sizeof(one));
+        (void)rc;
+    }
+}
+
+static void session_wake_drain(struct sp_session *s)
+{
+    uint64_t v;
+
+    if (s->wake_fd >= 0) {
+        while (read(s->wake_fd, &v, sizeof(v)) > 0) {
+        }
+    }
+}
+
 static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
                              const char *b, size_t blen)
 {
@@ -339,6 +387,10 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
         }
         if (pthread_equal(pthread_self(), s->owner)) {
             session_flush_tls(s);
+        } else {
+            /* The owner flushes at the top of its poll loop; wake it now
+             * instead of waiting up to the poll timeout. */
+            session_wake(s);
         }
         return 0;
     }
@@ -429,6 +481,7 @@ static void send_response(struct sp_session *s, json_object *id, json_object *re
     if (resp == NULL) {
         return;
     }
+    TM_T0();
     json_object_object_add(resp, "id",
                            id != NULL ? json_object_get(id) : json_object_new_null());
     json_object_object_add(resp, "result",
@@ -437,7 +490,9 @@ static void send_response(struct sp_session *s, json_object *id, json_object *re
     json_object_object_add(resp, "error",
                            error != NULL ? json_object_get(error)
                                          : json_object_new_null());
+    TM_MARK(SP_TM_RESP_BUILD);
     session_send_json(s, resp);
+    TM_MARK(SP_TM_RESP_WRITE);
     json_object_put(resp);
 }
 
@@ -464,18 +519,23 @@ static void send_result_bool(struct sp_session *s, json_object *id, int value)
     json_object_put(b);
 }
 
-static void send_notify(struct sp_session *s, const struct sp_job *j, int clean)
+/* Serialize the mining.notify line for a job (without the trailing newline).
+ * The line is identical for every subscribed session, so a broadcast builds
+ * it once and writes it to each connection. Caller frees. */
+static char *notify_line(const struct sp_job *j, int clean, size_t *len_out)
 {
     json_object *msg = json_object_new_object();
     json_object *params = json_object_new_array();
     json_object *branches = json_object_new_array();
     char hexbuf[9];
+    char *line = NULL;
 
+    *len_out = 0;
     if (msg == NULL || params == NULL || branches == NULL) {
         json_object_put(msg);
         json_object_put(params);
         json_object_put(branches);
-        return;
+        return NULL;
     }
     json_object_object_add(msg, "id", json_object_new_null());
     json_object_object_add(msg, "method", json_object_new_string("mining.notify"));
@@ -495,8 +555,34 @@ static void send_notify(struct sp_session *s, const struct sp_job *j, int clean)
     json_object_array_add(params, json_object_new_string(hexbuf));
     json_object_array_add(params, json_object_new_boolean(clean ? 1 : 0));
     json_object_object_add(msg, "params", params);
-    session_send_json(s, msg);
+    {
+        const char *str =
+            json_object_to_json_string_ext(msg, JSON_C_TO_STRING_PLAIN);
+
+        if (str != NULL && strlen(str) <= 65536) {
+            line = strdup(str);
+            if (line != NULL) {
+                *len_out = strlen(line);
+            }
+        }
+    }
     json_object_put(msg);
+    return line;
+}
+
+static void send_notify(struct sp_session *s, const struct sp_job *j, int clean)
+{
+    size_t len = 0;
+    char *line;
+
+    TM_T0();
+    line = notify_line(j, clean, &len);
+    TM_MARK(SP_TM_NOTIFY_BUILD);
+    if (line != NULL) {
+        (void)session_raw_write(s, line, len, "\n", 1);
+        free(line);
+    }
+    TM_MARK(SP_TM_NOTIFY_WRITE);
 }
 
 /* Shares found with a previous (lower) difficulty right after a change are
@@ -960,8 +1046,12 @@ void sp_pool_note_share_sample(struct sp_pool *pool, const char *worker,
         sample->when = now;
         sample->difficulty = difficulty;
         sample->actual_difficulty = actual_difficulty;
-        snprintf(sample->worker, sizeof(sample->worker), "%s",
-                 worker != NULL ? worker : "");
+        if (worker != NULL) {
+            memcpy(sample->worker, worker, sizeof(sample->worker));
+            sample->worker[sizeof(sample->worker) - 1] = '\0';
+        } else {
+            sample->worker[0] = '\0';
+        }
         pool->share_sample_next = (pool->share_sample_next + 1) % SP_SHARE_SAMPLES;
         if (pool->share_sample_count < SP_SHARE_SAMPLES) {
             pool->share_sample_count++;
@@ -1143,7 +1233,7 @@ static void record_block(struct sp_pool *pool, const struct sp_job *j,
 
 static void handle_submit(struct sp_session *s, json_object *id, json_object *params)
 {
-    struct sp_job j;
+    struct sp_job *jp = &s->job_cache;
     struct sp_share_result r;
     struct sp_target share_target;
     const char *worker;
@@ -1163,9 +1253,12 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
     int subscribed;
     int rc;
 
+    TM_T0();
     pthread_mutex_lock(&s->pool->sessions_lock);
-    snprintf(my_worker, sizeof(my_worker), "%s", s->worker);
-    snprintf(my_useragent, sizeof(my_useragent), "%s", s->useragent);
+    memcpy(my_worker, s->worker, sizeof(my_worker));
+    my_worker[sizeof(my_worker) - 1] = '\0';
+    memcpy(my_useragent, s->useragent, sizeof(my_useragent));
+    my_useragent[sizeof(my_useragent) - 1] = '\0';
     my_difficulty = s->difficulty;
     my_en2_size = s->en2_size;
     memcpy(my_en1, s->en1, sizeof(my_en1));
@@ -1174,6 +1267,7 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
     authorized = atomic_load(&s->authorized);
     subscribed = atomic_load(&s->subscribed);
     pthread_mutex_unlock(&s->pool->sessions_lock);
+    TM_MARK(SP_TM_SHARE_LOCK);
     /* In-flight shares may still carry a difficulty from before a recent
      * retarget; accept the lowest one still inside the grace window. */
     my_difficulty = difficulty_with_grace(s, my_difficulty);
@@ -1215,22 +1309,31 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
         send_error(s, id, 24, "Unauthorized worker");
         return;
     }
-    if (sp_job_manager_snapshot(&s->pool->job, &j) != 0) {
+    if (sp_job_manager_snapshot_cached(&s->pool->job, &s->job_cache,
+                                       &s->job_cache_seq, &s->job_cache_valid) != 0) {
         send_error(s, id, 21, "Job not found");
         sp_pool_stat_inc(s->pool, 2);
         return;
     }
-    if (sp_difficulty_to_target(my_difficulty, &share_target) != 0) {
-        send_error(s, id, 20, "Invalid difficulty");
-        return;
+    TM_MARK(SP_TM_SHARE_JOB);
+    if (!s->target_cache_valid || s->target_cache_diff != my_difficulty) {
+        if (sp_difficulty_to_target(my_difficulty, &s->target_cache) != 0) {
+            send_error(s, id, 20, "Invalid difficulty");
+            return;
+        }
+        s->target_cache_diff = my_difficulty;
+        s->target_cache_valid = 1;
     }
-    rc = sp_share_validate_cached(&j, &share_target, my_en1, sizeof(my_en1),
+    share_target = s->target_cache;
+    TM_MARK(SP_TM_SHARE_TARGET);
+    rc = sp_share_validate_cached(jp, &share_target, my_en1, sizeof(my_en1),
                                   job_id, en2, ntime, nonce, vbits, my_en2_size,
                                   my_version_rolling && s->pool->coin->version_rolling,
                                   (my_version_rolling && s->pool->coin->version_rolling)
                                       ? my_mask
                                       : 0,
                                   &s->share_cache, &r);
+    TM_MARK(SP_TM_SHARE_VALIDATE);
     if (rc != 0) {
         __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
         SP_LOGW(s->pool->log,
@@ -1284,13 +1387,15 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
             return;
         }
     }
+    TM_MARK(SP_TM_SHARE_DUP);
 
     __atomic_add_fetch(&s->accepted, 1, __ATOMIC_RELAXED);
     send_result_bool(s, id, 1);
+    TM_MARK(SP_TM_SHARE_ACK);
     sp_pool_stat_inc(s->pool, 0);
     SP_LOGD(s->pool->log,
             "share accepted coin=%s worker=%s height=%llu job=%s diff=%.9g actual=%.9g",
-            s->pool->coin->symbol, my_worker, (unsigned long long)j.height, j.id,
+            s->pool->coin->symbol, my_worker, (unsigned long long)jp->height, jp->id,
             my_difficulty, r.actual_difficulty);
     sp_pool_note_best(s->pool, r.actual_difficulty, r.hash);
     sp_pool_note_share_sample(s->pool, my_worker, my_difficulty,
@@ -1308,6 +1413,7 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
                     (unsigned long long)s->id, vr.old_diff, vr.new_diff, vr.interval);
         }
     }
+    TM_MARK(SP_TM_SHARE_STATS);
 
     {
         char hash_hex[65];
@@ -1316,15 +1422,15 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
         sp_hex_encode(t.be, SP_SHA256_LEN, hash_hex);
         if (s->pool->db != NULL) {
             sp_db_record_share(s->pool->db, s->pool->coin->pool_id,
-                               s->pool->coin->symbol, j.height, my_difficulty,
-                               r.actual_difficulty, j.network_difficulty, my_worker,
+                               s->pool->coin->symbol, jp->height, my_difficulty,
+                               r.actual_difficulty, jp->network_difficulty, my_worker,
                                my_worker, my_useragent, s->ip, "stratum", hash_hex);
         }
         if (r.is_block) {
             struct sp_block_candidate cand;
             char berr[256];
 
-            if (sp_job_build_block(&s->pool->job, &j, my_en1, sizeof(my_en1),
+            if (sp_job_build_block(&s->pool->job, jp, my_en1, sizeof(my_en1),
                                    r.en2, r.en2_len, r.ntime, r.nonce, r.version,
                                    &cand, berr, sizeof(berr)) == 0) {
                 SP_LOGI(s->pool->log,
@@ -1336,18 +1442,20 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
                 /* Even when the template is gone, keep the find visible. */
                 SP_LOGE(s->pool->log,
                         "block found but not assemblable coin=%s height=%llu worker=%s: %s",
-                        s->pool->coin->symbol, (unsigned long long)j.height,
+                        s->pool->coin->symbol, (unsigned long long)jp->height,
                         my_worker, berr);
-                record_block(s->pool, &j, &r, 0, my_worker);
+                record_block(s->pool, jp, &r, 0, my_worker);
                 if (s->pool->db != NULL) {
                     sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
-                                       s->pool->coin->symbol, j.height,
-                                       j.network_difficulty, my_worker, "failed",
+                                       s->pool->coin->symbol, jp->height,
+                                       jp->network_difficulty, my_worker, "failed",
                                        0.0, hash_hex);
                 }
             }
         }
     }
+    TM_MARK(SP_TM_SHARE_DB);
+    TM_END(SP_TM_SHARE_TOTAL);
 }
 
 static void handle_configure(struct sp_session *s, json_object *id, json_object *params)
@@ -1678,6 +1786,9 @@ static void session_free(struct sp_session *s)
     if (s->fd >= 0) {
         close(s->fd);
     }
+    if (s->wake_fd >= 0) {
+        close(s->wake_fd);
+    }
     free(s->out);
     pthread_mutex_destroy(&s->write_lock);
     free(s);
@@ -1721,6 +1832,13 @@ static struct sp_session *session_new(struct sp_pool *pool, int fd, int tls,
     s->tls = tls;
     s->pool = pool;
     s->in_loop = in_loop;
+    s->wake_fd = -1;
+    if (!in_loop) {
+        /* Thread-owned sessions poll with a timeout: a wakeup fd turns a
+         * queued mining.notify (or any cross-thread write) into an immediate
+         * wakeup instead of waiting for the next poll timeout. */
+        s->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    }
     s->connected_at = time(NULL);
     s->difficulty = pool->coin->initial_difficulty;
     s->version_mask = pool->coin->version_mask;
@@ -2040,17 +2158,25 @@ static void *session_thread(void *arg)
 
     while (tls_ok && !atomic_load(&s->closing) &&
            !__atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
-        struct pollfd pfd = {.fd = s->fd, .events = POLLIN};
+        struct pollfd pfd[2] = {
+            {.fd = s->fd, .events = POLLIN},
+            {.fd = s->wake_fd, .events = POLLIN},
+        };
+        nfds_t nfds = s->wake_fd >= 0 ? 2 : 1;
         ssize_t n;
 
         /* Flush output queued by other threads (job broadcaster) and poll with
-         * a short timeout so a queued mining.notify is not delayed: without a
-         * per-session wakeup fd the 250 ms tick is the latency bound. */
+         * a timeout only as a safety net: a queued mining.notify writes the
+         * wake fd, so it is flushed immediately. */
         if (s->tls) {
             session_flush_tls(s);
         }
-        if (poll(&pfd, 1, s->tls ? 250 : 5000) < 0 && errno != EINTR) {
+        if (poll(pfd, nfds, s->tls ? 1000 : 5000) < 0 && errno != EINTR) {
             break;
+        }
+        if (nfds == 2 && (pfd[1].revents & POLLIN) != 0) {
+            session_wake_drain(s);
+            continue; /* flush at the top of the loop */
         }
         if (atomic_load(&s->closing) ||
             __atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
@@ -2069,7 +2195,7 @@ static void *session_thread(void *arg)
                 break;
             }
         }
-        if ((pfd.revents & POLLIN) == 0 &&
+        if ((pfd[0].revents & POLLIN) == 0 &&
             !(s->tls && s->tls_session != NULL &&
               sp_tls_pending(s->tls_session) > 0)) {
             continue;
@@ -2897,10 +3023,16 @@ void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
     struct sp_session **snap = NULL;
     size_t n = 0;
     size_t cap;
+    size_t line_len = 0;
+    char *line;
 
     if (pool == NULL || sp_job_manager_snapshot(&pool->job, &j) != 0) {
         return;
     }
+    TM_T0();
+    /* One serialization for every session: the notify line only depends on
+     * the job, and a block notify must reach all miners fast. */
+    line = notify_line(&j, clean, &line_len);
     pthread_mutex_lock(&pool->sessions_lock);
     cap = pool->session_count;
     if (cap > 0) {
@@ -2908,6 +3040,7 @@ void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
     }
     if (cap > 0 && snap == NULL) {
         pthread_mutex_unlock(&pool->sessions_lock);
+        free(line);
         return;
     }
     for (struct sp_session *s = pool->sessions; s != NULL && n < cap; s = s->next) {
@@ -2923,10 +3056,14 @@ void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
     pthread_mutex_unlock(&pool->sessions_lock);
 
     for (size_t i = 0; i < n; i++) {
-        send_notify(snap[i], &j, clean);
+        if (line != NULL) {
+            (void)session_raw_write(snap[i], line, line_len, "\n", 1);
+        }
         session_put_ref(pool, snap[i]);
     }
+    free(line);
     free(snap);
+    TM_MARK(SP_TM_BROADCAST);
 }
 
 void sp_pool_stats_get(struct sp_pool *pool, struct sp_pool_stats *out)

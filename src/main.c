@@ -18,6 +18,7 @@
 #include "log.h"
 #include "stratum.h"
 #include "sv2.h"
+#include "timing.h"
 #include "zmq_sub.h"
 
 #define SP_VERSION "0.1.0-milestone1"
@@ -482,6 +483,8 @@ int main(int argc, char **argv)
     uint64_t seed = 1;
     int fuzz = 0;
     int check_only = 0;
+
+    sp_tm_init();
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-config") == 0 || strcmp(argv[i], "--config") == 0) {

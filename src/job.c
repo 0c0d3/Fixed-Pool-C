@@ -664,6 +664,29 @@ int sp_job_manager_snapshot(struct sp_job_manager *jm, struct sp_job *out)
     return rc;
 }
 
+int sp_job_manager_snapshot_cached(struct sp_job_manager *jm, struct sp_job *cache,
+                                   uint64_t *cache_seq, int *cache_valid)
+{
+    int rc = -1;
+
+    if (jm == NULL || cache == NULL || cache_seq == NULL || cache_valid == NULL) {
+        return -1;
+    }
+    pthread_rwlock_rdlock(&jm->lock);
+    if (jm->has_job) {
+        if (*cache_valid && *cache_seq == jm->current.seq) {
+            rc = 0; /* same job: no 9.6 KiB copy */
+        } else {
+            *cache = jm->current;
+            *cache_seq = jm->current.seq;
+            *cache_valid = 1;
+            rc = 0;
+        }
+    }
+    pthread_rwlock_unlock(&jm->lock);
+    return rc;
+}
+
 static int build_merkle_branches(json_object *txs, struct sp_job *j, char *err,
                                  size_t errcap)
 {

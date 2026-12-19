@@ -78,6 +78,14 @@ int sp_job_manager_refresh(struct sp_job_manager *jm, struct sp_rpc_client *rpc,
 /* Copy the current job under the read lock. Returns 0 if a job exists. */
 int sp_job_manager_snapshot(struct sp_job_manager *jm, struct sp_job *out);
 
+/* Snapshot with a caller-owned cache, for hot per-share callers. The job is
+ * copied only when the published one changed: `seq` identifies the job
+ * content exactly (every replacement assigns a fresh seq under the write
+ * lock), so a matching cache is byte-identical to a fresh copy. `cache` must
+ * be private to one thread. Returns 0 if a job exists. */
+int sp_job_manager_snapshot_cached(struct sp_job_manager *jm, struct sp_job *cache,
+                                   uint64_t *cache_seq, int *cache_valid);
+
 /* submitblock outcome. BIP22 only returns a string when the block did not
  * become the new tip: "inconclusive" means the node could not connect it
  * (typically a competing block won the same height) and "duplicate" means it

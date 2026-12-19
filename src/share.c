@@ -31,8 +31,10 @@ int sp_difficulty_to_target(double difficulty, struct sp_target *out)
     /* target = maxTarget / difficulty, maxTarget = 65535 * 2^208.
      * The long double has a 64-bit significand, so extracting it with
      * frexpl and placing those 64 bits at the right offset is exact and
-     * avoids 32 iterations of fmodl/floorl (measured at ~4.8 us/share). */
-    const long double max_target = 65535.0L * powl(2.0L, 208.0L);
+     * avoids 32 iterations of fmodl/floorl (measured at ~4.8 us/share).
+     * The hex float literal is the exact value: powl(2, 208) on every share
+     * was pure overhead. */
+    const long double max_target = 0xffffp208L;
     long double v;
     long double m;
     uint64_t hi;
