@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -120,10 +121,48 @@ static int run_fuzz(unsigned iterations, uint64_t seed)
     return rc == 0 ? 0 : 1;
 }
 
+/* One of these is shared by every ZMQ subscription of a pool (a coin can have
+ * several nodes). The debounce matters with more than one node: the same block
+ * arrives once per subscribed node and each notification would otherwise run a
+ * full getblocktemplate. The first notification wins; a second block inside
+ * the window is covered by the refresh already in flight or by the periodic
+ * poll. */
+struct zmq_watch {
+    struct sp_pool *pool;
+    _Atomic long long last_refresh_ms;
+};
+
+static long long monotonic_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+#define SP_ZMQ_REFRESH_DEBOUNCE_MS 1000
+
 static void zmq_block_cb(void *arg)
 {
-    struct sp_pool *pool = arg;
+    struct zmq_watch *watch = arg;
+    struct sp_pool *pool = watch->pool;
+    long long now = monotonic_ms();
+    long long last = atomic_load_explicit(&watch->last_refresh_ms,
+                                          memory_order_relaxed);
 
+    if (last != 0 && now - last < SP_ZMQ_REFRESH_DEBOUNCE_MS) {
+        SP_LOGD(pool->log,
+                "zmq hashblock coin=%s: refresh already triggered %lldms ago, coalesced",
+                pool->coin->symbol, now - last);
+        return;
+    }
+    if (!atomic_compare_exchange_strong_explicit(&watch->last_refresh_ms, &last, now,
+                                                memory_order_relaxed,
+                                                memory_order_relaxed)) {
+        SP_LOGD(pool->log, "zmq hashblock coin=%s: concurrent refresh, coalesced",
+                pool->coin->symbol);
+        return;
+    }
     SP_LOGI(pool->log, "zmq hashblock received coin=%s, refreshing job",
             pool->coin->symbol);
     (void)sp_pool_refresh_job(pool);
@@ -137,6 +176,7 @@ static int run_server(const char *config_path, int check_only)
     struct sp_pool *pools = NULL;
     struct sp_zmq_sub *zmqs = NULL;
     struct sp_api *api = NULL;
+    struct zmq_watch *watches = NULL;
     size_t pool_count = 0;
     size_t zmq_count = 0;
     char err[512];
@@ -178,11 +218,15 @@ static int run_server(const char *config_path, int check_only)
     }
 
     pools = calloc(cfg->coin_count > 0 ? cfg->coin_count : 1, sizeof(*pools));
+    watches = calloc(cfg->coin_count > 0 ? cfg->coin_count : 1, sizeof(*watches));
     zmqs = calloc((cfg->coin_count > 0 ? cfg->coin_count : 1) * SP_MAX_NODES,
                   sizeof(*zmqs));
-    if (pools == NULL || zmqs == NULL) {
+    if (pools == NULL || watches == NULL || zmqs == NULL) {
         SP_LOGE(&log, "out of memory");
         goto cleanup;
+    }
+    for (size_t i = 0; i < (cfg->coin_count > 0 ? cfg->coin_count : 1); i++) {
+        atomic_init(&watches[i].last_refresh_ms, 0);
     }
 
     for (size_t i = 0; i < cfg->coin_count; i++) {
@@ -201,13 +245,14 @@ static int run_server(const char *config_path, int check_only)
             goto cleanup;
         }
         if (coin->node_count > 0) {
+            watches[pool_count].pool = &pools[pool_count];
             for (size_t k = 0; k < coin->node_count; k++) {
                 if (!coin->nodes[k].zmq_enabled ||
                     coin->nodes[k].zmq_endpoint[0] == '\0') {
                     continue;
                 }
                 if (sp_zmq_start(&zmqs[zmq_count], coin->nodes[k].zmq_endpoint,
-                                 zmq_block_cb, &pools[pool_count], &log) == 0) {
+                                 zmq_block_cb, &watches[pool_count], &log) == 0) {
                     zmq_count++;
                 } else {
                     SP_LOGW(&log, "zmq start failed coin=%s node=%s", coin->symbol,
@@ -424,6 +469,7 @@ cleanup:
     }
     sp_config_wipe_secrets(cfg);
     free(zmqs);
+    free(watches);
     free(pools);
     free(cfg);
     return rc;

@@ -1,10 +1,14 @@
 #include <fcntl.h>
 #include <json-c/json.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include <zmq.h>
 
 #include "config.h"
 #include "crypto.h"
@@ -15,6 +19,7 @@
 #include "sv2.h"
 #include "sv2_noise.h"
 #include "vardiff.h"
+#include "zmq_sub.h"
 
 static int failures;
 
@@ -979,6 +984,27 @@ static void test_config_ports(void)
     CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
     cfg->coins[0].extranonce2_size = 8;
     CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+
+    /* ZMQ is per node: enabled without an endpoint (silently ignored before)
+     * and endpoints libzmq cannot use are configuration errors. */
+    cfg->coins[0].node_count = 1;
+    snprintf(cfg->coins[0].nodes[0].id, sizeof(cfg->coins[0].nodes[0].id), "n0");
+    snprintf(cfg->coins[0].nodes[0].host, sizeof(cfg->coins[0].nodes[0].host),
+             "127.0.0.1");
+    cfg->coins[0].nodes[0].port = 18443;
+    cfg->coins[0].nodes[0].zmq_enabled = 1;
+    cfg->coins[0].nodes[0].zmq_endpoint[0] = '\0';
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
+    snprintf(cfg->coins[0].nodes[0].zmq_endpoint,
+             sizeof(cfg->coins[0].nodes[0].zmq_endpoint), "udp://127.0.0.1:28332");
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
+    snprintf(cfg->coins[0].nodes[0].zmq_endpoint,
+             sizeof(cfg->coins[0].nodes[0].zmq_endpoint), "tcp://127.0.0.1:28332");
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+    /* Disabled ZMQ needs no endpoint. */
+    cfg->coins[0].nodes[0].zmq_enabled = 0;
+    cfg->coins[0].nodes[0].zmq_endpoint[0] = '\0';
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
     free(cfg);
 }
 
@@ -1235,6 +1261,82 @@ static void test_submitblock_result(void)
     CHECK(sp_submitblock_result("rejected") == SP_SUBMIT_ERROR);
 }
 
+struct zmq_counter {
+    _Atomic int blocks;
+};
+
+static void zmq_count_cb(void *arg)
+{
+    struct zmq_counter *c = arg;
+
+    atomic_fetch_add_explicit(&c->blocks, 1, memory_order_relaxed);
+}
+
+/* End-to-end hashblock subscription against a local PUB socket: multipart
+ * parsing, slow-joiner retransmission, malformed message draining and a clean
+ * cross-thread stop. */
+static void test_zmq_sub(void)
+{
+    void *ctx = zmq_ctx_new();
+    void *pub = NULL;
+    char endpoint[128];
+    size_t len = sizeof(endpoint);
+    struct sp_zmq_sub sub;
+    struct sp_logger log;
+    struct zmq_counter counter;
+
+    atomic_init(&counter.blocks, 0);
+    CHECK(ctx != NULL);
+    if (ctx == NULL) {
+        return;
+    }
+    pub = zmq_socket(ctx, ZMQ_PUB);
+    CHECK(pub != NULL);
+    if (pub == NULL) {
+        zmq_ctx_term(ctx);
+        return;
+    }
+    CHECK(zmq_bind(pub, "tcp://127.0.0.1:*") == 0);
+    CHECK(zmq_getsockopt(pub, ZMQ_LAST_ENDPOINT, endpoint, &len) == 0);
+    CHECK(sp_logger_init(&log, SP_LOG_WARN, 0) == 0);
+    CHECK(sp_zmq_start(&sub, endpoint, zmq_count_cb, &counter, &log) == 0);
+    /* PUB drops messages until the subscription reaches it (slow joiner), so
+     * retransmit a well-formed [hashblock][32-byte hash][sequence] message. */
+    for (int i = 0; i < 250 && atomic_load(&counter.blocks) == 0; i++) {
+        uint8_t body[32] = {0};
+        uint32_t seq = (uint32_t)i;
+
+        (void)zmq_send(pub, "hashblock", 9, ZMQ_SNDMORE);
+        (void)zmq_send(pub, body, sizeof(body), ZMQ_SNDMORE);
+        (void)zmq_send(pub, &seq, sizeof(seq), 0);
+        usleep(20000);
+    }
+    CHECK(atomic_load(&counter.blocks) > 0);
+
+    /* A truncated hashblock message must be drained and not delivered. */
+    {
+        int before = atomic_load(&counter.blocks);
+
+        (void)zmq_send(pub, "hashblock", 9, ZMQ_SNDMORE);
+        (void)zmq_send(pub, "short", 5, 0);
+        usleep(100000);
+        CHECK(atomic_load(&counter.blocks) == before);
+    }
+
+    /* Stop must join the callback thread: after this the counter can no
+     * longer change and the stack objects are safe to leave. */
+    sp_zmq_stop(&sub);
+    {
+        int after_stop = atomic_load(&counter.blocks);
+
+        usleep(50000);
+        CHECK(atomic_load(&counter.blocks) == after_stop);
+    }
+    zmq_close(pub);
+    zmq_ctx_term(ctx);
+    sp_logger_destroy(&log);
+}
+
 int main(void)
 {
     test_sha256d();
@@ -1262,6 +1364,7 @@ int main(void)
     test_share_validation();
     test_version_rolling();
     test_submitblock_result();
+    test_zmq_sub();
 
     if (failures != 0) {
         fprintf(stderr, "unit tests: %d failure(s)\n", failures);

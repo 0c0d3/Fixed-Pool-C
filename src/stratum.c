@@ -1101,12 +1101,24 @@ void sp_pool_submit_block(struct sp_pool *pool, struct sp_block_candidate *cand,
     sp_pool_note_block(pool, cand->height, cand->hash, worker,
                        cand->network_difficulty, 0);
     if (pool->db != NULL) {
+        struct sp_db_block_forensics fx;
+
         (void)sp_db_record_block(pool->db, pool->coin->pool_id, pool->coin->symbol,
                                  cand->height, cand->network_difficulty, worker,
                                  "pending",
                                  block_reward_units(pool->coin->symbol,
                                                     cand->coinbase_value),
                                  cand->hash);
+        /* Persist the template context immediately: if the process dies
+         * before submitblock answers, the row still says which prevhash /
+         * ntime / template the block was built on. */
+        memset(&fx, 0, sizeof(fx));
+        fx.prevhash = cand->prevhash;
+        fx.ntime = cand->ntime;
+        fx.template_id = cand->template_id;
+        fx.found_at = cand->found_at;
+        (void)sp_db_update_block_forensics(pool->db, pool->coin->pool_id,
+                                           cand->hash, &fx);
     }
     if (pool->block_submit != NULL && !pool->test_mode) {
         sp_blocksubmit_enqueue(pool->block_submit, cand, worker);

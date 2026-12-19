@@ -79,4 +79,29 @@ int sp_db_record_poolstats(struct sp_db *db, const char *pool_id,
 int sp_db_update_block_status(struct sp_db *db, const char *pool_id,
                               const char *hash, const char *status);
 
+/* Forensic context of a found block, persisted on the block row. Every field
+ * is optional: NULL strings and 0 times/counters leave the stored value
+ * untouched. Times are unix epochs (seconds).
+ *
+ * The columns are C-owned additions (spc_* in deploy/sql/block-forensics.sql)
+ * on top of the Go schema; they are additive and nullable, so a pool running
+ * against an un-migrated database keeps working (the update fails once with a
+ * warning and is then skipped). */
+struct sp_db_block_forensics {
+    const char *prevhash;
+    long long ntime;
+    const char *template_id;
+    long long found_at;
+    long long submit_started;
+    long long submit_finished;
+    const char *submit_result; /* exact BIP22 result; "" = node returned null */
+    const char *submit_error;  /* RPC/transport error text */
+    int submit_attempts;
+    const char *submitted_node;
+};
+
+int sp_db_update_block_forensics(struct sp_db *db, const char *pool_id,
+                                 const char *hash,
+                                 const struct sp_db_block_forensics *fx);
+
 #endif /* SP_DB_H */

@@ -35,7 +35,7 @@ trap cleanup EXIT INT TERM
 
 "$PGBIN/initdb" -D "$ROOT/data" -U sp_test --auth=trust >"$ROOT/initdb.log" 2>&1
 "$PGBIN/pg_ctl" -D "$ROOT/data" -l "$ROOT/pg.log" \
-    -o "-p $PORT -k $ROOT -c listen_addresses=127.0.0.1" start >/dev/null
+    -o "-p $PORT -k $ROOT -c listen_addresses=127.0.0.1 -c timezone=Etc/GMT+3" start >/dev/null
 
 i=0
 while [ $i -lt 100 ]; do
@@ -87,10 +87,32 @@ CREATE TABLE blocks_xec_test (
     source                      VARCHAR(64),
     hash                        VARCHAR(128),
     coin                        VARCHAR(10) NOT NULL DEFAULT 'XEC',
-    created                     TIMESTAMP NOT NULL DEFAULT NOW()
+    created                     TIMESTAMP NOT NULL DEFAULT NOW(),
+    -- C-owned forensic additions (deploy/sql/block-forensics.sql)
+    spc_prevhash                VARCHAR(64),
+    spc_ntime                   BIGINT,
+    spc_template_id             VARCHAR(64),
+    spc_found_at                TIMESTAMPTZ,
+    spc_submit_started          TIMESTAMPTZ,
+    spc_submit_finished         TIMESTAMPTZ,
+    spc_submit_result           TEXT,
+    spc_submit_error            TEXT,
+    spc_submit_attempts         INTEGER,
+    spc_submitted_node          VARCHAR(64)
 );
 CREATE TABLE blocks_xec_nocoin_test (LIKE blocks_xec_test INCLUDING ALL);
 ALTER TABLE blocks_xec_nocoin_test DROP COLUMN coin;
+-- Keep this table at the Go schema (no C forensic columns) to exercise the
+-- pool's fallback path when the additive migration has not been applied.
+DO $$
+DECLARE c text;
+BEGIN
+    FOR c IN SELECT column_name FROM information_schema.columns
+             WHERE table_name = 'blocks_xec_nocoin_test' AND column_name LIKE 'spc\_%'
+    LOOP
+        EXECUTE format('ALTER TABLE blocks_xec_nocoin_test DROP COLUMN %I', c);
+    END LOOP;
+END $$;
 CREATE TABLE miners (
     id              BIGSERIAL PRIMARY KEY,
     poolid          VARCHAR(64) NOT NULL,

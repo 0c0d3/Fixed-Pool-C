@@ -1,0 +1,339 @@
+#!/usr/bin/env bash
+# Enable (or roll back) instant block notifications over ZMQ for a Spiral C pool.
+#
+# The DGB node publishes hashblock messages on a local endpoint; the pool
+# subscribes per node and refreshes the job immediately instead of waiting for
+# job_rebroadcast (30 s by default). Without ZMQ a block found on a template
+# that is already old can lose the race to a competing block.
+#
+# Usage (run from the repository, as root in production):
+#   sudo bash deploy/enable-zmq.sh apply
+#   sudo bash deploy/enable-zmq.sh verify
+#   sudo bash deploy/enable-zmq.sh rollback            # newest backup
+#   sudo bash deploy/enable-zmq.sh rollback /var/backups/spiral-pool-c-zmq/20260101-120000
+#
+# The script backs up both configs (0600) before touching them, validates the
+# edited pool config with `spiral-pool-c --check-config`, restarts the node and
+# then the pool, and verifies the subscription plus a real hashblock refresh.
+# It never prints config contents or credentials.
+#
+# Options:
+#   --pool-config PATH   default /etc/spiral-pool-c/dgb.yaml
+#   --node-conf PATH     default /mnt/bchn-data/dgb-node/digibyte.conf
+#   --coin SYMBOL        default DGB
+#   --endpoint URL       default tcp://127.0.0.1:28332
+#   --node-id ID         only this node id in the pool config (required when
+#                        the coin has nodes on different hosts)
+#   --pool-service NAME  default spiral-pool-c@dgb.service
+#   --node-service NAME  default digibyted-dgb.service
+#   --node-cli PATH      default: digibyte-cli from PATH (else RPC cookie+curl)
+#   --node-rpc-port N    default: rpcport from the node conf, else 14022
+#   --backup-dir PATH    default /var/backups/spiral-pool-c-zmq
+#   --pool-bin PATH      pool binary used for --check-config
+#   --wait-block SECS    max wait for a new block during apply (default 300)
+#   --dry-run            show the plan; write and restart nothing
+#   --no-restart         edit files only (used by tests)
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+HELPER=$SCRIPT_DIR/zmq_config.py
+ACTION=apply
+POOL_CONFIG=/etc/spiral-pool-c/dgb.yaml
+NODE_CONF=/mnt/bchn-data/dgb-node/digibyte.conf
+COIN=DGB
+ENDPOINT=tcp://127.0.0.1:28332
+NODE_ID=
+POOL_SERVICE=spiral-pool-c@dgb.service
+NODE_SERVICE=digibyted-dgb.service
+NODE_CLI=${NODE_CLI:-}
+NODE_RPC_PORT=
+BACKUP_ROOT=/var/backups/spiral-pool-c-zmq
+POOL_BIN=${POOL_BIN:-}
+WAIT_BLOCK=300
+DRY_RUN=0
+NO_RESTART=0
+
+log() { printf '%s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        apply|verify|rollback) ACTION=$1 ;;
+        --pool-config) POOL_CONFIG=${2:?}; shift ;;
+        --node-conf) NODE_CONF=${2:?}; shift ;;
+        --coin) COIN=${2:?}; shift ;;
+        --endpoint) ENDPOINT=${2:?}; shift ;;
+        --node-id) NODE_ID=${2:?}; shift ;;
+        --pool-service) POOL_SERVICE=${2:?}; shift ;;
+        --node-service) NODE_SERVICE=${2:?}; shift ;;
+        --node-cli) NODE_CLI=${2:?}; shift ;;
+        --node-rpc-port) NODE_RPC_PORT=${2:?}; shift ;;
+        --backup-dir) BACKUP_ROOT=${2:?}; shift ;;
+        --pool-bin) POOL_BIN=${2:?}; shift ;;
+        --wait-block) WAIT_BLOCK=${2:?}; shift ;;
+        --dry-run) DRY_RUN=1 ;;
+        --no-restart) NO_RESTART=1 ;;
+        -h|--help) usage; exit 0 ;;
+        /*) ACTION=rollback; ROLLBACK_DIR=$1 ;;
+        *) die "unknown argument: $1 (see --help)" ;;
+    esac
+    shift
+done
+
+[ -r "$HELPER" ] || die "helper $HELPER not found"
+
+if [ "$(id -u)" -ne 0 ] && [ "$DRY_RUN" -ne 1 ] && [ "${SP_ZMQ_TEST_MODE:-0}" != "1" ]; then
+    die "must run as root (sudo) to edit configs and restart services"
+fi
+
+if [ -z "$NODE_CLI" ] && command -v digibyte-cli >/dev/null 2>&1; then
+    NODE_CLI=digibyte-cli
+fi
+if [ -z "$POOL_BIN" ]; then
+    for candidate in "$(command -v spiral-pool-c 2>/dev/null || true)" \
+                     /usr/local/bin/spiral-pool-c /usr/bin/spiral-pool-c; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then POOL_BIN=$candidate; break; fi
+    done
+fi
+
+# Node RPC connection details are only needed when talking to the node, never
+# for a pure config edit or rollback.
+derive_node_rpc() {
+    NODE_DATADIR=$(dirname "$NODE_CONF")
+    if [ -z "$NODE_RPC_PORT" ]; then
+        NODE_RPC_PORT=$(sed -n 's/^[[:space:]]*rpcport[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+            "$NODE_CONF" 2>/dev/null | head -1 || true)
+        [ -n "$NODE_RPC_PORT" ] || NODE_RPC_PORT=14022
+    fi
+}
+
+# --- node RPC (never prints credentials) ---------------------------------
+node_rpc() {
+    local method=$1
+    if [ -n "$NODE_CLI" ] && command -v "$NODE_CLI" >/dev/null 2>&1; then
+        "$NODE_CLI" -datadir="$NODE_DATADIR" "$method" 2>/dev/null
+        return $?
+    fi
+    local cookie=$NODE_DATADIR/.cookie
+    [ -r "$cookie" ] || return 1
+    local payload
+    payload=$(printf '{"jsonrpc":"1.0","id":"spiral-zmq","method":"%s","params":[]}' "$method")
+    printf 'user = "%s"\n' "$(cat "$cookie")" |
+        curl -sS --max-time 10 --config - \
+            --data-binary "$payload" "http://127.0.0.1:$NODE_RPC_PORT/" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["result"])'
+}
+
+wait_node() {
+    local deadline=$(( $(date +%s) + 120 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if node_rpc getblockcount >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 2
+    done
+    return 1
+}
+
+journal_since() {
+    journalctl -u "$POOL_SERVICE" --since "@$1" --no-pager -o cat 2>/dev/null || true
+}
+
+wait_pool_subscribed() {
+    local since=$1 deadline=$(( $(date +%s) + 90 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if journal_since "$since" | grep -Fq "zmq: subscribed to hashblock on $ENDPOINT"; then
+            return 0
+        fi
+        sleep 2
+    done
+    return 1
+}
+
+verify_new_block() {
+    local since=$1 tip0 tip deadline
+    tip0=$(node_rpc getblockcount) || die "cannot read node height"
+    log "verification: waiting for a new block (tip $tip0, up to ${WAIT_BLOCK}s)"
+    deadline=$(( $(date +%s) + WAIT_BLOCK ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        sleep 5
+        tip=$(node_rpc getblockcount 2>/dev/null || echo "$tip0")
+        if [ "$tip" -gt "$tip0" ]; then
+            # The ZMQ callback runs right after the node announces the block.
+            local sub_deadline=$(( $(date +%s) + 30 ))
+            while [ "$(date +%s)" -lt "$sub_deadline" ]; do
+                if journal_since "$since" |
+                        grep -Fq "zmq hashblock received coin=$COIN, refreshing job"; then
+                    log "verification: new block $tip triggered a job refresh"
+                    return 0
+                fi
+                sleep 1
+            done
+            log "WARNING: new block $tip seen but no ZMQ job refresh in the pool log"
+            return 1
+        fi
+    done
+    log "WARNING: no new block within ${WAIT_BLOCK}s; subscription is up but the"
+    log "         hashblock refresh could not be observed yet"
+    return 1
+}
+
+do_verify() {
+    local since=$1
+    local level
+    derive_node_rpc
+    level=$(sed -n 's/^[[:space:]]*log_level:[[:space:]]*\([a-zA-Z]*\).*/\1/p' \
+        "$POOL_CONFIG" 2>/dev/null | head -1)
+    case "$level" in
+        warn|warning|error)
+            log "WARNING: global.log_level is '$level'; the ZMQ subscription and"
+            log "         refresh lines are logged at info, so verification may"
+            log "         not see them. Lower the level temporarily if needed."
+            ;;
+    esac
+    wait_node || die "node RPC did not come back"
+    wait_pool_subscribed "$since" || die "pool log has no ZMQ subscription for $ENDPOINT"
+    log "verification: pool subscribed to hashblock on $ENDPOINT"
+    verify_new_block "$since"
+}
+
+# --- rollback ------------------------------------------------------------
+do_rollback() {
+    local dir=${ROLLBACK_DIR:-}
+    if [ -z "$dir" ]; then
+        dir=$(ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort | tail -1 || true)
+    fi
+    [ -n "$dir" ] && [ -d "$dir" ] || die "no backup found under $BACKUP_ROOT"
+    [ -r "$dir/meta.env" ] || die "$dir/meta.env missing"
+    # shellcheck disable=SC1090
+    . "$dir/meta.env"
+    log "rollback: using backup $dir"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "rollback: dry run, would restore $POOL_CONFIG and $NODE_CONF"
+        return 0
+    fi
+    cat "$dir/pool.yaml" > "$POOL_CONFIG"
+    cat "$dir/node.conf" > "$NODE_CONF"
+    log "rollback: configs restored"
+    if [ "$NO_RESTART" -eq 1 ]; then
+        log "rollback: --no-restart, services untouched"
+        return 0
+    fi
+    derive_node_rpc
+    systemctl restart "$NODE_SERVICE"
+    wait_node || die "node RPC did not come back after rollback"
+    systemctl restart "$POOL_SERVICE"
+    sleep 3
+    systemctl is-active --quiet "$POOL_SERVICE" ||
+        die "pool service did not come back after rollback"
+    log "rollback: services restarted (node then pool)"
+}
+
+# --- apply ---------------------------------------------------------------
+restore_backup() {
+    local bk=$1
+
+    cat "$bk/pool.yaml" > "$POOL_CONFIG"
+    cat "$bk/node.conf" > "$NODE_CONF"
+    log "apply: restored $POOL_CONFIG and $NODE_CONF from $bk"
+}
+
+do_apply() {
+    local stamp bk pool_out node_out pool_changed node_changed since
+
+    [ -r "$POOL_CONFIG" ] || die "pool config $POOL_CONFIG is not readable"
+    [ -r "$NODE_CONF" ] || die "node config $NODE_CONF is not readable"
+    stamp=$(date +%Y%m%d-%H%M%S)
+    bk=$BACKUP_ROOT/$stamp
+    # Two runs in the same second must never reuse (and overwrite) a backup.
+    local n=1
+    while [ -e "$bk" ]; do
+        bk=$BACKUP_ROOT/$stamp-$n
+        n=$((n + 1))
+    done
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "apply: dry run on $POOL_CONFIG and $NODE_CONF (endpoint $ENDPOINT)"
+        python3 "$HELPER" pool-apply --pool-config "$POOL_CONFIG" --coin "$COIN" \
+            --endpoint "$ENDPOINT" ${NODE_ID:+--node-id "$NODE_ID"} --dry-run
+        python3 "$HELPER" node-apply --node-conf "$NODE_CONF" --endpoint "$ENDPOINT" --dry-run
+        log "apply: dry run, nothing written and no service restarted"
+        return 0
+    fi
+
+    mkdir -p "$bk"
+    chmod 700 "$BACKUP_ROOT" "$bk"
+    cp -p "$POOL_CONFIG" "$bk/pool.yaml"
+    cp -p "$NODE_CONF" "$bk/node.conf"
+    chmod 600 "$bk/pool.yaml" "$bk/node.conf"
+    {
+        printf 'POOL_CONFIG=%q\n' "$POOL_CONFIG"
+        printf 'NODE_CONF=%q\n' "$NODE_CONF"
+        printf 'COIN=%q\n' "$COIN"
+        printf 'ENDPOINT=%q\n' "$ENDPOINT"
+        printf 'POOL_SERVICE=%q\n' "$POOL_SERVICE"
+        printf 'NODE_SERVICE=%q\n' "$NODE_SERVICE"
+        printf 'STAMP=%q\n' "$stamp"
+    } > "$bk/meta.env"
+    chmod 600 "$bk/meta.env"
+    log "apply: backup written to $bk (root-only)"
+
+    if ! node_out=$(python3 "$HELPER" node-apply --node-conf "$NODE_CONF" \
+            --endpoint "$ENDPOINT"); then
+        restore_backup "$bk"
+        die "could not edit $NODE_CONF"
+    fi
+    printf '%s\n' "$node_out"
+    node_changed=$(printf '%s\n' "$node_out" | sed -n 's/^node-changed=//p')
+    if ! pool_out=$(python3 "$HELPER" pool-apply --pool-config "$POOL_CONFIG" \
+            --coin "$COIN" --endpoint "$ENDPOINT" ${NODE_ID:+--node-id "$NODE_ID"}); then
+        restore_backup "$bk"
+        die "could not edit $POOL_CONFIG"
+    fi
+    printf '%s\n' "$pool_out"
+    pool_changed=$(printf '%s\n' "$pool_out" | sed -n 's/^pool-changed=//p')
+
+    if [ -z "$POOL_BIN" ] || [ ! -x "$POOL_BIN" ]; then
+        restore_backup "$bk"
+        die "pool binary not found (use --pool-bin); edits reverted"
+    fi
+    if ! "$POOL_BIN" --check-config "$POOL_CONFIG" >/dev/null; then
+        restore_backup "$bk"
+        die "edited pool config does not parse; edits reverted from $bk"
+    fi
+    log "apply: edited pool config passes --check-config"
+
+    if [ "${pool_changed:-0}" = "0" ] && [ "${node_changed:-0}" = "0" ]; then
+        log "apply: ZMQ was already configured for $ENDPOINT (backup kept)"
+    fi
+    if [ "$NO_RESTART" -eq 1 ]; then
+        log "apply: --no-restart, services untouched (rollback: $0 rollback $bk)"
+        return 0
+    fi
+    derive_node_rpc
+    since=$(date +%s)
+    log "apply: restarting node $NODE_SERVICE"
+    systemctl restart "$NODE_SERVICE"
+    wait_node || die "node RPC did not come back; rollback with: $0 rollback $bk"
+    log "apply: node RPC is back, restarting pool $POOL_SERVICE"
+    systemctl restart "$POOL_SERVICE"
+    if ! do_verify "$since"; then
+        log "apply: configs are applied but verification failed."
+        log "       inspect: journalctl -u $POOL_SERVICE -n 100"
+        log "       rollback: sudo bash $0 rollback $bk"
+        exit 1
+    fi
+    log "apply: OK. Rollback: sudo bash $0 rollback $bk"
+}
+
+case "$ACTION" in
+    apply) do_apply ;;
+    verify)
+        since=$(date -d '-10 minutes' +%s 2>/dev/null || echo $(( $(date +%s) - 600 )))
+        do_verify "$since"
+        ;;
+    rollback) do_rollback ;;
+    *) die "unknown action $ACTION" ;;
+esac

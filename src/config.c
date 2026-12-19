@@ -1529,9 +1529,28 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
             }
         }
         for (size_t n = 0; n < coin->node_count; n++) {
-            if (coin->nodes[n].host[0] == '\0' || coin->nodes[n].port == 0) {
+            struct sp_node *node = &coin->nodes[n];
+
+            if (node->host[0] == '\0' || node->port == 0) {
                 snprintf(err, errcap, "coin '%s': node[%zu] invalid host/port", coin->symbol, n);
                 return -1;
+            }
+            if (node->zmq_enabled) {
+                /* A node with ZMQ enabled but no endpoint used to be skipped
+                 * silently at startup, leaving the pool on the 30 s poll. */
+                if (node->zmq_endpoint[0] == '\0') {
+                    snprintf(err, errcap,
+                             "coin '%s': node '%s' has zmq.enabled but no zmq.endpoint",
+                             coin->symbol, node->id);
+                    return -1;
+                }
+                if (strncmp(node->zmq_endpoint, "tcp://", 6) != 0 &&
+                    strncmp(node->zmq_endpoint, "ipc://", 6) != 0) {
+                    snprintf(err, errcap,
+                             "coin '%s': node '%s' zmq.endpoint '%s' must be tcp:// or ipc://",
+                             coin->symbol, node->id, node->zmq_endpoint);
+                    return -1;
+                }
             }
         }
     }

@@ -341,6 +341,130 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Block forensics: every field survives on the row, and the API timestamp
+     * prefers the absolute spc_found_at over the legacy TIMESTAMP created
+     * (the session timezone is Etc/GMT+3, i.e. UTC-3, in this harness). */
+    {
+        struct sp_db_block_forensics fx;
+        struct sp_db_block one;
+        uint64_t total = 0;
+        PGconn *vc;
+        PGresult *vr;
+        char portstr[8];
+
+        memset(&fx, 0, sizeof(fx));
+        fx.prevhash =
+            "0100000000000000000000000000000000000000000000000000000000000000";
+        fx.ntime = 0x65b00000u;
+        fx.template_id = "0000000000000001";
+        fx.found_at = 1797648202; /* 2026-12-19 02:43:22 UTC */
+        fx.submit_started = 1797648203;
+        fx.submit_finished = 1797648205;
+        fx.submit_result = "inconclusive";
+        fx.submit_error = "";
+        fx.submit_attempts = 2;
+        fx.submitted_node = "primary";
+        if (sp_db_update_block_forensics(db, "xec_test", "ab", &fx) < 1) {
+            fprintf(stderr, "db_test: forensics update affected no rows\n");
+            rc |= 1;
+        }
+        if (sp_db_recent_blocks(db, "xec_test", 1, &one, 1, &total) != 1 ||
+            one.created != 1797648202) {
+            fprintf(stderr,
+                    "db_test: created did not prefer spc_found_at (got %lld)\n",
+                    (long long)one.created);
+            rc |= 1;
+        }
+        snprintf(portstr, sizeof(portstr), "%u", (unsigned)cfg.port);
+        vc = PQsetdbLogin(cfg.host, portstr, NULL, NULL, cfg.database, cfg.user, "");
+        if (vc == NULL || PQstatus(vc) != CONNECTION_OK) {
+            fprintf(stderr, "db_test: cannot verify forensic columns\n");
+            rc |= 1;
+            if (vc != NULL) {
+                PQfinish(vc);
+            }
+        } else {
+            vr = PQexec(vc,
+                        "SELECT spc_prevhash, spc_ntime, spc_template_id, "
+                        "spc_submit_result, spc_submit_attempts, spc_submitted_node, "
+                        "EXTRACT(EPOCH FROM spc_found_at)::bigint, "
+                        "EXTRACT(EPOCH FROM spc_submit_started)::bigint, "
+                        "EXTRACT(EPOCH FROM spc_submit_finished)::bigint "
+                        "FROM blocks_xec_test WHERE hash='ab' ORDER BY id DESC LIMIT 1");
+            if (vr == NULL || PQresultStatus(vr) != PGRES_TUPLES_OK ||
+                PQntuples(vr) != 1 ||
+                strcmp(PQgetvalue(vr, 0, 0), fx.prevhash) != 0 ||
+                strtoul(PQgetvalue(vr, 0, 1), NULL, 10) != (unsigned long)fx.ntime ||
+                strcmp(PQgetvalue(vr, 0, 2), fx.template_id) != 0 ||
+                strcmp(PQgetvalue(vr, 0, 3), fx.submit_result) != 0 ||
+                atoi(PQgetvalue(vr, 0, 4)) != fx.submit_attempts ||
+                strcmp(PQgetvalue(vr, 0, 5), fx.submitted_node) != 0 ||
+                strtoll(PQgetvalue(vr, 0, 6), NULL, 10) != fx.found_at ||
+                strtoll(PQgetvalue(vr, 0, 7), NULL, 10) != fx.submit_started ||
+                strtoll(PQgetvalue(vr, 0, 8), NULL, 10) != fx.submit_finished) {
+                fprintf(stderr, "db_test: forensic column values mismatch\n");
+                rc |= 1;
+            }
+            PQclear(vr);
+            PQfinish(vc);
+        }
+    }
+
+    /* A database without the additive migration must keep working: the
+     * legacy row is read with created interpreted in the session timezone
+     * (23:43:22 at UTC-3 is 02:43:22 UTC), and the forensic update fails
+     * once without breaking anything. */
+    {
+        struct sp_db *legacy = NULL;
+        struct sp_db_block one;
+        struct sp_db_block_forensics fx;
+        uint64_t total = 0;
+        PGconn *vc;
+        PGresult *vr;
+        char portstr[8];
+
+        snprintf(portstr, sizeof(portstr), "%u", (unsigned)cfg.port);
+        vc = PQsetdbLogin(cfg.host, portstr, NULL, NULL, cfg.database, cfg.user, "");
+        if (vc == NULL || PQstatus(vc) != CONNECTION_OK) {
+            fprintf(stderr, "db_test: cannot prepare legacy row\n");
+            rc |= 1;
+            if (vc != NULL) {
+                PQfinish(vc);
+            }
+        } else {
+            vr = PQexec(vc,
+                        "UPDATE blocks_xec_nocoin_test SET "
+                        "created='2026-12-18 23:43:22'");
+            if (vr == NULL || PQresultStatus(vr) != PGRES_COMMAND_OK) {
+                fprintf(stderr, "db_test: cannot prepare legacy row\n");
+                rc |= 1;
+            }
+            PQclear(vr);
+            PQfinish(vc);
+        }
+        if (sp_db_open(&legacy, &cfg, &log, err, sizeof(err)) != 1) {
+            fprintf(stderr, "db_test: second db open failed: %s\n", err);
+            rc |= 1;
+        } else {
+            if (sp_db_recent_blocks(legacy, "xec_nocoin_test", 1, &one, 1,
+                                    &total) != 1 ||
+                one.created != 1797648202) {
+                fprintf(stderr,
+                        "db_test: legacy timestamp not read in session zone (got %lld)\n",
+                        (long long)one.created);
+                rc |= 1;
+            }
+            memset(&fx, 0, sizeof(fx));
+            fx.prevhash = "00";
+            if (sp_db_update_block_forensics(legacy, "xec_nocoin_test", "ce", &fx) !=
+                -1) {
+                fprintf(stderr, "db_test: missing columns were not handled\n");
+                rc |= 1;
+            }
+            sp_db_close(legacy);
+        }
+    }
+
     sp_db_close(db);
     sp_logger_destroy(&log);
     if (rc != 0) {

@@ -132,6 +132,10 @@ $(BUILD)/sv2_client: tests/sv2_client.c $(BUILD)/crypto.o $(BUILD)/sv2_encoding.
 $(BUILD)/sv2_pubkey: tests/sv2_pubkey.c $(BUILD)/crypto.o $(BUILD)/sv2_noise.o
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
+# Minimal hashblock publisher for the TSan stress test (tests/zmq_pub.c).
+$(BUILD)/zmq_pub: tests/zmq_pub.c
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $< -lzmq
+
 # Includes sv2_session.c to reach its static channel helpers, so it must not
 # link sv2_session.o as well.
 $(BUILD)/sv2_channel_test: tests/sv2_channel_test.c $(filter-out $(BUILD)/sv2_session.o,$(CORE_OBJS))
@@ -165,6 +169,7 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
 	python3 tests/unit_file_test.py
 	python3 tests/notify_test.py ./$(BUILD)/spiral-pool
 	python3 tests/failover_test.py ./$(BUILD)/spiral-pool
+	sh tests/deploy_zmq_test.sh ./$(BUILD)/spiral-pool
 
 test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-asan $(SANBUILD)/dbq_test $(BUILD)/sv2_client $(BUILD)/fee_test-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
@@ -204,13 +209,13 @@ test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-as
 
 TSAN_RUN := $(if $(shell command -v setarch 2>/dev/null),setarch $(shell uname -m) -R,)
 
-tsan: $(BUILD)/spiral-pool-tsan $(TSANBUILD)/dbq_test $(TSANBUILD)/db_test $(BUILD)/sv2_client
+tsan: $(BUILD)/spiral-pool-tsan $(TSANBUILD)/dbq_test $(TSANBUILD)/db_test $(BUILD)/sv2_client $(BUILD)/zmq_pub
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
 		./$(TSANBUILD)/dbq_test
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" \
 		DBTEST_WRAP="$(TSAN_RUN)" sh tests/db_test.sh ./$(TSANBUILD)/db_test
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
-		python3 tests/tsan_stress.py ./$(BUILD)/spiral-pool-tsan
+		python3 tests/tsan_stress.py ./$(BUILD)/spiral-pool-tsan ./$(BUILD)/zmq_pub
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
 		python3 tests/sv2_test.py ./$(BUILD)/spiral-pool-tsan ./$(BUILD)/sv2_client
 

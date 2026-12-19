@@ -119,3 +119,9 @@ coins:
         port: 14022
         user: rpcuser
         password: "CHANGE_ME"
+        zmq:
+          # Instant block notification: the node publishes hashblock on this
+          # endpoint and the pool refreshes the job immediately instead of
+          # waiting for job_rebroadcast. Requires zmqpubhashblock on the node.
+          enabled: true
+          endpoint: "tcp://127.0.0.1:28332"

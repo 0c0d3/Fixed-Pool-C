@@ -94,13 +94,20 @@ int sp_submitblock_result(const char *node_result);
 
 /* A fully assembled block candidate for the submission pipeline. block_hex is
  * heap allocated (free with sp_block_candidate_free) so it can outlive the job
- * manager lock and be retried after a transport failure. */
+ * manager lock and be retried after a transport failure. The fields below
+ * block_hex are the forensic context of the template the block was built on:
+ * they are persisted on the block row (and in the spool) so a future orphan
+ * can be classified without the node's debug.log. */
 struct sp_block_candidate {
     uint64_t height;
     char hash[65];
     double network_difficulty;
     uint64_t coinbase_value;
     char *block_hex;
+    char prevhash[65];    /* prevhash exactly as hashed in the header (Stratum wire order) */
+    uint32_t ntime;       /* header ntime used in the block */
+    char template_id[SP_MAX_ID]; /* job id of the GBT template */
+    int64_t found_at;     /* unix time the share was found */
 };
 
 void sp_block_candidate_free(struct sp_block_candidate *c);
@@ -121,8 +128,10 @@ int sp_job_build_block(struct sp_job_manager *jm, const struct sp_job *validated
                        char *err, size_t errcap);
 
 /* Submit an already assembled block hex via submitblock. Returns an
- * sp_submit_result. */
+ * sp_submit_result. When the node answers with a BIP22 result string it is
+ * copied verbatim into node_result (empty when the node returned null). */
 int sp_submit_block_hex(struct sp_rpc_client *rpc, const char *block_hex,
+                        char *node_result, size_t node_result_cap,
                         char *err, size_t errcap);
 
 /* Rebuild the full block for an accepted share and submit it via submitblock.

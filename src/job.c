@@ -1283,6 +1283,7 @@ void sp_block_candidate_free(struct sp_block_candidate *c)
 }
 
 int sp_submit_block_hex(struct sp_rpc_client *rpc, const char *block_hex,
+                        char *node_result, size_t node_result_cap,
                         char *err, size_t errcap)
 {
     char *params;
@@ -1290,6 +1291,9 @@ int sp_submit_block_hex(struct sp_rpc_client *rpc, const char *block_hex,
     json_object *res;
     int rc = SP_SUBMIT_ERROR;
 
+    if (node_result != NULL && node_result_cap > 0) {
+        node_result[0] = '\0';
+    }
     if (rpc == NULL || block_hex == NULL) {
         snprintf(err, errcap, "invalid submitblock arguments");
         return SP_SUBMIT_ERROR;
@@ -1312,16 +1316,19 @@ int sp_submit_block_hex(struct sp_rpc_client *rpc, const char *block_hex,
         return SP_SUBMIT_OK;
     }
     if (json_object_is_type(res, json_type_string)) {
-        const char *node_result = json_object_get_string(res);
+        const char *raw = json_object_get_string(res);
 
-        rc = sp_submitblock_result(node_result);
+        if (node_result != NULL && node_result_cap > 0) {
+            snprintf(node_result, node_result_cap, "%s", raw);
+        }
+        rc = sp_submitblock_result(raw);
         if (rc == SP_SUBMIT_INCONCLUSIVE) {
             snprintf(err, errcap,
                      "submitblock inconclusive (valid block, not best chain)");
         } else if (rc == SP_SUBMIT_DUPLICATE) {
             snprintf(err, errcap, "submitblock duplicate (block already known)");
         } else {
-            snprintf(err, errcap, "submitblock rejected: %s", node_result);
+            snprintf(err, errcap, "submitblock rejected: %s", raw);
             rc = SP_SUBMIT_ERROR;
         }
         json_object_put(res);
@@ -1434,6 +1441,10 @@ int sp_job_build_block(struct sp_job_manager *jm, const struct sp_job *validated
     out->network_difficulty = j.network_difficulty;
     out->coinbase_value = j.coinbase_value;
     sp_hex_encode(header_target.be, SP_SHA256_LEN, out->hash);
+    snprintf(out->prevhash, sizeof(out->prevhash), "%s", j.prevhash_hex);
+    out->ntime = ntime;
+    snprintf(out->template_id, sizeof(out->template_id), "%s", j.id);
+    out->found_at = (int64_t)time(NULL);
     out->block_hex = block_hex;
     block_hex = NULL;
     rc = 0;
@@ -1458,7 +1469,7 @@ int sp_job_submit_block(struct sp_job_manager *jm, const struct sp_job *validate
     if (rc != 0) {
         return SP_SUBMIT_ERROR;
     }
-    rc = sp_submit_block_hex(rpc, cand.block_hex, err, errcap);
+    rc = sp_submit_block_hex(rpc, cand.block_hex, NULL, 0, err, errcap);
     sp_block_candidate_free(&cand);
     return rc;
 }

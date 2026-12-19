@@ -49,6 +49,7 @@ coins:
       version: "20000000"
       nbits: "207fffff"
       ntime: "65b00000"
+{nodes}
 """
 
 
@@ -61,16 +62,37 @@ def free_port():
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("usage: tsan_stress.py <path-to-spiral-pool-tsan>", file=sys.stderr)
+    if len(sys.argv) not in (2, 3):
+        print("usage: tsan_stress.py <path-to-spiral-pool-tsan> [zmq_pub]",
+              file=sys.stderr)
         return 2
     server = os.path.abspath(sys.argv[1])
+    zmq_pub = os.path.abspath(sys.argv[2]) if len(sys.argv) == 3 else None
     workdir = tempfile.mkdtemp(prefix="spiral-pool-c-tsan-")
     cfg = os.path.join(workdir, "pool.yaml")
     logpath = os.path.join(workdir, "pool.log")
     port = free_port()
+    nodes = ""
+    pub_proc = None
+    if zmq_pub:
+        zmq_port = free_port()
+        nodes = (
+            "    nodes:\n"
+            "      - id: zmqnode\n"
+            "        host: 127.0.0.1\n"
+            "        port: 18443\n"
+            "        user: u\n"
+            "        password: p\n"
+            "        zmq:\n"
+            "          enabled: true\n"
+            f"          endpoint: \"tcp://127.0.0.1:{zmq_port}\"\n"
+        )
+        pub_proc = subprocess.Popen([zmq_pub, f"tcp://127.0.0.1:{zmq_port}", "1000"],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+        time.sleep(0.5)
     with open(cfg, "w") as f:
-        f.write(CONFIG.format(port=port, cb1=CB1, cb2=CB2))
+        f.write(CONFIG.format(port=port, cb1=CB1, cb2=CB2, nodes=nodes))
     logf = open(logpath, "wb")
     proc = subprocess.Popen([server, "-config", cfg], stdout=logf, stderr=logf)
 
@@ -128,6 +150,13 @@ def main():
     except subprocess.TimeoutExpired:
         proc.kill()
         rc = proc.wait()
+    if pub_proc is not None:
+        pub_proc.terminate()
+        try:
+            pub_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pub_proc.kill()
+            pub_proc.wait()
     logf.close()
 
     log = open(logpath, "rb").read().decode("utf-8", "replace")

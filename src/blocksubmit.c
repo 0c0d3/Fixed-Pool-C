@@ -27,6 +27,12 @@ struct sp_pending_block {
     int attempts;
     time_t next_try;
     char last_error[256];
+    time_t submit_started;
+    time_t submit_finished;
+    int submit_result_valid; /* node answered (even with a null result) */
+    char submit_result[256];
+    char submit_error[256];
+    char submitted_node[SP_MAX_ID];
     struct sp_pending_block *next;
 };
 
@@ -78,6 +84,26 @@ static void spool_name(const struct sp_blocksubmit *bs,
              cand->hash, SP_BS_SPOOL_EXT);
 }
 
+/* Copy a value into a spool field, replacing control bytes so one field stays
+ * on one line (the spool format is line based). */
+static void spool_field(char *dst, size_t cap, const char *src)
+{
+    size_t o = 0;
+
+    if (cap == 0) {
+        return;
+    }
+    if (src == NULL) {
+        src = "";
+    }
+    for (size_t i = 0; src[i] != '\0' && o + 1 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+
+        dst[o++] = (c >= 32 && c != 127) ? (char)c : '.';
+    }
+    dst[o] = '\0';
+}
+
 /* Persist one entry (atomic replace). Returns 0 on success or when no spool
  * directory is configured. */
 static int spool_write(const struct sp_blocksubmit *bs,
@@ -87,6 +113,11 @@ static int spool_write(const struct sp_blocksubmit *bs,
     char tmp[SP_MAX_PATH + 176];
     char safe_worker[SP_MAX_WORKER];
     char safe_error[sizeof(b->last_error)];
+    char safe_prevhash[sizeof(b->cand.prevhash)];
+    char safe_template[sizeof(b->cand.template_id)];
+    char safe_result[sizeof(b->submit_result)];
+    char safe_submit_error[sizeof(b->submit_error)];
+    char safe_node[sizeof(b->submitted_node)];
     int fd;
     int ok = 1;
 
@@ -95,19 +126,13 @@ static int spool_write(const struct sp_blocksubmit *bs,
     }
     spool_name(bs, &b->cand, name, sizeof(name));
     snprintf(tmp, sizeof(tmp), "%s.tmp", name);
-    safe_worker[0] = '\0';
-    for (size_t i = 0; i < sizeof(safe_worker) - 1 && b->worker[i] != '\0'; i++) {
-        unsigned char c = (unsigned char)b->worker[i];
-        safe_worker[i] = (c >= 32 && c < 127) ? (char)c : '.';
-        safe_worker[i + 1] = '\0';
-    }
-    safe_worker[sizeof(safe_worker) - 1] = '\0';
-    safe_error[0] = '\0';
-    for (size_t i = 0; i < sizeof(safe_error) - 1 && b->last_error[i] != '\0'; i++) {
-        char c = b->last_error[i];
-        safe_error[i] = (c == '\n' || c == '\r') ? ' ' : c;
-        safe_error[i + 1] = '\0';
-    }
+    spool_field(safe_worker, sizeof(safe_worker), b->worker);
+    spool_field(safe_error, sizeof(safe_error), b->last_error);
+    spool_field(safe_prevhash, sizeof(safe_prevhash), b->cand.prevhash);
+    spool_field(safe_template, sizeof(safe_template), b->cand.template_id);
+    spool_field(safe_result, sizeof(safe_result), b->submit_result);
+    spool_field(safe_submit_error, sizeof(safe_submit_error), b->submit_error);
+    spool_field(safe_node, sizeof(safe_node), b->submitted_node);
 
     fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) {
@@ -121,14 +146,27 @@ static int spool_write(const struct sp_blocksubmit *bs,
                   "worker=%s\n"
                   "netdiff=%.17g\n"
                   "reward=%" PRIu64 "\n"
+                  "prevhash=%s\n"
+                  "ntime=%u\n"
+                  "template=%s\n"
+                  "found=%lld\n"
                   "attempts=%d\n"
                   "next=%lld\n"
+                  "submit_started=%lld\n"
+                  "submit_finished=%lld\n"
+                  "submit_result_valid=%d\n"
+                  "submit_result=%s\n"
+                  "submit_error=%s\n"
+                  "node=%s\n"
                   "error=%s\n"
                   "hex=%s\n",
                   bs->pool->coin->pool_id, b->cand.height, b->cand.hash,
                   safe_worker, b->cand.network_difficulty, b->cand.coinbase_value,
-                  b->attempts, (long long)b->next_try, safe_error,
-                  b->cand.block_hex != NULL ? b->cand.block_hex : "") > 0;
+                  safe_prevhash, b->cand.ntime, safe_template,
+                  (long long)b->cand.found_at, b->attempts, (long long)b->next_try,
+                  (long long)b->submit_started, (long long)b->submit_finished,
+                  b->submit_result_valid, safe_result, safe_submit_error, safe_node,
+                  safe_error, b->cand.block_hex != NULL ? b->cand.block_hex : "") > 0;
     if (fsync(fd) != 0) {
         ok = 0;
     }
@@ -226,10 +264,31 @@ static int spool_read(const char *path, struct sp_pending_block *b)
             b->cand.network_difficulty = strtod(line + 8, NULL);
         } else if (strncmp(line, "reward=", 7) == 0) {
             b->cand.coinbase_value = strtoull(line + 7, NULL, 10);
+        } else if (strncmp(line, "prevhash=", 9) == 0) {
+            snprintf(b->cand.prevhash, sizeof(b->cand.prevhash), "%s", line + 9);
+        } else if (strncmp(line, "ntime=", 6) == 0) {
+            b->cand.ntime = (uint32_t)strtoul(line + 6, NULL, 10);
+        } else if (strncmp(line, "template=", 9) == 0) {
+            snprintf(b->cand.template_id, sizeof(b->cand.template_id), "%s",
+                     line + 9);
+        } else if (strncmp(line, "found=", 6) == 0) {
+            b->cand.found_at = (int64_t)strtoll(line + 6, NULL, 10);
         } else if (strncmp(line, "attempts=", 9) == 0) {
             b->attempts = atoi(line + 9);
         } else if (strncmp(line, "next=", 5) == 0) {
             b->next_try = (time_t)strtoll(line + 5, NULL, 10);
+        } else if (strncmp(line, "submit_started=", 15) == 0) {
+            b->submit_started = (time_t)strtoll(line + 15, NULL, 10);
+        } else if (strncmp(line, "submit_finished=", 16) == 0) {
+            b->submit_finished = (time_t)strtoll(line + 16, NULL, 10);
+        } else if (strncmp(line, "submit_result_valid=", 20) == 0) {
+            b->submit_result_valid = atoi(line + 20);
+        } else if (strncmp(line, "submit_result=", 14) == 0) {
+            snprintf(b->submit_result, sizeof(b->submit_result), "%s", line + 14);
+        } else if (strncmp(line, "submit_error=", 13) == 0) {
+            snprintf(b->submit_error, sizeof(b->submit_error), "%s", line + 13);
+        } else if (strncmp(line, "node=", 5) == 0) {
+            snprintf(b->submitted_node, sizeof(b->submitted_node), "%s", line + 5);
         } else if (strncmp(line, "error=", 6) == 0) {
             snprintf(b->last_error, sizeof(b->last_error), "%s", line + 6);
         } else if (strncmp(line, "hex=", 4) == 0) {
@@ -290,11 +349,13 @@ static int retry_delay(int attempts)
     return delay > SP_BS_RETRY_MAX ? SP_BS_RETRY_MAX : delay;
 }
 
-/* Keep the blocks_<pool> row in sync with the submission outcome. */
+/* Keep the blocks_<pool> row in sync with the submission outcome, including
+ * the forensic context (template, ntime, submit window and raw node answer). */
 static void update_block_row(struct sp_blocksubmit *bs,
                              const struct sp_pending_block *b, const char *status)
 {
     struct sp_pool *pool = bs->pool;
+    struct sp_db_block_forensics fx;
 
     if (pool->db == NULL) {
         return;
@@ -305,6 +366,19 @@ static void update_block_row(struct sp_blocksubmit *bs,
                                  b->cand.height, b->cand.network_difficulty,
                                  b->worker, status, 0.0, b->cand.hash);
     }
+    memset(&fx, 0, sizeof(fx));
+    fx.prevhash = b->cand.prevhash;
+    fx.ntime = b->cand.ntime;
+    fx.template_id = b->cand.template_id;
+    fx.found_at = b->cand.found_at;
+    fx.submit_started = b->submit_started;
+    fx.submit_finished = b->submit_finished;
+    fx.submit_result = b->submit_result_valid ? b->submit_result : NULL;
+    fx.submit_error = b->submit_error;
+    fx.submit_attempts = b->attempts;
+    fx.submitted_node = b->submitted_node;
+    (void)sp_db_update_block_forensics(pool->db, pool->coin->pool_id,
+                                       b->cand.hash, &fx);
 }
 
 static void process_one(struct sp_blocksubmit *bs, struct sp_pending_block *b)
@@ -312,13 +386,33 @@ static void process_one(struct sp_blocksubmit *bs, struct sp_pending_block *b)
     struct sp_pool *pool = bs->pool;
     struct sp_rpc_client rpc;
     char err[256];
+    char node_result[256];
     int rc;
     int retry = 0;
+    int active;
 
     memset(err, 0, sizeof(err));
+    memset(node_result, 0, sizeof(node_result));
     sp_pool_rpc_copy(pool, &rpc);
+    pthread_mutex_lock(&pool->rpc_lock);
+    active = pool->active_node;
+    pthread_mutex_unlock(&pool->rpc_lock);
+    if (active >= 0 && (size_t)active < pool->coin->node_count) {
+        snprintf(b->submitted_node, sizeof(b->submitted_node), "%s",
+                 pool->coin->nodes[active].id);
+    }
     b->attempts++;
-    rc = sp_submit_block_hex(&rpc, b->cand.block_hex, err, sizeof(err));
+    b->submit_started = time(NULL);
+    rc = sp_submit_block_hex(&rpc, b->cand.block_hex, node_result,
+                             sizeof(node_result), err, sizeof(err));
+    b->submit_finished = time(NULL);
+    b->submit_result_valid = node_result[0] != '\0' || rc != SP_SUBMIT_ERROR;
+    snprintf(b->submit_result, sizeof(b->submit_result), "%s", node_result);
+    if (rc == SP_SUBMIT_ERROR) {
+        snprintf(b->submit_error, sizeof(b->submit_error), "%s", err);
+    } else {
+        b->submit_error[0] = '\0';
+    }
     if (rc == SP_SUBMIT_OK) {
         pthread_mutex_lock(&bs->lock);
         bs->metrics.submitted++;
