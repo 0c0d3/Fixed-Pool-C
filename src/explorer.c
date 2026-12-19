@@ -5,14 +5,15 @@
 
 /* One explorer per coin (the multi-coin explorers were rejected: they are
  * cluttered and do not show output wallets simply). Overridable per coin with
- * web.explorer_url in the pool YAML. */
+ * web.explorer_url in the pool YAML. TokenView has no eCash page, so XEC keeps
+ * its own explorer. */
 static const struct {
     const char *symbol;
     const char *url;
 } sp_explorer_defaults[] = {
-    {"DGB", "https://chainz.cryptoid.info/dgb/"},
-    {"BTC", "https://blockstream.info/"},
-    {"BCH", "https://bchexplorer.cash/"},
+    {"DGB", "https://dgb.tokenview.io/"},
+    {"BTC", "https://btc.tokenview.io/"},
+    {"BCH", "https://bch.tokenview.io/"},
     {"XEC", "https://explorer.e.cash/"},
 };
 

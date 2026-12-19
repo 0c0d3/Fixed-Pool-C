@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 CASES = [
-    ("https://chainz.cryptoid.info/dgb/", "https://chainz.cryptoid.info/dgb/"),
+    ("https://dgb.tokenview.io/", "https://dgb.tokenview.io/"),
     ("http://example.org/x?a=1", "http://example.org/x?a=1"),
     ("javascript:alert(1)", None),
     ("JavaScript:alert(1)", None),

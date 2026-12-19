@@ -1019,9 +1019,9 @@ static void test_explorer_config(void)
         const char *symbol;
         const char *url;
     } defaults[] = {
-        {"DGB", "https://chainz.cryptoid.info/dgb/"},
-        {"BTC", "https://blockstream.info/"},
-        {"BCH", "https://bchexplorer.cash/"},
+        {"DGB", "https://dgb.tokenview.io/"},
+        {"BTC", "https://btc.tokenview.io/"},
+        {"BCH", "https://bch.tokenview.io/"},
         {"XEC", "https://explorer.e.cash/"},
     };
 
@@ -1031,10 +1031,10 @@ static void test_explorer_config(void)
     }
     /* The pure helpers. */
     CHECK(strcasecmp(sp_explorer_default_url("dgb"),
-                     "https://chainz.cryptoid.info/dgb/") == 0);
+                     "https://dgb.tokenview.io/") == 0);
     CHECK(sp_explorer_default_url("LTC") == NULL);
     CHECK(sp_explorer_default_url(NULL) == NULL);
-    CHECK(sp_explorer_url_valid("https://chainz.cryptoid.info/dgb/"));
+    CHECK(sp_explorer_url_valid("https://dgb.tokenview.io/"));
     CHECK(sp_explorer_url_valid("http://example.org/x?a=1"));
     CHECK(!sp_explorer_url_valid(NULL));
     CHECK(!sp_explorer_url_valid(""));
