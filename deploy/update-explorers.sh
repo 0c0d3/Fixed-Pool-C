@@ -23,7 +23,7 @@ BACKUP_ROOT=/var/backups/spiral-pool-c-explorers
 
 # coin|file|old marker(s)
 TARGETS=(
-    "dgb|/usr/share/dgbstratum/www/dashboard.html|https://digiexplorer.info"
+    "dgb|/opt/dgbstratum/www/dashboard.html|https://digiexplorer.info"
     "btc|/usr/share/btcstratum/www/dashboard.html|https://mempool.space"
     "bch|/usr/share/cashstratum/www/dashboard.html|https://blockchair.com/bitcoin-cash"
 )
@@ -60,13 +60,11 @@ out, dry = sys.argv[1], sys.argv[2] == "1"
 
 # coin: (file, [(old, new), ...])
 targets = {
-    "dgb": ("/usr/share/dgbstratum/www/dashboard.html", [
-        ('const EXPLORER = "https://digiexplorer.info";',
-         'const EXPLORER = "https://dgb.tokenview.io/en";'),
-        ('href="https://digiexplorer.info/"', 'href="https://dgb.tokenview.io/"'),
+    "dgb": ("/opt/dgbstratum/www/dashboard.html", [
+        ('const EXPLORER="https://digiexplorer.info", BLOCK_PATH="/block/", TX_PATH="/tx/";',
+         'const EXPLORER="https://dgb.tokenview.io/en", BLOCK_PATH="/block/", TX_PATH="/tx/";'),
+        ('href="https://digiexplorer.info"', 'href="https://dgb.tokenview.io/"'),
         ('>digiexplorer.info</a>', '>dgb.tokenview.io</a>'),
-        ('using <a href="https://digiexplorer.info/" target="_blank" rel="noopener noreferrer">digiexplorer.info</a>',
-         'using <a href="https://dgb.tokenview.io/" target="_blank" rel="noopener noreferrer">dgb.tokenview.io</a>'),
     ]),
     "btc": ("/usr/share/btcstratum/www/dashboard.html", [
         ('const EXPLORER="https://mempool.space", BLOCK_PATH="/block/", TX_PATH="/tx/";',
@@ -129,7 +127,7 @@ PY
 
 if [ "$DRY" -eq 0 ]; then
     ok=1
-    grep -q 'tokenview.io' /usr/share/dgbstratum/www/dashboard.html || ok=0
+    grep -q 'tokenview.io' /opt/dgbstratum/www/dashboard.html || ok=0
     grep -q 'tokenview.io' /usr/share/btcstratum/www/dashboard.html || ok=0
     grep -q 'tokenview.io' /usr/share/cashstratum/www/dashboard.html || ok=0
     if [ "$ok" -ne 1 ]; then
