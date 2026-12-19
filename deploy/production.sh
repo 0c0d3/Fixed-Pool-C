@@ -115,7 +115,15 @@ while [ $# -gt 0 ]; do
         --force-restart) FORCE_RESTART=1 ;;
         -h|--help) usage; exit 0 ;;
         /*) ACTION=rollback; ROLLBACK_DIR=$1 ;;
-        *) die "unknown argument: $1 (see --help)" ;;
+        *)
+            # rollback <dir> also accepts a relative existing directory.
+            if [ -d "$1" ]; then
+                ACTION=rollback
+                ROLLBACK_DIR=$(resolve_path "$1")
+            else
+                die "unknown argument: $1 (see --help)"
+            fi
+            ;;
     esac
     shift
 done
@@ -146,12 +154,36 @@ HELPER_DB=$SCRIPT_DIR/db_config.py
 HELPER_PROBE=$SCRIPT_DIR/pool_fee_config.py
 MIGRATION=$SCRIPT_DIR/sql/block-forensics.sql
 
-if [ "$(id -u)" -ne 0 ] && [ "$DRY_RUN" -ne 1 ] && [ "${SP_PROD_TEST_MODE:-0}" != "1" ]; then
-    die "must run as root (sudo) to install the binary and restart units"
+# A rollback of a specific backup uses that backup's root for the lock and the
+# pending marker, even when --backup-dir was not repeated.
+if [ "$ACTION" = rollback ] && [ -n "${ROLLBACK_DIR:-}" ]; then
+    ROLLBACK_DIR=$(resolve_path "$ROLLBACK_DIR")
+    BACKUP_ROOT=$(dirname "$ROLLBACK_DIR")
+fi
+
+if [ "$(id -u)" -ne 0 ] && [ "${SP_PROD_TEST_MODE:-0}" != "1" ]; then
+    if [ "$DRY_RUN" -ne 1 ] || [ "$ACTION" = "rollback" ]; then
+        die "must run as root (sudo) to install the binary and restart units (rollback dry-run needs root to read the backup metadata)"
+    fi
+fi
+
+# Serialise concurrent apply/rollback runs. The lock lives in the backup root
+# and is released automatically when the process exits (even on SIGKILL).
+if [ "$DRY_RUN" -eq 0 ]; then
+    command -v flock >/dev/null || die "flock not found (util-linux is required)"
+    mkdir -p "$BACKUP_ROOT"
+    chmod 700 "$BACKUP_ROOT"
+    exec 9>"$BACKUP_ROOT/.lock"
+    if ! flock -n 9; then
+        die "another deployment is running (lock $BACKUP_ROOT/.lock)"
+    fi
 fi
 
 # Backup state shared by apply and rollback.
 BK=
+PENDING=$BACKUP_ROOT/.pending
+APPLY_DONE=0
+ROLLBACK_IN_PROGRESS=0
 BIN_CHANGED=0
 NODE_CHANGED=0
 POOL_CHANGED=0
@@ -216,43 +248,85 @@ wait_node_rpc() {
     return 1
 }
 
+# True when /health is 503 only because of sibling pools (or has no pool
+# reason at all). db_down and reasons for our own pool id still fail.
+health_body_ok() {
+    python3 - "$1" "${SP_POOL_ID:-}" <<'PY'
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+pool = sys.argv[2]
+reasons = doc.get("reasons") or []
+if not reasons:
+    sys.exit(1)
+mine = [r for r in reasons if r == "db_down" or (pool and r.endswith(":" + pool))]
+if mine:
+    sys.exit(1)
+print("verify: API is degraded for other pools only: " + ", ".join(reasons))
+sys.exit(0)
+PY
+}
+
 # /health returns 503 while the pool cannot reach the node. Retry within a
 # bounded window and print progress, so a slow warmup is not mistaken for a
-# hung verification.
+# hung verification. A 503 caused only by a sibling coin does not fail the
+# deployment of this one.
 wait_api() {
     local deadline=$(( $(date +%s) + API_TIMEOUT ))
-    local last=0 now
+    local last=0 now code body
 
+    body=$(mktemp)
     log "verify: waiting up to ${API_TIMEOUT}s for $API_URL"
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        if "$CURL" -fsS --max-time 5 "$API_URL" >/dev/null 2>&1; then
+        code=$("$CURL" -sS -o "$body" -w '%{http_code}' --max-time 5 "$API_URL" 2>/dev/null || true)
+        if [ "$code" = "200" ]; then
+            rm -f "$body"
+            return 0
+        fi
+        if [ "$code" = "503" ] && [ -s "$body" ] && health_body_ok "$body"; then
+            rm -f "$body"
             return 0
         fi
         now=$(date +%s)
         if [ "$now" -ge $((last + 10)) ]; then
-            log "verify: $API_URL not ready yet (pool warming up), waiting..."
+            log "verify: $API_URL not ready yet (HTTP ${code:-?}, pool warming up), waiting..."
             last=$now
         fi
         sleep 2
     done
+    rm -f "$body"
     return 1
 }
 
 # Atomically install src at dst. Returns 0 when dst already has identical
-# content, 1 when it was replaced.
+# content, 1 when it was replaced, 2 on a real error (nothing is renamed).
+# The explicit checks matter because callers use this in `if` conditions,
+# where bash disables set -e inside the function.
 install_atomic() {
     local src=$1 dst=$2 tmp
     dst=$(resolve_path "$dst")
     if [ -e "$dst" ] && cmp -s "$src" "$dst"; then
         return 0
     fi
-    tmp=$(mktemp "$(dirname "$dst")/.spiral-bin.XXXXXX")
-    cp "$src" "$tmp"
-    chmod 755 "$tmp"
-    if [ "$(id -u)" -eq 0 ]; then
-        chown root:root "$tmp"
+    tmp=$(mktemp "$(dirname "$dst")/.spiral-bin.XXXXXX") || return 2
+    if ! cp "$src" "$tmp"; then
+        rm -f "$tmp"
+        return 2
     fi
-    mv -f "$tmp" "$dst"
+    if ! chmod 755 "$tmp"; then
+        rm -f "$tmp"
+        return 2
+    fi
+    if [ "$(id -u)" -eq 0 ] && ! chown root:root "$tmp"; then
+        rm -f "$tmp"
+        return 2
+    fi
+    if ! mv -f "$tmp" "$dst"; then
+        rm -f "$tmp"
+        return 2
+    fi
     return 1
 }
 
@@ -268,9 +342,11 @@ restore_file() {
     mv -f "$tmp" "$dst"
 }
 
+# sed quits after the first match (`q`), so pipefail cannot see a SIGPIPE
+# from a second matching line and abort the script after the restarts.
 log_level() {
-    sed -n 's/^[[:space:]]*log_level:[[:space:]]*\([a-zA-Z]*\).*/\1/p' \
-        "$POOL_CONFIG" 2>/dev/null | head -1
+    sed -n 's/^[[:space:]]*log_level:[[:space:]]*\([a-zA-Z]*\).*/\1/p;q' \
+        "$POOL_CONFIG" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------- rollback --
@@ -284,8 +360,13 @@ rollback_restore() {
     restore_file "$bk/node.conf" "$NODE_CONF"
     log "  restored $NODE_CONF"
     if [ -f "$bk/binary" ]; then
-        install_atomic "$bk/binary" "$INSTALL_PATH" || true
-        log "  restored binary $INSTALL_PATH"
+        local brc=0
+        install_atomic "$bk/binary" "$INSTALL_PATH" || brc=$?
+        if [ "$brc" -eq 2 ]; then
+            log "  WARNING: could not restore binary $INSTALL_PATH"
+        else
+            log "  restored binary $INSTALL_PATH"
+        fi
     elif [ "$BIN_CHANGED" -eq 1 ]; then
         rm -f "$(resolve_path "$INSTALL_PATH")"
         log "  removed newly installed $INSTALL_PATH (none existed before)"
@@ -304,17 +385,44 @@ rollback_restore() {
             fi
         fi
         if systemctl restart "$POOL_SERVICE"; then
-            log "  restarted $POOL_SERVICE with the previous config"
+            sleep 2
+            if systemctl is-active --quiet "$POOL_SERVICE"; then
+                rm -f "$PENDING"
+                log "  restarted $POOL_SERVICE with the previous config"
+            else
+                log "  WARNING: $POOL_SERVICE is not active after rollback"
+            fi
         else
             log "  WARNING: could not restart $POOL_SERVICE; check: systemctl status $POOL_SERVICE"
         fi
+    else
+        rm -f "$PENDING"
+        log "  --no-restart: services untouched"
     fi
     die "apply failed and was rolled back ($reason)"
 }
 
+# INT/TERM/HUP after the backup: run the same rollback instead of leaving a
+# half-applied deployment. A second signal during the rollback is ignored.
+handle_signal() {
+    local sig=$1
+
+    if [ "$ROLLBACK_IN_PROGRESS" -eq 1 ]; then
+        log "apply: SIG$sig during rollback, letting it finish"
+        return 0
+    fi
+    ROLLBACK_IN_PROGRESS=1
+    if [ -n "$BK" ] && [ "$APPLY_DONE" -eq 0 ]; then
+        log "apply: interrupted by SIG$sig"
+        rollback_restore "$BK" "interrupted by SIG$sig"
+    fi
+    log "apply: interrupted by SIG$sig"
+    exit 130
+}
+
 do_rollback() {
     local dir=${ROLLBACK_DIR:-}
-    local pool_diff=0 node_diff=0 bin_diff=0
+    local pool_diff=0 node_diff=0 bin_diff=0 brc=0
     if [ -z "$dir" ]; then
         dir=$(ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort -V | tail -1 || true)
     fi
@@ -341,8 +449,12 @@ do_rollback() {
     restore_file "$dir/node.conf" "$NODE_CONF"
     log "  restored $NODE_CONF"
     if [ -f "$dir/binary" ]; then
-        install_atomic "$dir/binary" "$INSTALL_PATH" || true
-        log "  restored binary $INSTALL_PATH"
+        install_atomic "$dir/binary" "$INSTALL_PATH" || brc=$?
+        if [ "$brc" -eq 2 ]; then
+            log "  WARNING: could not restore binary $INSTALL_PATH"
+        else
+            log "  restored binary $INSTALL_PATH"
+        fi
     elif [ "${HAD_BINARY:-1}" = "0" ]; then
         rm -f "$(resolve_path "$INSTALL_PATH")"
         log "  removed $INSTALL_PATH (none existed at apply time)"
@@ -363,8 +475,9 @@ do_rollback() {
             wait_unit_active "$POOL_SERVICE" || die "$POOL_SERVICE did not come back"
             log "  restarted $POOL_SERVICE"
         fi
+        rm -f "$PENDING"
     else
-        log "  --no-restart: services untouched"
+        log "  --no-restart: services untouched (pending restart marker kept)"
     fi
     log "rollback: done"
 }
@@ -372,7 +485,7 @@ do_rollback() {
 # ------------------------------------------------------------------- apply --
 do_apply() {
     local stamp n=1 out fee_changed node_changed pool_changed since
-    local log_check=1 level
+    local log_check=1 level install_rc had_pending=0
     local db_env had_binary=0
 
     [ -r "$POOL_CONFIG" ] || die "pool config $POOL_CONFIG is not readable"
@@ -384,6 +497,10 @@ do_apply() {
     POOL_CONFIG=$(resolve_path "$POOL_CONFIG")
     NODE_CONF=$(resolve_path "$NODE_CONF")
     INSTALL_PATH=$(resolve_path "$INSTALL_PATH")
+    if [ -e "$PENDING" ]; then
+        had_pending=1
+        log "apply: a previous run left a pending restart; not taking the up-to-date shortcut"
+    fi
 
     "$BINARY" --check-config "$POOL_CONFIG" >/dev/null ||
         die "current pool config does not parse with $BINARY (nothing changed)"
@@ -444,19 +561,35 @@ do_apply() {
     chmod 600 "$BK/meta.env"
     log "apply: backup written to $BK (root-only)"
 
+    # From here on an interrupt must roll back, and a killed run must not be
+    # mistaken for "up to date" by the next apply.
+    printf '%s\n' "$BK" > "$PENDING"
+    chmod 600 "$PENDING"
+    trap 'handle_signal TERM' TERM
+    trap 'handle_signal INT' INT
+    trap 'handle_signal HUP' HUP
+
     # 1. Binary (atomic; unchanged content is a no-op).
-    if install_atomic "$BINARY" "$INSTALL_PATH"; then
-        BIN_CHANGED=0
-        log "apply: $INSTALL_PATH already has this binary"
-    else
-        BIN_CHANGED=1
-        log "apply: installed $BINARY -> $INSTALL_PATH"
-    fi
+    install_rc=0
+    install_atomic "$BINARY" "$INSTALL_PATH" || install_rc=$?
+    case "$install_rc" in
+        0)
+            BIN_CHANGED=0
+            log "apply: $INSTALL_PATH already has this binary"
+            ;;
+        1)
+            BIN_CHANGED=1
+            log "apply: installed $BINARY -> $INSTALL_PATH"
+            ;;
+        *)
+            rollback_restore "$BK" "binary install failed"
+            ;;
+    esac
 
     # 2. Additive DB migration, exactly once.
     db_env=$(mktemp)
     # shellcheck disable=SC2064
-    trap "rm -f '$db_env'" EXIT INT TERM
+    trap "rm -f '$db_env'" EXIT
     if ! python3 "$HELPER_DB" --pool-config "$POOL_CONFIG" --coin "$COIN_UC" \
             --env-out "$db_env" >/dev/null; then
         rollback_restore "$BK" "cannot read database settings from $POOL_CONFIG"
@@ -466,20 +599,22 @@ do_apply() {
     . "$db_env"
     set +a
     rm -f "$db_env"
-    trap - EXIT INT TERM
+    trap - EXIT
     if [ "${SP_DB_ENABLED:-0}" != "1" ]; then
         log "apply: database disabled, migration skipped"
         DB_ALREADY=1
     else
         command -v "$PSQL" >/dev/null || rollback_restore "$BK" "psql not found"
         local count
+        # Check every blocks_* table, not just this pool's: the SQL migrates
+        # all of them and is idempotent.
         count=$("$PSQL" -X -q -A -t -v ON_ERROR_STOP=1 -c \
-            "SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='blocks_${SP_POOL_ID:-}' AND column_name='spc_found_at'") ||
+            "SELECT count(*) FROM pg_tables t WHERE t.schemaname=current_schema() AND t.tablename ~ '^blocks_' AND NOT EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema=t.schemaname AND c.table_name=t.tablename AND c.column_name='spc_found_at')") ||
             rollback_restore "$BK" "cannot query the database schema"
         count=$(printf '%s' "$count" | tr -d '[:space:]')
-        if [ "${count:-0}" -gt 0 ]; then
+        if [ "${count:-0}" -eq 0 ]; then
             DB_ALREADY=1
-            log "apply: DB migration already applied on blocks_${SP_POOL_ID:-}"
+            log "apply: DB migration already applied on every blocks_* table"
         else
             "$PSQL" -X -q -v ON_ERROR_STOP=1 -f "$MIGRATION" ||
                 rollback_restore "$BK" "DB migration failed"
@@ -521,7 +656,8 @@ do_apply() {
 
     if [ "$BIN_CHANGED" -eq 0 ] && [ "$POOL_CHANGED" -eq 0 ] &&
        [ "$NODE_CHANGED" -eq 0 ] && [ "$DB_ALREADY" -eq 1 ] &&
-       [ "$FORCE_RESTART" -eq 0 ]; then
+       [ "$had_pending" -eq 0 ] && [ "$FORCE_RESTART" -eq 0 ]; then
+        rm -f "$PENDING"
         log "apply: already up to date (binary, configs and DB migration); nothing restarted"
         return 0
     fi
@@ -569,7 +705,12 @@ do_apply() {
         log "verify: API responded at $API_URL"
     elif [ "${SP_API_ENABLED:-0}" = "1" ] && [ -n "${SP_API_PORT:-}" ]; then
         local bind=${SP_API_BIND:-127.0.0.1}
-        [ "$bind" != "0.0.0.0" ] || bind=127.0.0.1
+        case "$bind" in
+            0.0.0.0) bind=127.0.0.1 ;;
+            \[*\]) : ;; # already bracketed
+            ::) bind="[::1]" ;;
+            *:*) bind="[$bind]" ;;
+        esac
         API_URL=http://$bind:$SP_API_PORT/health
         wait_api || rollback_restore "$BK" "API did not respond at $API_URL"
         log "verify: API responded at $API_URL"
@@ -585,6 +726,9 @@ do_apply() {
     else
         log "verify: coinbase tag probe skipped"
     fi
+    rm -f "$PENDING"
+    APPLY_DONE=1
+    trap - INT TERM HUP
     log "apply: OK"
     log "rollback: sudo bash $0 rollback $BK"
 }

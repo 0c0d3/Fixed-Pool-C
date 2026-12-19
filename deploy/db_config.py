@@ -115,7 +115,8 @@ def main():
     values["SP_API_BIND"] = (yaml_scalar(lines[api_bind[0]], "api_bind_address") or ""
                              if api_bind is not None else "")
 
-    with open(args.env_out, "w", encoding="utf-8") as fh:
+    fd = os.open(args.env_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         for key, value in values.items():
             if value == "":
                 continue

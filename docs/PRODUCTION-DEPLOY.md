@@ -61,18 +61,23 @@ sudo bash deploy/production.sh rollback /var/backups/spiral-pool-c-production/20
 8. **Verify**: both units active, pool startup in the journal, ZMQ
    subscription line, API `/health` retried for a bounded window (default
    3 min, `--api-timeout`; 503 during warmup is retried with progress
-   messages), and the stratum coinbase tag probe.
+   messages), and the stratum coinbase tag probe. A 503 whose `reasons` only
+   mention *other* pools does not fail this deployment; `db_down` or a reason
+   for this pool does. IPv6 `api_bind_address` values are bracketed in the
+   URL.
 
-If everything is already current (same binary, configs and DB columns), the
-script reports `already up to date` and restarts nothing. `--force-restart`
-overrides that.
+If everything is already current (same binary, configs and DB columns) and no
+earlier run left a pending restart, the script reports `already up to date`
+and restarts nothing. `--force-restart` overrides that. Runs are serialised
+with `flock` on `$BACKUP_ROOT/.lock`; a second apply/rollback is refused.
 
 ## Failure behaviour
 
-Any failure after the backup (DB error, helper rejection, restart failure,
-inactive unit, missing subscription, API down, tag probe) restores the
-binary and both configs, restarts the affected units with the previous
-config and prints exactly what was rolled back, for example:
+SIGINT/SIGTERM/SIGHUP after the backup run the same rollback as a failed
+command. Any failure (DB error, helper rejection, restart failure, inactive
+unit, missing subscription, API down, tag probe) restores the binary and both
+configs, restarts the affected units with the previous config and prints
+exactly what was rolled back, for example:
 
 ```
 apply: FAILED: verification failed
@@ -89,8 +94,11 @@ The additive DB migration is intentionally **not** rolled back: dropping the
 `spc_*` columns would destroy forensic data and they are nullable/harmless to
 the Go pool and dashboard.
 
-A SIGKILL between the config rename and the restart cannot be trapped; the
-backup path printed by the script and the `rollback` command are the recovery.
+A SIGKILL (or a power loss) between the config rename and the restart cannot
+be trapped. A pending-restart marker is written before the edits; the next
+`apply` sees it, refuses the "up to date" shortcut and restarts the pool. The
+backup path printed by the script and the `rollback` command are the other
+recovery. A `--no-restart` run intentionally keeps the marker.
 
 ## Options
 
@@ -132,12 +140,17 @@ path, without root:
 - happy path (binary installed, migration applied once, fee + ZMQ edited,
   units restarted, backup 0700/0600);
 - second apply is a no-op;
-- manual rollback restores configs and binary;
+- manual rollback restores configs and binary (including when no binary
+  existed before);
 - node warmup (RPC "loading" for several checks) is waited out and the pool is
-  only restarted afterwards; API 503s are retried;
+  only restarted afterwards; API 503s are retried, a 503 caused by a sibling
+  pool is accepted, and an IPv6 bind address builds a bracketed URL;
+- SIGTERM during warmup rolls back; after SIGKILL the pending marker makes the
+  next apply restart the pool instead of claiming "up to date";
+- concurrent applies are refused by the lock;
 - a failure at each stage triggers the full rollback: DB, fee helper, ZMQ
-  helper, node restart, pool restart, unit not active, ZMQ verification, node
-  RPC timeout, API;
+  helper, binary install, node restart, pool restart, unit not active, ZMQ
+  verification, node RPC timeout, API;
 - sentinel passwords never appear in any output.
 
 The real node/pool restarts and the production database can only be exercised
