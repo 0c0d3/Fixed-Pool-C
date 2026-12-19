@@ -180,6 +180,7 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
 	python3 tests/failover_test.py ./$(BUILD)/spiral-pool
 	sh tests/deploy_zmq_test.sh ./$(BUILD)/spiral-pool
 	sh tests/deploy_fee_test.sh ./$(BUILD)/spiral-pool
+	sh tests/production_test.sh ./$(BUILD)/spiral-pool
 
 test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-asan $(SANBUILD)/dbq_test $(BUILD)/sv2_client $(BUILD)/fee_test-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \

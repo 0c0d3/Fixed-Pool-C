@@ -1,0 +1,131 @@
+# One-command production deployment
+
+`deploy/production.sh` drives the whole deployment with a single command and a
+single rollback. It reuses (does not reimplement) the helpers that already have
+their own tests:
+
+| Step | Helper / artifact |
+|---|---|
+| binary install | `build/spiral-pool` -> `/usr/local/bin/spiral-pool-c` (atomic rename) |
+| DB migration | `deploy/sql/block-forensics.sql` (additive `spc_*` columns) |
+| fee + coinbase tag | `deploy/set-pool-fee.sh` (with `--no-restart`) |
+| ZMQ node/pool config | `deploy/enable-zmq.sh` (with `--no-restart`) |
+| verification | unit state, API `/health`, ZMQ subscription line, stratum tag probe |
+
+## The command
+
+From the repository, as root on the production host:
+
+```sh
+sudo bash deploy/production.sh apply
+```
+
+Rollback (the newest backup):
+
+```sh
+sudo bash deploy/production.sh rollback
+```
+
+or a specific deployment:
+
+```sh
+sudo bash deploy/production.sh rollback /var/backups/spiral-pool-c-production/20261219-120000
+```
+
+## What `apply` does
+
+1. **Preflight** (nothing is written): root, readable pool/node configs, the
+   built binary, the helpers and the migration, `spiral-pool-c --check-config`
+   on the *current* pool config, and the two systemd units loaded.
+2. **Backup** into `/var/backups/spiral-pool-c-production/<stamp>/`
+   (directory 0700, files 0600): the installed binary (if any), the pool YAML,
+   the node config and a `meta.env` with the paths and unit names. Allocation is
+   atomic (`mkdir` loop), so concurrent runs never share a directory.
+3. **Install the binary** atomically (temp file in the target directory,
+   mode 0755, root-owned, rename). Identical content is a no-op.
+4. **DB migration exactly once**: the database connection settings are read
+   from the pool YAML by `deploy/db_config.py` into a 0600 env file (never
+   printed); if `blocks_<pool>.spc_found_at` already exists the migration is
+   skipped, otherwise the idempotent SQL is applied with `psql`.
+5. **Fee + coinbase tag** through `set-pool-fee.sh --no-restart --no-probe`
+   (it renders, validates with the newly installed binary and renames
+   atomically).
+6. **ZMQ** through `enable-zmq.sh --no-restart` (node `zmqpubhashblock` + pool
+   per-node `zmq` block, validated).
+7. **Restart** the node only when its config changed, then the pool.
+8. **Verify**: both units active, pool startup in the journal, ZMQ
+   subscription line, API `/health` (when enabled), and the stratum coinbase
+   tag probe.
+
+If everything is already current (same binary, configs and DB columns), the
+script reports `already up to date` and restarts nothing. `--force-restart`
+overrides that.
+
+## Failure behaviour
+
+Any failure after the backup (DB error, helper rejection, restart failure,
+inactive unit, missing subscription, API down, tag probe) restores the
+binary and both configs, restarts the affected units with the previous
+config and prints exactly what was rolled back, for example:
+
+```
+apply: FAILED: verification failed
+apply: rolling back to the backup in /var/backups/spiral-pool-c-production/...
+  restored /etc/spiral-pool-c/dgb.yaml
+  restored /mnt/bchn-data/dgb-node/digibyte.conf
+  restored binary /usr/local/bin/spiral-pool-c
+  kept the additive DB columns (no data was removed; they are harmless)
+  restarted digibyted-dgb.service with the previous config
+  restarted spiral-pool-c@dgb.service with the previous config
+```
+
+The additive DB migration is intentionally **not** rolled back: dropping the
+`spc_*` columns would destroy forensic data and they are nullable/harmless to
+the Go pool and dashboard.
+
+A SIGKILL between the config rename and the restart cannot be trapped; the
+backup path printed by the script and the `rollback` command are the recovery.
+
+## Options
+
+```
+--coin NAME          default dgb
+--pool-config PATH   default /etc/spiral-pool-c/<coin>.yaml
+--node-conf PATH     default /mnt/bchn-data/dgb-node/digibyte.conf (DGB)
+--pool-service NAME  default spiral-pool-c@<coin>.service
+--node-service NAME  default digibyted-<coin>.service
+--install-path PATH  default /usr/local/bin/spiral-pool-c
+--binary PATH        default <repo>/build/spiral-pool
+--backup-dir PATH    default /var/backups/spiral-pool-c-production
+--endpoint URL       ZMQ endpoint, default tcp://127.0.0.1:28332
+--fee-percent N      default 1
+--fee-address ADDR   default D8L5M5ig4zq6BEYfMgLJvwZuaBxaCD3HNr for DGB
+--coinbase-text T    default "0c0d3 pool"
+--node-id ID         limit the ZMQ edit to one node
+--api-url URL        override the API check URL
+--wait SECS          service/verification wait, default 90
+--dry-run            print the plan; write and restart nothing
+--no-restart         install/edit/migrate only (tests)
+--no-probe           skip the stratum coinbase-tag probe
+--force-restart      restart even when everything is already current
+```
+
+`--dry-run` works without root (as long as the configs are readable) and
+changes nothing.
+
+## Tests
+
+`tests/production_test.sh` (part of `make test`) runs the whole script against
+fake `systemctl`/`journalctl`/`psql`/`curl`, temp configs and a temp install
+path, without root:
+
+- happy path (binary installed, migration applied once, fee + ZMQ edited,
+  units restarted, backup 0700/0600);
+- second apply is a no-op;
+- manual rollback restores configs and binary;
+- a failure at each stage triggers the full rollback: DB, fee helper, ZMQ
+  helper, node restart, pool restart, unit not active, ZMQ verification, API;
+- sentinel passwords never appear in any output.
+
+The real node/pool restarts and the production database can only be exercised
+on the production host with the command above.
