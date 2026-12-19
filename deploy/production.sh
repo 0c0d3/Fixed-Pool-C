@@ -152,6 +152,7 @@ HELPER_FEE=$SCRIPT_DIR/set-pool-fee.sh
 HELPER_ZMQ=$SCRIPT_DIR/enable-zmq.sh
 HELPER_DB=$SCRIPT_DIR/db_config.py
 HELPER_PROBE=$SCRIPT_DIR/pool_fee_config.py
+HELPER_HEALTH=$SCRIPT_DIR/health_check.py
 MIGRATION=$SCRIPT_DIR/sql/block-forensics.sql
 
 # A rollback of a specific backup uses that backup's root for the lock and the
@@ -249,24 +250,10 @@ wait_node_rpc() {
 }
 
 # True when /health is 503 only because of sibling pools (or has no pool
-# reason at all). db_down and reasons for our own pool id still fail.
+# reason at all). db_down and reasons for our own pool id still fail; an
+# unknown/empty pool id fails closed.
 health_body_ok() {
-    python3 - "$1" "${SP_POOL_ID:-}" <<'PY'
-import json, sys
-try:
-    doc = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(1)
-pool = sys.argv[2]
-reasons = doc.get("reasons") or []
-if not reasons:
-    sys.exit(1)
-mine = [r for r in reasons if r == "db_down" or (pool and r.endswith(":" + pool))]
-if mine:
-    sys.exit(1)
-print("verify: API is degraded for other pools only: " + ", ".join(reasons))
-sys.exit(0)
-PY
+    python3 "$HELPER_HEALTH" "$1" "${SP_POOL_ID:-}"
 }
 
 # /health returns 503 while the pool cannot reach the node. Retry within a
@@ -474,8 +461,14 @@ do_rollback() {
             systemctl restart "$POOL_SERVICE"
             wait_unit_active "$POOL_SERVICE" || die "$POOL_SERVICE did not come back"
             log "  restarted $POOL_SERVICE"
+            rm -f "$PENDING"
+        elif systemctl is-active --quiet "$POOL_SERVICE"; then
+            # Nothing to restore and the pool is running: no restart is owed.
+            rm -f "$PENDING"
+        else
+            log "  WARNING: $POOL_SERVICE is not active and no restart was needed;"
+            log "           keeping the pending-restart marker (run apply to restart it)"
         fi
-        rm -f "$PENDING"
     else
         log "  --no-restart: services untouched (pending restart marker kept)"
     fi
@@ -491,7 +484,8 @@ do_apply() {
     [ -r "$POOL_CONFIG" ] || die "pool config $POOL_CONFIG is not readable"
     [ -r "$NODE_CONF" ] || die "node config $NODE_CONF is not readable"
     [ -x "$BINARY" ] || die "build binary $BINARY missing (run make)"
-    [ -r "$HELPER_FEE" ] && [ -r "$HELPER_ZMQ" ] && [ -r "$HELPER_DB" ] ||
+    [ -r "$HELPER_FEE" ] && [ -r "$HELPER_ZMQ" ] && [ -r "$HELPER_DB" ] &&
+        [ -r "$HELPER_HEALTH" ] ||
         die "deploy helpers missing in $SCRIPT_DIR"
     [ -r "$MIGRATION" ] || die "migration $MIGRATION missing"
     POOL_CONFIG=$(resolve_path "$POOL_CONFIG")

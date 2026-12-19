@@ -486,6 +486,44 @@ run_rollback "$BK"
     fail "newly installed binary was not removed by rollback"
 pass "rollback removes a binary that did not exist before"
 
+# --- rollback keeps the pending marker while the pool is down (Q1) -------
+new_case q1
+export FAIL_POOL_RESTART=1
+if run_apply; then fail "pool restart failure did not fail"; fi
+unset FAIL_POOL_RESTART
+[ -e "$CASE/backups/.pending" ] ||
+    fail "q1: no pending marker after the failed apply"
+BK=$(latest_backup)
+export FAIL_ACTIVE_MATCH="$POOL_SERVICE"
+run_rollback "$BK"
+unset FAIL_ACTIVE_MATCH
+[ -e "$CASE/backups/.pending" ] ||
+    fail "q1: rollback cleared the marker while the pool was down"
+grep -q "keeping the pending-restart marker" "$CASE/out.log" ||
+    fail "q1: no warning about keeping the marker"
+pass "rollback keeps the pending marker when the pool is down"
+
+# --- health parser fails closed for an unknown pool id (Q4) --------------
+printf '{"status":"degraded","reasons":["rpc_down:dgb_test"]}' > "$TMP/health.json"
+if python3 "$ROOT/deploy/health_check.py" "$TMP/health.json" "" >/dev/null; then
+    fail "q4: empty pool id was accepted"
+fi
+if python3 "$ROOT/deploy/health_check.py" "$TMP/health.json" "dgb_test" >/dev/null; then
+    fail "q4: this pool's reason was accepted"
+fi
+if ! python3 "$ROOT/deploy/health_check.py" "$TMP/health.json" "other_pool" >/dev/null; then
+    fail "q4: sibling-only reason was rejected"
+fi
+printf '{"status":"degraded","reasons":["db_down"]}' > "$TMP/health.json"
+if python3 "$ROOT/deploy/health_check.py" "$TMP/health.json" "other_pool" >/dev/null; then
+    fail "q4: db_down was accepted"
+fi
+printf '{"status":"ok"}' > "$TMP/health.json"
+if python3 "$ROOT/deploy/health_check.py" "$TMP/health.json" "other_pool" >/dev/null; then
+    fail "q4: a body without reasons was accepted"
+fi
+pass "health parser fails closed for empty/unknown pool ids"
+
 if [ "$FAILS" -ne 0 ]; then
     echo "production tests: $FAILS failure(s)"
     exit 1
