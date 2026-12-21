@@ -81,6 +81,7 @@ struct sv2_session {
     uint8_t *outbuf;
     time_t rate_window;
     unsigned rate_count;
+    time_t connected_at;
 };
 
 static int retarget_channel(struct sv2_session *s, struct sv2_channel *ch,
@@ -113,6 +114,51 @@ static void set_socket_timeouts(int fd, int recv_s, int send_s)
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     tv.tv_sec = send_s;
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+/* Wait for socket input or a session wakeup (eventfd written by the job
+ * broadcaster). The wakeup counter is drained here and is sticky, so a write
+ * between the drain and the next poll still makes that poll return
+ * immediately (no lost wakeup).
+ *
+ * Returns 1 for socket input, 2 for a wakeup, 0 on timeout, -1 on error.
+ * wake_fd < 0 falls back to socket-only polling. */
+int sp_sv2_wait_input(int fd, int wake_fd, int timeout_ms)
+{
+    struct pollfd pfd[2];
+    nfds_t nfds = 1;
+    int pr;
+
+    if (fd < 0) {
+        return -1;
+    }
+    pfd[0].fd = fd;
+    pfd[0].events = POLLIN;
+    pfd[0].revents = 0;
+    if (wake_fd >= 0) {
+        pfd[1].fd = wake_fd;
+        pfd[1].events = POLLIN;
+        pfd[1].revents = 0;
+        nfds = 2;
+    }
+    pr = poll(pfd, nfds, timeout_ms);
+    if (pr < 0) {
+        return errno == EINTR ? 0 : -1;
+    }
+    if (pr == 0) {
+        return 0;
+    }
+    if (nfds == 2 && (pfd[1].revents & POLLIN) != 0) {
+        uint64_t v;
+
+        while (read(wake_fd, &v, sizeof(v)) > 0) {
+        }
+        return 2;
+    }
+    if ((pfd[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        return 1;
+    }
+    return 0;
 }
 
 static void target_be_to_u256_le(const struct sp_target *t, uint8_t out[32])
@@ -742,7 +788,7 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
             (void)sv2_send_logged(s, out_len);
         }
     }
-    SP_LOGI(s->pool->log,
+    SP_LOGD(s->pool->log,
             "sv2 share accepted coin=%s worker=%s height=%llu diff=%.9g actual=%.9g",
             s->pool->coin->symbol, ch->worker, (unsigned long long)j.height,
             ch->difficulty, r.actual_difficulty);
@@ -759,48 +805,30 @@ static void handle_submit(struct sv2_session *s, int extended, const uint8_t *pa
                                "sv2", "stratum-v2", hash_hex);
         }
         if (r.is_block) {
-            int submit_rc = SP_SUBMIT_ERROR;
-            const char *status = "pending";
-            if (s->pool->rpc_ok && !s->pool->test_mode) {
-                char err[256];
-                submit_rc = sp_job_submit_block(&s->pool->job, &j, &s->pool->rpc,
-                                                ch->prefix, SP_SV2_EN1_SIZE, en2,
-                                                en2_len, r.ntime, r.nonce, r.version,
-                                                err, sizeof(err));
-                if (submit_rc == SP_SUBMIT_OK) {
-                    SP_LOGI(s->pool->log,
-                            "sv2 block submitted coin=%s height=%llu worker=%s",
-                            s->pool->coin->symbol, (unsigned long long)j.height,
-                            ch->worker);
-                } else if (submit_rc == SP_SUBMIT_DUPLICATE) {
-                    SP_LOGI(s->pool->log,
-                            "sv2 block already known coin=%s height=%llu worker=%s",
-                            s->pool->coin->symbol, (unsigned long long)j.height,
-                            ch->worker);
-                } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
-                    SP_LOGW(s->pool->log,
-                            "sv2 block orphaned coin=%s height=%llu hash=%s worker=%s: %s",
-                            s->pool->coin->symbol, (unsigned long long)j.height,
-                            hash_hex, ch->worker, err);
-                } else {
-                    SP_LOGW(s->pool->log, "sv2 block submit failed coin=%s: %s",
-                            s->pool->coin->symbol, err);
+            struct sp_block_candidate cand;
+            char berr[256];
+
+            if (sp_job_build_block(&s->pool->job, &j, ch->prefix, SP_SV2_EN1_SIZE,
+                                   en2, en2_len, r.ntime, r.nonce, r.version, &cand,
+                                   berr, sizeof(berr)) == 0) {
+                SP_LOGI(s->pool->log,
+                        "sv2 block found coin=%s height=%llu hash=%s worker=%s: queued",
+                        s->pool->coin->symbol, (unsigned long long)cand.height,
+                        cand.hash, ch->miner_address);
+                sp_pool_submit_block(s->pool, &cand, ch->miner_address);
+            } else {
+                SP_LOGE(s->pool->log,
+                        "sv2 block found but not assemblable coin=%s height=%llu worker=%s: %s",
+                        s->pool->coin->symbol, (unsigned long long)j.height,
+                        ch->miner_address, berr);
+                sp_pool_note_block(s->pool, j.height, hash_hex, ch->miner_address,
+                                   j.network_difficulty, 0);
+                if (s->pool->db != NULL) {
+                    sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
+                                       s->pool->coin->symbol, j.height,
+                                       j.network_difficulty, ch->miner_address,
+                                       "failed", 0.0, hash_hex);
                 }
-            }
-            if (submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE) {
-                status = "submitted";
-            } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
-                status = "orphaned";
-            }
-            sp_pool_note_block(s->pool, j.height, hash_hex, ch->miner_address,
-                               j.network_difficulty,
-                               submit_rc == SP_SUBMIT_OK ||
-                                   submit_rc == SP_SUBMIT_DUPLICATE);
-            if (s->pool->db != NULL) {
-                sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
-                                   s->pool->coin->symbol, j.height,
-                                   j.network_difficulty, ch->miner_address, status,
-                                   0.0, hash_hex);
             }
         }
     }
@@ -1028,7 +1056,7 @@ static int handle_message(struct sv2_session *s, uint8_t msg_type,
 /* Session entry point                                                 */
 /* ------------------------------------------------------------------ */
 
-int sp_sv2_session_run(int fd, struct sp_pool *pool)
+int sp_sv2_session_run(int fd, struct sp_pool *pool, int wake_fd)
 {
     struct sv2_session *s;
     char err[256];
@@ -1047,6 +1075,7 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
     s->fd = fd;
     s->pool = pool;
     s->rate_window = time(NULL);
+    s->connected_at = s->rate_window;
     ensure_sv2_process();
 
     set_socket_timeouts(fd, 10, 10);
@@ -1069,8 +1098,7 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
     last_activity = time(NULL);
     setup_started = last_activity;
     while (!__atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int pr;
+        int wake;
         time_t now = time(NULL);
 
         /* Deadlines mirroring the Go V2 server (PreSetupTimeout 10s,
@@ -1088,12 +1116,13 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
             SP_LOGW(pool->log, "sv2 idle timeout coin=%s", pool->coin->symbol);
             break;
         }
-        pr = poll(&pfd, 1, 1000);
-
-        if (pr < 0 && errno != EINTR) {
+        /* The 1 s timeout is only a safety net: a new job (or any
+         * cross-thread event) writes wake_fd and returns immediately. */
+        wake = sp_sv2_wait_input(fd, wake_fd, 1000);
+        if (wake < 0) {
             break;
         }
-        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        if (wake == 1) {
             size_t frame_len = 0;
             uint16_t ext;
             uint8_t msg_type;
@@ -1128,11 +1157,25 @@ int sp_sv2_session_run(int fd, struct sp_pool *pool)
             }
             {
                 time_t now = time(NULL);
+                int limit = pool->coin->rate_limit > 0 ? pool->coin->rate_limit : 100;
+
+                /* Binary framing has its own floor: 50 msg/s is the least a
+                   real SV2 session needs for handshake + job + shares. */
+                if (limit < 50) {
+                    limit = 50;
+                }
                 if (now != s->rate_window) {
                     s->rate_window = now;
                     s->rate_count = 0;
                 }
-                if (++s->rate_count > 200) {
+                if (++s->rate_count > (unsigned)limit) {
+                    /* Same ramp-up grace as V1: drop excess messages during
+                     * the first two minutes instead of killing the session;
+                     * the channel vardiff converges meanwhile. */
+                    if (s->channel_count > 0 &&
+                        now - s->connected_at <= 120) {
+                        continue;
+                    }
                     break;
                 }
             }

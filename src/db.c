@@ -53,6 +53,8 @@ struct sp_db {
     struct sp_logger *log;
     int coin_column; /* -1 unknown, 0 no, 1 yes */
     int block_coin_column;
+    int block_forensics; /* -1 unknown, 0 columns missing, 1 present */
+    long long block_forensics_probe; /* last time a 0 was observed (re-probe after 5 min) */
 
     /* Async write path. queue == NULL means every write is synchronous. */
     struct sp_dbq *queue;
@@ -415,7 +417,8 @@ static int upsert_miner_sync(struct sp_db *db, const char *pool_id,
 }
 
 static int record_poolstats_sync(struct sp_db *db, const char *pool_id,
-                                 int connected_miners, double pool_hashrate,
+                                 int connected_miners, int connected_peers,
+                                 double pool_hashrate,
                                  double shares_per_second,
                                  double network_difficulty, uint64_t block_height)
 {
@@ -446,14 +449,18 @@ static int record_poolstats_sync(struct sp_db *db, const char *pool_id,
     vals[3] = c;
     vals[4] = d;
     vals[5] = h;
-    vals[6] = "0";
-    res = PQexecParams(conn,
-                       "INSERT INTO poolstats (poolid, connectedminers, "
-                       "poolhashrate, sharespersecond, networkdifficulty, "
-                       "blockheight, connectedpeers) VALUES "
-                       "($1,$2::int,$3::double precision,$4::double precision,"
-                       "$5::double precision,$6::bigint,$7::int)",
-                       7, NULL, vals, NULL, NULL, 0);
+    {
+        char peers[32];
+        snprintf(peers, sizeof(peers), "%d", connected_peers);
+        vals[6] = peers;
+        res = PQexecParams(conn,
+                           "INSERT INTO poolstats (poolid, connectedminers, "
+                           "poolhashrate, sharespersecond, networkdifficulty, "
+                           "blockheight, connectedpeers) VALUES "
+                           "($1,$2::int,$3::double precision,$4::double precision,"
+                           "$5::double precision,$6::bigint,$7::int)",
+                           7, NULL, vals, NULL, NULL, 0);
+    }
     {
         int rc = result_ok(db, res, "record_poolstats");
         db_release(db, conn);
@@ -723,14 +730,18 @@ static int exec_single(struct sp_db *db, PGconn *conn,
     vals[3] = c;
     vals[4] = d;
     vals[5] = h;
-    vals[6] = "0";
-    res = PQexecParams(conn,
-                       "INSERT INTO poolstats (poolid, connectedminers, "
-                       "poolhashrate, sharespersecond, networkdifficulty, "
-                       "blockheight, connectedpeers) VALUES "
-                       "($1,$2::int,$3::double precision,$4::double precision,"
-                       "$5::double precision,$6::bigint,$7::int)",
-                       7, NULL, vals, NULL, NULL, 0);
+    {
+        char peers[32];
+        snprintf(peers, sizeof(peers), "%d", op->connected_peers);
+        vals[6] = peers;
+        res = PQexecParams(conn,
+                           "INSERT INTO poolstats (poolid, connectedminers, "
+                           "poolhashrate, sharespersecond, networkdifficulty, "
+                           "blockheight, connectedpeers) VALUES "
+                           "($1,$2::int,$3::double precision,$4::double precision,"
+                           "$5::double precision,$6::bigint,$7::int)",
+                           7, NULL, vals, NULL, NULL, 0);
+    }
     return result_ok(db, res, "record_poolstats");
 }
 
@@ -973,6 +984,7 @@ int sp_db_open(struct sp_db **out, const struct sp_db_config *cfg,
     db->log = log;
     db->coin_column = -1;
     db->block_coin_column = -1;
+    db->block_forensics = -1;
     db->stmt_timeout_ms =
         cfg->statement_timeout_ms > 0 ? cfg->statement_timeout_ms : 5000;
     if (pthread_mutex_init(&db->lock, NULL) != 0) {
@@ -1236,9 +1248,9 @@ int sp_db_upsert_miner(struct sp_db *db, const char *pool_id, const char *addres
 }
 
 int sp_db_record_poolstats(struct sp_db *db, const char *pool_id,
-                           int connected_miners, double pool_hashrate,
-                           double shares_per_second, double network_difficulty,
-                           uint64_t block_height)
+                           int connected_miners, int connected_peers,
+                           double pool_hashrate, double shares_per_second,
+                           double network_difficulty, uint64_t block_height)
 {
     if (db == NULL || !valid_identifier(pool_id)) {
         return -1;
@@ -1250,27 +1262,29 @@ int sp_db_record_poolstats(struct sp_db *db, const char *pool_id,
         op.kind = SP_DBQ_POOLSTATS;
         copy_str(op.pool_id, sizeof(op.pool_id), pool_id);
         op.connected_miners = connected_miners;
+        op.connected_peers = connected_peers;
         op.pool_hashrate = pool_hashrate;
         op.shares_per_second = shares_per_second;
         op.network_difficulty = network_difficulty;
         op.block_height = block_height;
         return db_enqueue(db, &op);
     }
-    return record_poolstats_sync(db, pool_id, connected_miners, pool_hashrate,
-                                 shares_per_second, network_difficulty,
-                                 block_height);
+    return record_poolstats_sync(db, pool_id, connected_miners, connected_peers,
+                                 pool_hashrate, shares_per_second,
+                                 network_difficulty, block_height);
 }
 
 int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
                         struct sp_db_block *out, size_t cap, uint64_t *total_out)
 {
     PGconn *conn;
-    PGresult *res;
+    PGresult *res = NULL;
     char table[80];
-    char sql[512];
+    char sql[768];
     char lim[16];
     const char *vals[1];
     int rows;
+    int with_fx;
 
     if (total_out != NULL) {
         *total_out = 0;
@@ -1286,14 +1300,62 @@ int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
     if (conn == NULL) {
         return -1;
     }
-    snprintf(sql, sizeof(sql),
-             "SELECT blockheight, COALESCE(hash,''), COALESCE(miner,''), "
-             "COALESCE(status,''), COALESCE(reward,0)::double precision, "
-             "COALESCE(EXTRACT(EPOCH FROM created)::bigint,0), COUNT(*) OVER () "
-             "FROM %s ORDER BY id DESC LIMIT $1", table);
     snprintf(lim, sizeof(lim), "%d", limit);
     vals[0] = lim;
-    res = PQexecParams(conn, sql, 1, NULL, vals, NULL, NULL, 0);
+    with_fx = __atomic_load_n(&db->block_forensics, __ATOMIC_RELAXED) != 0;
+    if (!with_fx) {
+        long long last = __atomic_load_n(&db->block_forensics_probe,
+                                         __ATOMIC_RELAXED);
+        long long now = (long long)time(NULL);
+
+        /* Re-probe every 5 minutes: the migration may be applied while the
+         * pool runs (the flag is shared by all pools' tables). */
+        if (last == 0 || now - last >= 300) {
+            with_fx = 1;
+        }
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        /* `created` is TIMESTAMP (no zone) filled by NOW(), which PostgreSQL
+         * converts to the session's TimeZone: it is wall-clock time, not UTC.
+         * EXTRACT(EPOCH FROM created) therefore returns an epoch shifted by
+         * the session offset (the 3 h artifact on the dashboard). Interpret
+         * it in the session zone instead. New rows also carry spc_found_at
+         * (TIMESTAMPTZ), which is unambiguous and wins when present. */
+        if (with_fx) {
+            snprintf(sql, sizeof(sql),
+                     "SELECT blockheight, COALESCE(hash,''), COALESCE(miner,''), "
+                     "COALESCE(status,''), COALESCE(reward,0)::double precision, "
+                     "COALESCE(EXTRACT(EPOCH FROM spc_found_at)::bigint, "
+                     "EXTRACT(EPOCH FROM (created AT TIME ZONE "
+                     "current_setting('TimeZone')))::bigint, 0), COUNT(*) OVER () "
+                     "FROM %s ORDER BY id DESC LIMIT $1", table);
+        } else {
+            snprintf(sql, sizeof(sql),
+                     "SELECT blockheight, COALESCE(hash,''), COALESCE(miner,''), "
+                     "COALESCE(status,''), COALESCE(reward,0)::double precision, "
+                     "COALESCE(EXTRACT(EPOCH FROM (created AT TIME ZONE "
+                     "current_setting('TimeZone')))::bigint, 0), COUNT(*) OVER () "
+                     "FROM %s ORDER BY id DESC LIMIT $1", table);
+        }
+        res = PQexecParams(conn, sql, 1, NULL, vals, NULL, NULL, 0);
+        if (res != NULL && PQresultStatus(res) == PGRES_TUPLES_OK) {
+            if (with_fx) {
+                __atomic_store_n(&db->block_forensics, 1, __ATOMIC_RELAXED);
+            }
+            break;
+        }
+        if (res != NULL && with_fx && undefined_column(res)) {
+            /* Migration not applied yet: fall back to the legacy columns. */
+            PQclear(res);
+            res = NULL;
+            with_fx = 0;
+            __atomic_store_n(&db->block_forensics, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&db->block_forensics_probe, (long long)time(NULL),
+                             __ATOMIC_RELAXED);
+            continue;
+        }
+        break;
+    }
     if (res == NULL || PQresultStatus(res) != PGRES_TUPLES_OK) {
         if (res != NULL) {
             PQclear(res);
@@ -1316,4 +1378,163 @@ int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
     PQclear(res);
     db_release(db, conn);
     return rows;
+}
+
+int sp_db_update_block_status(struct sp_db *db, const char *pool_id,
+                              const char *hash, const char *status)
+{
+    PGconn *conn;
+    PGresult *res;
+    char table[80];
+    char sql[256];
+    const char *vals[3];
+    int rows = -1;
+
+    if (db == NULL || hash == NULL || status == NULL || !valid_identifier(pool_id)) {
+        return -1;
+    }
+    snprintf(table, sizeof(table), "blocks_%s", pool_id);
+    conn = db_acquire(db);
+    if (conn == NULL) {
+        return -1;
+    }
+    snprintf(sql, sizeof(sql),
+             "UPDATE %s SET status=$1 WHERE poolid=$2 AND hash=$3", table);
+    vals[0] = status;
+    vals[1] = pool_id;
+    vals[2] = hash;
+    res = PQexecParams(conn, sql, 3, NULL, vals, NULL, NULL, 0);
+    if (res != NULL && PQresultStatus(res) == PGRES_COMMAND_OK) {
+        rows = atoi(PQcmdTuples(res));
+    } else {
+        result_ok(db, res, "update_block_status");
+        if (res == NULL) {
+            db_release(db, conn);
+            return -1;
+        }
+    }
+    PQclear(res);
+    db_release(db, conn);
+    return rows;
+}
+
+int sp_db_update_block_forensics(struct sp_db *db, const char *pool_id,
+                                 const char *hash,
+                                 const struct sp_db_block_forensics *fx)
+{
+    PGconn *conn;
+    PGresult *res;
+    char table[80];
+    char sql[1024];
+    char ntime[24];
+    char found[24];
+    char started[24];
+    char finished[24];
+    char attempts[16];
+    const char *vals[12];
+    int n = 0;
+
+    if (db == NULL || fx == NULL || hash == NULL || hash[0] == '\0' ||
+        !valid_identifier(pool_id)) {
+        return -1;
+    }
+    if (__atomic_load_n(&db->block_forensics, __ATOMIC_RELAXED) == 0) {
+        long long last = __atomic_load_n(&db->block_forensics_probe,
+                                         __ATOMIC_RELAXED);
+        long long now = (long long)time(NULL);
+
+        /* The migration may be applied while the pool runs: re-probe at most
+         * every 5 minutes instead of caching "missing" for the process
+         * lifetime (the flag is per database, not per pool table). */
+        if (last != 0 && now - last < 300) {
+            return -1;
+        }
+        __atomic_store_n(&db->block_forensics, -1, __ATOMIC_RELAXED);
+    }
+    ntime[0] = found[0] = started[0] = finished[0] = attempts[0] = '\0';
+    if (fx->ntime != 0) {
+        snprintf(ntime, sizeof(ntime), "%lld", fx->ntime);
+    }
+    if (fx->found_at != 0) {
+        snprintf(found, sizeof(found), "%lld", fx->found_at);
+    }
+    if (fx->submit_started != 0) {
+        snprintf(started, sizeof(started), "%lld", fx->submit_started);
+    }
+    if (fx->submit_finished != 0) {
+        snprintf(finished, sizeof(finished), "%lld", fx->submit_finished);
+    }
+    if (fx->submit_attempts > 0) {
+        snprintf(attempts, sizeof(attempts), "%d", fx->submit_attempts);
+    }
+    snprintf(table, sizeof(table), "blocks_%s", pool_id);
+    conn = db_acquire(db);
+    if (conn == NULL) {
+        return -1;
+    }
+    snprintf(sql, sizeof(sql),
+             "UPDATE %s SET "
+             "spc_prevhash = COALESCE($1, spc_prevhash), "
+             "spc_ntime = COALESCE($2::bigint, spc_ntime), "
+             "spc_template_id = COALESCE($3, spc_template_id), "
+             "spc_found_at = COALESCE(to_timestamp($4::bigint), spc_found_at), "
+             "spc_submit_started = COALESCE(to_timestamp($5::bigint), spc_submit_started), "
+             "spc_submit_finished = COALESCE(to_timestamp($6::bigint), spc_submit_finished), "
+             "spc_submit_result = COALESCE($7, spc_submit_result), "
+             "spc_submit_error = COALESCE($8, spc_submit_error), "
+             "spc_submit_attempts = COALESCE($9::int, spc_submit_attempts), "
+             "spc_submitted_node = COALESCE($10, spc_submitted_node) "
+             "WHERE poolid = $11 AND hash = $12",
+             table);
+    vals[n++] = fx->prevhash;
+    vals[n++] = ntime[0] != '\0' ? ntime : NULL;
+    vals[n++] = fx->template_id;
+    vals[n++] = found[0] != '\0' ? found : NULL;
+    vals[n++] = started[0] != '\0' ? started : NULL;
+    vals[n++] = finished[0] != '\0' ? finished : NULL;
+    vals[n++] = fx->submit_result;
+    vals[n++] = fx->submit_error;
+    vals[n++] = attempts[0] != '\0' ? attempts : NULL;
+    vals[n++] = fx->submitted_node;
+    vals[n++] = pool_id;
+    vals[n++] = hash;
+    res = PQexecParams(conn, sql, n, NULL, vals, NULL, NULL, 0);
+    if (res != NULL && PQresultStatus(res) == PGRES_COMMAND_OK) {
+        int rows = atoi(PQcmdTuples(res));
+
+        PQclear(res);
+        db_release(db, conn);
+        __atomic_store_n(&db->block_forensics, 1, __ATOMIC_RELAXED);
+        return rows;
+    }
+    if (res != NULL && undefined_column(res)) {
+        long long now = (long long)time(NULL);
+        long long prev_probe;
+        int prev;
+
+        PQclear(res);
+        db_release(db, conn);
+        prev_probe = __atomic_exchange_n(&db->block_forensics_probe, now,
+                                         __ATOMIC_RELAXED);
+        prev = __atomic_exchange_n(&db->block_forensics, 0, __ATOMIC_RELAXED);
+        if (prev != 0) {
+            if (prev_probe == 0) {
+                SP_LOGW(db->log,
+                        "database: block forensic columns missing on %s; "
+                        "apply deploy/sql/block-forensics.sql to persist them",
+                        table);
+            } else {
+                SP_LOGD(db->log, "database: block forensic columns still missing on %s",
+                        table);
+            }
+        }
+        return -1;
+    }
+    if (res != NULL) {
+        SP_LOGW(db->log, "database: block forensics update failed: %s",
+                PQresultErrorMessage(res));
+        PQclear(res);
+    }
+    db_release(db, conn);
+    return -1;
 }

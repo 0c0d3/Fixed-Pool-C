@@ -34,7 +34,7 @@ SAN_CORE_OBJS := $(filter-out $(SANBUILD)/main.o,$(SAN_OBJS))
 TSAN_OBJS := $(patsubst src/%.c,$(TSANBUILD)/%.o,$(SRCS))
 TSAN_CORE_OBJS := $(filter-out $(TSANBUILD)/main.o,$(TSAN_OBJS))
 
-.PHONY: all test test-asan tsan fuzz bench diff diff-asan clean
+.PHONY: all test test-asan tsan fuzz bench bench-extra diff diff-asan clean timing-check
 
 all: $(BUILD)/spiral-pool
 
@@ -132,6 +132,10 @@ $(BUILD)/sv2_client: tests/sv2_client.c $(BUILD)/crypto.o $(BUILD)/sv2_encoding.
 $(BUILD)/sv2_pubkey: tests/sv2_pubkey.c $(BUILD)/crypto.o $(BUILD)/sv2_noise.o
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
+# Minimal hashblock publisher for the TSan stress test (tests/zmq_pub.c).
+$(BUILD)/zmq_pub: tests/zmq_pub.c
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $< -lzmq
+
 # Includes sv2_session.c to reach its static channel helpers, so it must not
 # link sv2_session.o as well.
 $(BUILD)/sv2_channel_test: tests/sv2_channel_test.c $(filter-out $(BUILD)/sv2_session.o,$(CORE_OBJS))
@@ -140,7 +144,14 @@ $(BUILD)/sv2_channel_test: tests/sv2_channel_test.c $(filter-out $(BUILD)/sv2_se
 $(BUILD)/sv2_timeout_test: tests/sv2_timeout_test.c $(CORE_OBJS)
 	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey $(BUILD)/sv2_channel_test $(BUILD)/sv2_timeout_test $(BUILD)/fee_test
+# The SP_TIMING probes are compile-time gated and no normal build defines
+# them; compile the instrumented variants here so they cannot rot.
+timing-check:
+	@mkdir -p $(BUILD)/timing
+	$(CC) $(STD) $(WARN) $(OPT) $(DEFS) -DSP_TIMING $(INC) -c src/timing.c -o $(BUILD)/timing/timing.o
+	$(CC) $(STD) $(WARN) $(OPT) $(DEFS) -DSP_TIMING $(INC) -c src/stratum.c -o $(BUILD)/timing/stratum.o
+
+test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_test $(BUILD)/db_test $(BUILD)/sv2_client $(BUILD)/sv2_pubkey $(BUILD)/sv2_channel_test $(BUILD)/sv2_timeout_test $(BUILD)/fee_test $(BUILD)/zmq_pub timing-check
 	./$(BUILD)/unit_tests
 	./$(BUILD)/fee_test
 	./$(BUILD)/prop_test
@@ -158,10 +169,18 @@ test: $(BUILD)/spiral-pool $(BUILD)/unit_tests $(BUILD)/prop_test $(BUILD)/dbq_t
 	python3 tests/rpc_error_test.py ./$(BUILD)/spiral-pool
 	python3 tests/real_node_local_test.py ./$(BUILD)/spiral-pool
 	python3 tests/sv2_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client
+	python3 tests/sv2_latency_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client ./$(BUILD)/zmq_pub
 	python3 tests/sv2_interop_local_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client ./$(BUILD)/sv2_pubkey
 	python3 tests/dgb_parallel_local_test.py ./$(BUILD)/spiral-pool ./$(BUILD)/sv2_client ./$(BUILD)/sv2_pubkey
 	python3 tests/final_prod_local_test.py
 	sh tests/db_test.sh ./$(BUILD)/db_test
+	python3 tests/unit_file_test.py
+	python3 tests/dashboard_explorer_test.py
+	python3 tests/notify_test.py ./$(BUILD)/spiral-pool
+	python3 tests/failover_test.py ./$(BUILD)/spiral-pool
+	sh tests/deploy_zmq_test.sh ./$(BUILD)/spiral-pool
+	sh tests/deploy_fee_test.sh ./$(BUILD)/spiral-pool
+	sh tests/production_test.sh ./$(BUILD)/spiral-pool
 
 test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-asan $(SANBUILD)/dbq_test $(BUILD)/sv2_client $(BUILD)/fee_test-asan
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
@@ -201,13 +220,13 @@ test-asan: $(BUILD)/spiral-pool-asan $(BUILD)/prop_test-asan $(BUILD)/db_test-as
 
 TSAN_RUN := $(if $(shell command -v setarch 2>/dev/null),setarch $(shell uname -m) -R,)
 
-tsan: $(BUILD)/spiral-pool-tsan $(TSANBUILD)/dbq_test $(TSANBUILD)/db_test $(BUILD)/sv2_client
+tsan: $(BUILD)/spiral-pool-tsan $(TSANBUILD)/dbq_test $(TSANBUILD)/db_test $(BUILD)/sv2_client $(BUILD)/zmq_pub
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
 		./$(TSANBUILD)/dbq_test
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" \
 		DBTEST_WRAP="$(TSAN_RUN)" sh tests/db_test.sh ./$(TSANBUILD)/db_test
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
-		python3 tests/tsan_stress.py ./$(BUILD)/spiral-pool-tsan
+		python3 tests/tsan_stress.py ./$(BUILD)/spiral-pool-tsan ./$(BUILD)/zmq_pub
 	TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" $(TSAN_RUN) \
 		python3 tests/sv2_test.py ./$(BUILD)/spiral-pool-tsan ./$(BUILD)/sv2_client
 
@@ -217,6 +236,14 @@ fuzz: $(BUILD)/spiral-pool-asan
 
 bench: $(BUILD)/bench
 	./$(BUILD)/bench
+
+# Per-primitive latency breakdown (share target math, SHA256d, cached vs
+# uncached validation). See docs/TIMING-AUDIT.md.
+$(BUILD)/bench_extra: tests/bench_extra.c $(CORE_OBJS)
+	$(CC) $(STD) $(WARN) $(OPT) $(HARDEN) $(DEFS) $(INC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+bench-extra: $(BUILD)/bench_extra
+	./$(BUILD)/bench_extra
 
 # 60 s soak at the share rate equivalent to 1 EH/s at difficulty 65536.
 # Override with: make load LOAD_ARGS="--conns 144 --rate 7100 --duration 120"
@@ -228,4 +255,5 @@ load: $(BUILD)/spiral-pool $(BUILD)/loadgen
 clean:
 	rm -rf $(BUILD)
 
--include $(OBJS:.o=.d) $(SAN_OBJS:.o=.d) $(TSAN_OBJS:.o=.d)
+-include $(OBJS:.o=.d) $(SAN_OBJS:.o=.d) $(TSAN_OBJS:.o=.d) \
+	$(BUILD)/diff/job.d $(SANBUILD)/diff/job.d

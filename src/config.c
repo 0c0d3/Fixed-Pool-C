@@ -11,6 +11,9 @@
 #include <openssl/crypto.h>
 #include <yaml.h>
 
+#include "explorer.h"
+#include "job.h"
+
 #define CFG_MAX_FILE (4u * 1024u * 1024u)
 #define CFG_MAX_DEPTH 32
 #define CFG_MAX_NODES 200000
@@ -771,6 +774,10 @@ static int parse_global(const struct yaml_node *root, struct sp_config *cfg,
                     sizeof(cfg->global.stratum_v2_key_dir), c) < 0) {
         return -1;
     }
+    if (get_str_opt(g, "blockSpoolDir", cfg->global.block_spool_dir,
+                    sizeof(cfg->global.block_spool_dir), c) < 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -1023,7 +1030,7 @@ static int parse_coin(const struct yaml_node *cn, struct sp_coin *coin, struct c
     coin->initial_difficulty = 1.0;
     coin->allow_miner_override = 1;
     coin->extranonce2_size = 8;
-    coin->vardiff_enabled = 0;
+    coin->vardiff_enabled = 1;
     coin->vardiff_min = 0.0001;
     coin->vardiff_max = 1e12;
     coin->vardiff_target_time = 10;
@@ -1058,6 +1065,19 @@ static int parse_coin(const struct yaml_node *cn, struct sp_coin *coin, struct c
         return -1;
     }
 
+    {
+        struct yaml_node *web = map_get(cn, "web");
+        if (web != NULL) {
+            if (web->kind != Y_MAP) {
+                set_err(c, "'web' must be a mapping (line %d)", web->line);
+                return -1;
+            }
+            if (get_str_opt(web, "explorer_url", coin->explorer_url,
+                            sizeof(coin->explorer_url), c) < 0) {
+                return -1;
+            }
+        }
+    }
     st = map_get(cn, "stratum");
     if (st != NULL) {
         struct yaml_node *d;
@@ -1404,6 +1424,24 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
                 return -1;
             }
         }
+        /* Dashboard explorer link: a per-coin default when unset, and only
+         * http(s) accepted so a javascript:/data: URL can never reach an
+         * href. */
+        if (coin->explorer_url[0] == '\0') {
+            const char *def = sp_explorer_default_url(coin->symbol);
+
+            if (def != NULL) {
+                snprintf(coin->explorer_url, sizeof(coin->explorer_url), "%s", def);
+            }
+        }
+        if (coin->explorer_url[0] != '\0' &&
+            !sp_explorer_url_valid(coin->explorer_url)) {
+            snprintf(err, errcap,
+                     "coin '%s': web.explorer_url '%s' must be an absolute "
+                     "http:// or https:// URL",
+                     coin->symbol, coin->explorer_url);
+            return -1;
+        }
         if (!coin->enabled) {
             continue;
         }
@@ -1451,6 +1489,20 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
                      coin->symbol, coin->fee_percent);
             return -1;
         }
+        /* --check-config used to accept any string here; the failure only
+         * surfaced when a job was built, after the pool was already live. */
+        if (coin->fee_address[0] != '\0') {
+            uint8_t script[SP_MAX_COINBASE];
+            size_t script_len = 0;
+
+            if (sp_address_to_script(coin->fee_address, coin->symbol, script,
+                                     sizeof(script), &script_len) != 0) {
+                snprintf(err, errcap,
+                         "coin '%s': fee_address '%s' is not a valid %s address",
+                         coin->symbol, coin->fee_address, coin->symbol);
+                return -1;
+            }
+        }
         if (coin->stratum_v2_port != 0 && coin->extranonce2_size != 8) {
             /* sv2_session.c sizes every SV2 extranonce as 4 (prefix) + 8
              * (miner) while the coinbase script length comes from
@@ -1464,6 +1516,10 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
         if (coin->vardiff_enabled && coin->vardiff_min > coin->vardiff_max) {
             snprintf(err, errcap, "coin '%s': varDiff minDiff > maxDiff", coin->symbol);
             return -1;
+        }
+        if (coin->vardiff_enabled && coin->initial_difficulty > coin->vardiff_max) {
+            /* The session starts at initial, so it must not exceed maxDiff. */
+            coin->initial_difficulty = coin->vardiff_max;
         }
         if (!coin->test_template.enabled) {
             if (coin->node_count == 0) {
@@ -1521,9 +1577,39 @@ int sp_config_validate(struct sp_config *cfg, char *err, size_t errcap)
             }
         }
         for (size_t n = 0; n < coin->node_count; n++) {
-            if (coin->nodes[n].host[0] == '\0' || coin->nodes[n].port == 0) {
+            struct sp_node *node = &coin->nodes[n];
+
+            if (node->host[0] == '\0' || node->port == 0) {
                 snprintf(err, errcap, "coin '%s': node[%zu] invalid host/port", coin->symbol, n);
                 return -1;
+            }
+            if (node->zmq_enabled) {
+                /* A node with ZMQ enabled but no endpoint used to be skipped
+                 * silently at startup, leaving the pool on the 30 s poll. */
+                if (node->zmq_endpoint[0] == '\0') {
+                    snprintf(err, errcap,
+                             "coin '%s': node '%s' has zmq.enabled but no zmq.endpoint",
+                             coin->symbol, node->id);
+                    return -1;
+                }
+                {
+                    const char *ep = node->zmq_endpoint;
+                    int scheme_ok = strncmp(ep, "tcp://", 6) == 0 ||
+                                    strncmp(ep, "ipc://", 6) == 0;
+
+                    /* Prefix-only used to accept "tcp://", which then made the
+                     * ZMQ thread retry forever while the pool stayed on the
+                     * slow poll. Require a non-empty remainder without
+                     * whitespace. */
+                    if (!scheme_ok || ep[6] == '\0' ||
+                        strpbrk(ep, " \t\r\n") != NULL) {
+                        snprintf(err, errcap,
+                                 "coin '%s': node '%s' zmq.endpoint '%s' must be "
+                                 "tcp://ADDRESS or ipc://PATH",
+                                 coin->symbol, node->id, ep);
+                        return -1;
+                    }
+                }
             }
         }
     }

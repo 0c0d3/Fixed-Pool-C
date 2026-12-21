@@ -259,6 +259,11 @@ int sp_sv2_decode_header(const uint8_t in[SP_SV2_HEADER_SIZE], uint16_t *extensi
                         uint8_t *msg_type, uint32_t *length);
 int sp_sv2_is_channel_message(uint8_t msg_type);
 
+/* Wait for socket input or a session wakeup (eventfd written by the job
+ * broadcaster). Returns 1 for socket input, 2 for a wakeup (the eventfd is
+ * drained), 0 on timeout, -1 on error. wake_fd < 0 polls the socket only. */
+int sp_sv2_wait_input(int fd, int wake_fd, int timeout_ms);
+
 /* Fuzz the framing/decoders with pseudo-random data (>= iterations).
  * Returns 0. */
 int sp_sv2_fuzz(unsigned iterations, uint64_t seed);

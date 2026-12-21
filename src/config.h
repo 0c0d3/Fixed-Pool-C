@@ -56,6 +56,7 @@ struct sp_coin {
     char pool_id[SP_MAX_ID];
     int enabled;
     char address[SP_MAX_ADDR];
+    char explorer_url[SP_MAX_PATH]; /* dashboard link; default per coin */
     char coinbase_text[128];
     char coinbase_script_hex[513]; /* optional output-script override */
     /* Optional pool fee: fee_percent (0 <= p < 100) of the reward left after
@@ -120,6 +121,7 @@ struct sp_global {
     char api_cors_origin[SP_MAX_HOST];
     char dashboard_dir[SP_MAX_PATH];
     char stratum_v2_key_dir[SP_MAX_PATH];
+    char block_spool_dir[SP_MAX_PATH]; /* pending block persistence; empty = auto */
 };
 
 struct sp_config {

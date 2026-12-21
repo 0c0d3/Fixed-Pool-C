@@ -1,6 +1,8 @@
 #include "api.h"
 
+#include "blocksubmit.h"
 #include "db.h"
+#include "explorer.h"
 #include "rpc.h"
 
 #include <arpa/inet.h>
@@ -84,51 +86,67 @@ static void format_hashrate(double h, char *out, size_t cap)
 
 static double pool_shares_per_second(struct sp_pool *pool, const struct sp_pool_stats *st)
 {
-    time_t now = time(NULL);
-    (void)pool;
-    double elapsed = (double)(now - st->started);
+    double sps = 0;
 
-    if (elapsed < 1.0) {
-        elapsed = 1.0;
-    }
-    return (double)(st->accepted + st->rejected) / elapsed;
+    (void)pool;
+    sp_pool_stats_hashrate(st, NULL, &sps);
+    return sps;
 }
 
 static double pool_hashrate_estimate(struct sp_pool *pool,
                                      const struct sp_pool_stats *st)
 {
-    double sps = pool_shares_per_second(pool, st);
-    double diff = pool->coin->initial_difficulty > 0 ? pool->coin->initial_difficulty : 1.0;
+    double hashrate = 0;
 
-    return sps * diff * 4294967296.0;
+    (void)pool;
+    sp_pool_stats_hashrate(st, &hashrate, NULL);
+    return hashrate;
 }
 
 static json_object *pool_stats_json(struct sp_pool *pool)
 {
     struct sp_pool_stats st;
+    struct sp_node_info ni;
     double hashrate;
     char formatted[64];
     json_object *o;
+    uint64_t blocks_found;
+    double last_block_reward = 0;
 
     sp_pool_stats_get(pool, &st);
+    sp_pool_node_info(pool, &ni);
     hashrate = pool_hashrate_estimate(pool, &st);
     format_hashrate(hashrate, formatted, sizeof(formatted));
+    blocks_found = st.blocks_found;
+    if (pool->db != NULL) {
+        struct sp_db_block row;
+        uint64_t total = 0;
+
+        if (sp_db_recent_blocks(pool->db, pool->coin->pool_id, 1, &row, 1,
+                                &total) >= 0) {
+            if (total > 0) {
+                blocks_found = total;
+                last_block_reward = row.reward;
+            }
+        }
+    }
 
     o = json_object_new_object();
     if (o == NULL) {
         return NULL;
     }
-    json_object_object_add(o, "connectedMiners", json_object_new_int64((int64_t)st.connections));
+    json_object_object_add(o, "connectedMiners", json_object_new_int64((int64_t)st.workers));
     json_object_object_add(o, "poolHashrate", json_object_new_double(hashrate));
     json_object_object_add(o, "poolHashrateFormatted", json_new_string(formatted));
     json_object_object_add(o, "sharesPerSecond",
                            json_object_new_double(pool_shares_per_second(pool, &st)));
     json_object_object_add(o, "networkDifficulty",
                            json_object_new_double(st.network_difficulty));
-    json_object_object_add(o, "networkHashrate", json_object_new_double(0));
+    json_object_object_add(o, "networkHashrate",
+                           json_object_new_double(ni.networkhashps));
     json_object_object_add(o, "blockHeight", json_object_new_int64((int64_t)st.height));
-    json_object_object_add(o, "blocksFound", json_object_new_int64((int64_t)st.blocks_found));
-    json_object_object_add(o, "blockReward", json_object_new_double(0));
+    json_object_object_add(o, "blocksFound", json_object_new_int64((int64_t)blocks_found));
+    json_object_object_add(o, "blockReward", json_object_new_double(last_block_reward));
     json_object_object_add(o, "poolEffort", json_object_new_double(0));
     json_object_object_add(o, "acceptedShares", json_object_new_int64((int64_t)st.accepted));
     json_object_object_add(o, "rejectedShares", json_object_new_int64((int64_t)st.rejected));
@@ -143,7 +161,7 @@ static json_object *pool_stats_json(struct sp_pool *pool)
     json_object_object_add(o, "last_share", json_object_new_int64((int64_t)st.last_share));
     json_object_object_add(o, "best_share", json_object_new_double(st.best_share));
     json_object_object_add(o, "pool_diff", json_object_new_double(st.pool_diff));
-    json_object_object_add(o, "workers", json_object_new_int64((int64_t)st.connections));
+    json_object_object_add(o, "workers", json_object_new_int64((int64_t)st.workers));
     return o;
 }
 
@@ -162,6 +180,12 @@ static json_object *pool_info_json(struct sp_pool *pool)
     json_object_object_add(coin, "type", json_new_string(pool->coin->symbol));
     json_object_object_add(coin, "algorithm", json_new_string(algorithm_for(pool->coin->symbol)));
     json_object_object_add(o, "coin", coin);
+    /* Dashboard explorer link. Re-checked here even though the config
+     * validates it: only an absolute http(s) URL may reach an href. */
+    if (sp_explorer_url_valid(pool->coin->explorer_url)) {
+        json_object_object_add(o, "explorerUrl",
+                               json_new_string(pool->coin->explorer_url));
+    }
     json_object_object_add(ports, "stratum", json_object_new_int((int)pool->coin->stratum_port));
     if (pool->coin->stratum_tls_port != 0) {
         json_object_object_add(ports, "stratumTls",
@@ -224,7 +248,8 @@ static double window_hashrate(double diff_sum, double window_seconds)
 }
 
 static void block_entry(json_object *arr, uint64_t height, const char *hash,
-                        const char *miner, int64_t when, const char *status)
+                        const char *miner, int64_t when, const char *status,
+                        int64_t confirmations, double reward)
 {
     json_object *b = json_object_new_object();
 
@@ -243,10 +268,73 @@ static void block_entry(json_object *arr, uint64_t height, const char *hash,
     json_object_object_add(b, "timestamp", json_object_new_int64(when));
     json_object_object_add(b, "status",
                            json_new_string(status != NULL ? status : "pending"));
-    json_object_object_add(b, "confirmation", json_object_new_int(0));
-    json_object_object_add(b, "confirmations", json_object_new_int(0));
+    json_object_object_add(b, "confirmation", json_object_new_int64(confirmations));
+    json_object_object_add(b, "confirmations", json_object_new_int64(confirmations));
+    json_object_object_add(b, "reward", json_object_new_double(reward));
     json_object_object_add(b, "coinbase", json_new_string(""));
     json_object_array_add(arr, b);
+}
+
+/* Block-row classification cache (QW-12). Before this, every /api/pool or
+ * /api/blocks request did one getblockhash RPC per pending row, which could
+ * pin the 4 API threads for minutes on a slow node. Entries live 60 s and at
+ * most SP_BLOCK_CLASS_RPC_PER_SEC misses reach the node. */
+#define SP_BLOCK_CLASS_TTL 60
+#define SP_BLOCK_CLASS_RPC_PER_SEC 5
+
+static int block_cache_lookup(struct sp_pool *pool, const char *hash, char *out,
+                              size_t cap)
+{
+    int found = 0;
+    time_t now = time(NULL);
+
+    pthread_mutex_lock(&pool->block_cache_lock);
+    for (size_t i = 0; i < sizeof(pool->block_cache) / sizeof(pool->block_cache[0]);
+         i++) {
+        if (pool->block_cache[i].hash[0] != '\0' &&
+            strcmp(pool->block_cache[i].hash, hash) == 0 &&
+            pool->block_cache[i].expires > now) {
+            snprintf(out, cap, "%s", pool->block_cache[i].status);
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pool->block_cache_lock);
+    return found;
+}
+
+static void block_cache_store(struct sp_pool *pool, const char *hash,
+                              const char *status)
+{
+    struct sp_block_class *e;
+
+    pthread_mutex_lock(&pool->block_cache_lock);
+    e = &pool->block_cache[pool->block_cache_next];
+    snprintf(e->hash, sizeof(e->hash), "%s", hash);
+    snprintf(e->status, sizeof(e->status), "%s", status);
+    e->expires = time(NULL) + SP_BLOCK_CLASS_TTL;
+    pool->block_cache_next =
+        (pool->block_cache_next + 1) %
+        (sizeof(pool->block_cache) / sizeof(pool->block_cache[0]));
+    pthread_mutex_unlock(&pool->block_cache_lock);
+}
+
+/* Reserve an RPC slot for a classification. Returns 1 when allowed. */
+static int block_cache_rpc_slot(struct sp_pool *pool)
+{
+    struct timespec ts;
+    long long now_ms;
+    int allowed = 0;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    now_ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    pthread_mutex_lock(&pool->block_cache_lock);
+    if (now_ms - pool->block_cache_last_rpc_ms >= 1000 / SP_BLOCK_CLASS_RPC_PER_SEC) {
+        pool->block_cache_last_rpc_ms = now_ms;
+        allowed = 1;
+    }
+    pthread_mutex_unlock(&pool->block_cache_lock);
+    return allowed;
 }
 
 /* A pending/submitted block may never have reached the chain (orphan or
@@ -259,6 +347,8 @@ static void classified_block_status(struct sp_pool *pool,
 {
     char params[48];
     char err[160];
+    char cached[32];
+    struct sp_rpc_client rpc;
     struct json_object *res;
     const char *node_hash;
 
@@ -272,25 +362,44 @@ static void classified_block_status(struct sp_pool *pool,
     if (strcasecmp(status, "pending") != 0 && strcasecmp(status, "submitted") != 0) {
         return;
     }
+    if (block_cache_lookup(pool, hash, cached, sizeof(cached))) {
+        snprintf(out, out_cap, "%s", cached);
+        return;
+    }
+    if (!block_cache_rpc_slot(pool)) {
+        return; /* keep the recorded status; the next request retries */
+    }
+    sp_pool_rpc_copy(pool, &rpc);
+    if (rpc.host[0] == '\0') {
+        return;
+    }
     snprintf(params, sizeof(params), "[%llu]", (unsigned long long)height);
-    res = sp_rpc_call(&pool->rpc, "getblockhash", params, err, sizeof(err));
+    res = sp_rpc_call(&rpc, "getblockhash", params, err, sizeof(err));
     if (res == NULL) {
         return; /* height unknown to the node yet, or RPC failed */
     }
     node_hash = json_object_get_string(res);
-    snprintf(out, out_cap, "%s",
-             (node_hash != NULL && strcasecmp(node_hash, hash) == 0) ? "confirmed"
-                                                                    : "orphaned");
+    if (node_hash != NULL) {
+        const char *classified =
+            strcasecmp(node_hash, hash) == 0 ? "confirmed" : "orphaned";
+
+        snprintf(out, out_cap, "%s", classified);
+        block_cache_store(pool, hash, classified);
+    }
     json_object_put(res);
 }
 
 static json_object *blocks_array_json(struct sp_pool *pool)
 {
     json_object *arr = json_object_new_array();
+    struct sp_node_info ni;
+    uint64_t tip;
 
     if (arr == NULL) {
         return NULL;
     }
+    sp_pool_node_info(pool, &ni);
+    tip = ni.blocks;
     if (pool->db != NULL) {
         struct sp_db_block rows[200];
         uint64_t total = 0;
@@ -299,11 +408,15 @@ static json_object *blocks_array_json(struct sp_pool *pool)
         if (n > 0) {
             for (int i = 0; i < n; i++) {
                 char status[32];
+                int64_t confirmations = 0;
 
                 classified_block_status(pool, rows[i].status, rows[i].height,
                                         rows[i].hash, status, sizeof(status));
+                if (strcasestr(status, "confirm") != NULL && tip >= rows[i].height) {
+                    confirmations = (int64_t)(tip - rows[i].height + 1);
+                }
                 block_entry(arr, rows[i].height, rows[i].hash, rows[i].miner,
-                            rows[i].created, status);
+                            rows[i].created, status, confirmations, rows[i].reward);
             }
             return arr;
         }
@@ -313,8 +426,8 @@ static json_object *blocks_array_json(struct sp_pool *pool)
         size_t n = sp_pool_blocks_get(pool, rec, SP_BLOCK_HISTORY);
         for (size_t i = 0; i < n; i++) {
             block_entry(arr, rec[i].height, rec[i].hash, rec[i].miner,
-                        (int64_t)rec[i].found, rec[i].submitted ? "submitted"
-                                                              : "pending");
+                        (int64_t)rec[i].found,
+                        rec[i].submitted ? "submitted" : "pending", 0, 0.0);
         }
     }
     return arr;
@@ -430,7 +543,8 @@ static json_object *panel_pool_json(struct sp_pool *pool)
     json_object_object_add(o, "block_height",
                            json_object_new_int64((int64_t)node_blocks));
     json_object_object_add(o, "height", json_object_new_int64((int64_t)node_blocks));
-    json_object_object_add(o, "synced", json_object_new_boolean(1));
+    json_object_object_add(o, "synced",
+                           json_object_new_boolean(pool->rpc_ok || pool->test_mode));
     json_object_object_add(o, "hashrate1m", json_object_new_double(hr1m));
     json_object_object_add(o, "hashrate5m", json_object_new_double(hr5m));
     json_object_object_add(o, "hashrate15m", json_object_new_double(hr15m));
@@ -504,7 +618,9 @@ static json_object *panel_stats_json(struct sp_api *api)
                                json_object_new_int64((int64_t)(ni.blocks > 0
                                                                    ? ni.blocks
                                                                    : st.height)));
-        json_object_object_add(node, "synced", json_object_new_boolean(1));
+        json_object_object_add(node, "synced",
+                               json_object_new_boolean(pool->rpc_ok ||
+                                                       pool->test_mode));
         json_object_object_add(node, "networkhashps",
                                json_object_new_double(ni.networkhashps));
         json_object_object_add(node, "difficulty",
@@ -615,6 +731,235 @@ static int not_found(struct sp_api *api, struct MHD_Connection *conn)
     return send_json(api, conn, MHD_HTTP_NOT_FOUND, o);
 }
 
+/* Readiness (QW-05): /health used to be a constant "ok". It now reports
+ * rpc_down / no_job / job_stale / db_down, while /live stays 200 as long as
+ * the process answers (systemd liveness). No RPC is made here: the state is
+ * what the watchdog already maintains, so /health stays fast with a hung
+ * node (tested by api_slow_node_test.py). */
+static void pool_readiness(struct sp_api *api, json_object *reasons, int *degraded)
+{
+    time_t now = time(NULL);
+
+    for (size_t i = 0; i < api->pool_count; i++) {
+        struct sp_pool *pool = &api->pools[i];
+        struct sp_job j;
+        char reason[192];
+
+        if (pool->test_mode) {
+            if (sp_job_manager_snapshot(&pool->job, &j) != 0) {
+                snprintf(reason, sizeof(reason), "no_job:%s", pool->coin->pool_id);
+                json_object_array_add(reasons, json_new_string(reason));
+                *degraded = 1;
+            }
+            continue;
+        }
+        if (!atomic_load(&pool->rpc_ok)) {
+            snprintf(reason, sizeof(reason), "rpc_down:%s", pool->coin->pool_id);
+            json_object_array_add(reasons, json_new_string(reason));
+            *degraded = 1;
+        }
+        if (sp_job_manager_snapshot(&pool->job, &j) != 0) {
+            snprintf(reason, sizeof(reason), "no_job:%s", pool->coin->pool_id);
+            json_object_array_add(reasons, json_new_string(reason));
+            *degraded = 1;
+        } else if (now - j.created > 120 ||
+                   atomic_load(&pool->job_stale)) {
+            snprintf(reason, sizeof(reason), "job_stale:%s", pool->coin->pool_id);
+            json_object_array_add(reasons, json_new_string(reason));
+            *degraded = 1;
+        }
+    }
+    if (api->cfg->db.enabled) {
+        int db_down = 1;
+
+        for (size_t i = 0; i < api->pool_count; i++) {
+            if (api->pools[i].db != NULL) {
+                db_down = 0;
+                break;
+            }
+        }
+        if (db_down) {
+            json_object_array_add(reasons, json_new_string("db_down"));
+            *degraded = 1;
+        }
+    }
+}
+
+static void label_escape(const char *in, char *out, size_t cap)
+{
+    size_t o = 0;
+
+    if (in == NULL) {
+        in = "";
+    }
+    for (const char *p = in; *p != '\0' && o + 1 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+            out[o++] = (char)c;
+        } else {
+            out[o++] = '_';
+        }
+    }
+    out[o] = '\0';
+}
+
+/* Prometheus text exposition (PR-02). */
+static int handle_metrics(struct sp_api *api, struct MHD_Connection *conn)
+{
+    size_t cap = 65536;
+    char *buf = malloc(cap);
+    size_t off = 0;
+    struct MHD_Response *resp;
+
+    if (buf == NULL) {
+        return MHD_NO;
+    }
+#define APP(...)                                                                   \
+    do {                                                                           \
+        if (off < cap) {                                                           \
+            int n_ = snprintf(buf + off, cap - off, __VA_ARGS__);                   \
+            if (n_ > 0) {                                                          \
+                off += ((size_t)n_ < cap - off) ? (size_t)n_ : (cap - off - 1);    \
+            }                                                                      \
+        }                                                                          \
+    } while (0)
+
+    APP("# HELP sp_shares_total Accepted/rejected shares by result.\n"
+        "# TYPE sp_shares_total counter\n");
+    APP("# HELP sp_blocks_found_total Blocks found by the pool.\n"
+        "# TYPE sp_blocks_found_total counter\n");
+    APP("# HELP sp_sessions Open Stratum sessions.\n"
+        "# TYPE sp_sessions gauge\n");
+    APP("# HELP sp_workers Authorized workers.\n"
+        "# TYPE sp_workers gauge\n");
+    APP("# HELP sp_share_rate Shares per second (rolling window).\n"
+        "# TYPE sp_share_rate gauge\n");
+    APP("# HELP sp_pool_hashrate Pool hashrate in H/s (rolling window).\n"
+        "# TYPE sp_pool_hashrate gauge\n");
+    APP("# HELP sp_job_age_seconds Age of the current job template.\n"
+        "# TYPE sp_job_age_seconds gauge\n");
+    APP("# HELP sp_rpc_up Whether the pool has a usable node RPC.\n"
+        "# TYPE sp_rpc_up gauge\n");
+    APP("# HELP sp_rpc_consecutive_failures Consecutive getblocktemplate failures.\n"
+        "# TYPE sp_rpc_consecutive_failures gauge\n");
+    APP("# HELP sp_best_share_difficulty Best share difficulty seen.\n"
+        "# TYPE sp_best_share_difficulty gauge\n");
+    APP("# HELP sp_db_queue_depth Async DB queue depth.\n"
+        "# TYPE sp_db_queue_depth gauge\n");
+    APP("# HELP sp_db_dropped_total DB operations dropped (queue full).\n"
+        "# TYPE sp_db_dropped_total counter\n");
+    APP("# HELP sp_block_submit_pending Blocks waiting for submission.\n"
+        "# TYPE sp_block_submit_pending gauge\n");
+    APP("# HELP sp_block_submit_retries_total Block submissions retried.\n"
+        "# TYPE sp_block_submit_retries_total counter\n");
+    APP("# HELP sp_node_up Node reachable (no pending failures).\n"
+        "# TYPE sp_node_up gauge\n");
+    APP("# HELP sp_node_active Node currently selected.\n"
+        "# TYPE sp_node_active gauge\n");
+    APP("# HELP sp_node_switches_total Node failover switches.\n"
+        "# TYPE sp_node_switches_total counter\n");
+
+    for (size_t i = 0; i < api->pool_count; i++) {
+        struct sp_pool *pool = &api->pools[i];
+        struct sp_pool_stats st;
+        struct sp_job j;
+        char pid[SP_MAX_ID * 2];
+        double hashrate = 0;
+        double sps = 0;
+        long long age = -1;
+        int switches;
+        int active;
+        size_t nc;
+        int order[SP_MAX_NODES];
+        int fails[SP_MAX_NODES];
+
+        label_escape(pool->coin->pool_id, pid, sizeof(pid));
+        sp_pool_stats_get(pool, &st);
+        sp_pool_stats_hashrate(&st, &hashrate, &sps);
+        if (sp_job_manager_snapshot(&pool->job, &j) == 0) {
+            age = (long long)(time(NULL) - j.created);
+        }
+        APP("sp_shares_total{pool=\"%s\",result=\"accepted\"} %llu\n", pid,
+            (unsigned long long)st.accepted);
+        APP("sp_shares_total{pool=\"%s\",result=\"rejected\"} %llu\n", pid,
+            (unsigned long long)st.rejected);
+        APP("sp_shares_total{pool=\"%s\",result=\"stale\"} %llu\n", pid,
+            (unsigned long long)st.stale);
+        APP("sp_shares_total{pool=\"%s\",result=\"low_diff\"} %llu\n", pid,
+            (unsigned long long)st.low_difficulty);
+        APP("sp_shares_total{pool=\"%s\",result=\"invalid\"} %llu\n", pid,
+            (unsigned long long)st.invalid);
+        APP("sp_shares_total{pool=\"%s\",result=\"duplicate\"} %llu\n", pid,
+            (unsigned long long)st.duplicates);
+        APP("sp_blocks_found_total{pool=\"%s\"} %llu\n", pid,
+            (unsigned long long)st.blocks_found);
+        APP("sp_sessions{pool=\"%s\"} %zu\n", pid, st.connections);
+        APP("sp_workers{pool=\"%s\"} %zu\n", pid, st.workers);
+        APP("sp_share_rate{pool=\"%s\"} %.6f\n", pid, sps);
+        APP("sp_pool_hashrate{pool=\"%s\"} %.6f\n", pid, hashrate);
+        APP("sp_job_age_seconds{pool=\"%s\"} %lld\n", pid, age);
+        APP("sp_rpc_up{pool=\"%s\"} %d\n", pid, atomic_load(&pool->rpc_ok) ? 1 : 0);
+        APP("sp_rpc_consecutive_failures{pool=\"%s\"} %d\n", pid,
+            __atomic_load_n(&pool->gbt_failures, __ATOMIC_RELAXED));
+        APP("sp_best_share_difficulty{pool=\"%s\"} %.9g\n", pid, st.best_difficulty);
+
+        if (pool->db != NULL) {
+            struct sp_db_metrics dm;
+
+            sp_db_metrics_get(pool->db, &dm);
+            APP("sp_db_queue_depth{pool=\"%s\"} %zu\n", pid, dm.queue_depth);
+            APP("sp_db_dropped_total{pool=\"%s\"} %llu\n", pid,
+                (unsigned long long)dm.dropped);
+        }
+        if (pool->block_submit != NULL) {
+            struct sp_blocksubmit_metrics bm;
+
+            sp_blocksubmit_metrics_get(pool->block_submit, &bm);
+            APP("sp_block_submit_pending{pool=\"%s\"} %llu\n", pid,
+                (unsigned long long)bm.pending);
+            APP("sp_block_submit_retries_total{pool=\"%s\"} %llu\n", pid,
+                (unsigned long long)bm.retries);
+        }
+
+        pthread_mutex_lock(&pool->rpc_lock);
+        nc = pool->node_count;
+        active = pool->active_node;
+        switches = pool->node_switches;
+        for (size_t k = 0; k < nc; k++) {
+            order[k] = pool->node_order[k];
+            fails[order[k]] = pool->node_state[order[k]].failures;
+        }
+        pthread_mutex_unlock(&pool->rpc_lock);
+        for (size_t k = 0; k < nc; k++) {
+            char nid[SP_MAX_ID * 2];
+
+            label_escape(pool->coin->nodes[order[k]].id, nid, sizeof(nid));
+            APP("sp_node_up{pool=\"%s\",node=\"%s\"} %d\n", pid, nid,
+                fails[order[k]] == 0 ? 1 : 0);
+            APP("sp_node_active{pool=\"%s\",node=\"%s\"} %d\n", pid, nid,
+                order[k] == active ? 1 : 0);
+        }
+        APP("sp_node_switches_total{pool=\"%s\"} %d\n", pid, switches);
+    }
+#undef APP
+
+    resp = MHD_create_response_from_buffer(off, buf, MHD_RESPMEM_MUST_FREE);
+    if (resp == NULL) {
+        free(buf);
+        return MHD_NO;
+    }
+    MHD_add_response_header(resp, "Content-Type",
+                            "text/plain; version=0.0.4; charset=utf-8");
+    MHD_add_response_header(resp, "X-Content-Type-Options", "nosniff");
+    {
+        int rc = MHD_queue_response(conn, MHD_HTTP_OK, resp);
+        MHD_destroy_response(resp);
+        return rc;
+    }
+}
+
 static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
                         const char *url)
 {
@@ -659,13 +1004,16 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
         }
         if (strcmp(slash, "/network") == 0) {
             struct sp_pool_stats st;
+            struct sp_node_info ni;
             json_object *o = json_object_new_object();
             sp_pool_stats_get(pool, &st);
+            sp_pool_node_info(pool, &ni);
             json_object_object_add(o, "coin", json_new_string(pool->coin->symbol));
             json_object_object_add(o, "difficulty",
                                    json_object_new_double(st.network_difficulty));
             json_object_object_add(o, "height", json_object_new_int64((int64_t)st.height));
-            json_object_object_add(o, "hashrate", json_object_new_double(0));
+            json_object_object_add(o, "hashrate",
+                                   json_object_new_double(ni.networkhashps));
             return send_json(api, conn, MHD_HTTP_OK, o);
         }
         if (strcmp(slash, "/connections") == 0 || strcmp(slash, "/miners") == 0) {
@@ -765,13 +1113,28 @@ static int handle_pools(struct sp_api *api, struct MHD_Connection *conn,
         }
         return send_json(api, conn, MHD_HTTP_OK, o);
     }
-    if (strcmp(url, "/health") == 0) {
+    if (strcmp(url, "/metrics") == 0) {
+        return handle_metrics(api, conn);
+    }
+    if (strcmp(url, "/live") == 0) {
         json_object *o = json_object_new_object();
         json_object_object_add(o, "status", json_new_string("ok"));
+        return send_json(api, conn, MHD_HTTP_OK, o);
+    }
+    if (strcmp(url, "/health") == 0 || strcmp(url, "/ready") == 0) {
+        json_object *o = json_object_new_object();
+        json_object *reasons = json_object_new_array();
+        int degraded = 0;
+
+        pool_readiness(api, reasons, &degraded);
+        json_object_object_add(o, "status",
+                               json_new_string(degraded ? "degraded" : "ok"));
         json_object_object_add(o, "version", json_new_string("V2"));
         json_object_object_add(o, "poolsOnline",
                                json_object_new_int64((int64_t)api->pool_count));
-        return send_json(api, conn, MHD_HTTP_OK, o);
+        json_object_object_add(o, "reasons", reasons);
+        return send_json(api, conn,
+                         degraded ? MHD_HTTP_SERVICE_UNAVAILABLE : MHD_HTTP_OK, o);
     }
     return -1;
 }

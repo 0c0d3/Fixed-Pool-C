@@ -5,16 +5,31 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Ports are 3333-3336/6333-6336/8090+ (all >1024): no privileges needed.
+# Config, TLS certs and SV2 keys are read as root:spiralpool 0640.
+User=spiralpool
+Group=spiralpool
 ExecStart="/home/e/Documentos/Proyecto predeterminado/spiral-pool-c/build/spiral-pool" -config /etc/spiral-pool-c/%i.yaml
 Restart=always
 RestartSec=5
-# The pool runs as root because the per-coin configs are 0600 root and it
-# needs the node RPC, DB and the 3333-3336/6333-6336 ports.
 NoNewPrivileges=yes
-ProtectSystem=full
-ProtectHome=read-only
+ProtectSystem=strict
+ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ReadWritePaths=/var/lib/spiral-pool-c /var/log
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+UMask=0077
+# The pool sends READY/WATCHDOG to $NOTIFY_SOCKET when systemd provides it.
+WatchdogSec=30
 
 [Install]
 WantedBy=multi-user.target

@@ -35,7 +35,7 @@ trap cleanup EXIT INT TERM
 
 "$PGBIN/initdb" -D "$ROOT/data" -U sp_test --auth=trust >"$ROOT/initdb.log" 2>&1
 "$PGBIN/pg_ctl" -D "$ROOT/data" -l "$ROOT/pg.log" \
-    -o "-p $PORT -k $ROOT -c listen_addresses=127.0.0.1" start >/dev/null
+    -o "-p $PORT -k $ROOT -c listen_addresses=127.0.0.1 -c timezone=Etc/GMT+3" start >/dev/null
 
 i=0
 while [ $i -lt 100 ]; do
@@ -87,7 +87,18 @@ CREATE TABLE blocks_xec_test (
     source                      VARCHAR(64),
     hash                        VARCHAR(128),
     coin                        VARCHAR(10) NOT NULL DEFAULT 'XEC',
-    created                     TIMESTAMP NOT NULL DEFAULT NOW()
+    created                     TIMESTAMP NOT NULL DEFAULT NOW(),
+    -- C-owned forensic additions (deploy/sql/block-forensics.sql)
+    spc_prevhash                VARCHAR(64),
+    spc_ntime                   BIGINT,
+    spc_template_id             VARCHAR(64),
+    spc_found_at                TIMESTAMPTZ,
+    spc_submit_started          TIMESTAMPTZ,
+    spc_submit_finished         TIMESTAMPTZ,
+    spc_submit_result           TEXT,
+    spc_submit_error            TEXT,
+    spc_submit_attempts         INTEGER,
+    spc_submitted_node          VARCHAR(64)
 );
 CREATE TABLE blocks_xec_nocoin_test (LIKE blocks_xec_test INCLUDING ALL);
 ALTER TABLE blocks_xec_nocoin_test DROP COLUMN coin;
@@ -112,6 +123,26 @@ CREATE TABLE poolstats (
     connectedpeers       INTEGER,
     created              TIMESTAMP NOT NULL DEFAULT NOW()
 );
+SQL
+
+# The additive migration must be idempotent and must not disturb anything else.
+MIGRATION=$(cd "$(dirname "$0")/.." && pwd)/deploy/sql/block-forensics.sql
+"$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -v ON_ERROR_STOP=1 -q \
+    -f "$MIGRATION"
+"$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -v ON_ERROR_STOP=1 -q \
+    -f "$MIGRATION"
+# Keep blocks_xec_nocoin_test at the plain Go schema to exercise the pool's
+# fallback path when the migration has not been applied.
+"$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -v ON_ERROR_STOP=1 -q <<'SQL'
+DO $$
+DECLARE c text;
+BEGIN
+    FOR c IN SELECT column_name FROM information_schema.columns
+             WHERE table_name = 'blocks_xec_nocoin_test' AND column_name LIKE 'spc\_%'
+    LOOP
+        EXECUTE format('ALTER TABLE blocks_xec_nocoin_test DROP COLUMN %I', c);
+    END LOOP;
+END $$;
 SQL
 
 run_db "$DBTEST" 127.0.0.1 "$PORT" sp_test spiral_test disable 0 2
@@ -140,6 +171,8 @@ MINERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(*) FROM miners")
 STATS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(*) FROM poolstats")
+PEERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
+    "SELECT count(*) FROM poolstats WHERE connectedpeers = 3")
 WORKERS=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
     "SELECT count(DISTINCT worker) FROM shares_xec_test")
 THR=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
@@ -155,10 +188,11 @@ NOCOIN=$("$PSQL" -h 127.0.0.1 -p "$PORT" -U sp_test -d spiral_test -Atc \
 # so a mismatch here means the shutdown flush is broken. The async run also
 # splits shares between two pools to exercise per-pool batch grouping.
 if [ "$SHARES" != "1529" ] || [ "$SHARES2" != "530" ] || [ "$BLOCKS" != "5" ] || \
-   [ "$MINERS" != "1" ] || [ "$STATS" != "5" ] || [ "$WORKERS" != "2" ] || \
+   [ "$MINERS" != "1" ] || [ "$STATS" != "5" ] || [ "$PEERS" != "$STATS" ] || \
+   [ "$WORKERS" != "2" ] || \
    [ "$THR" != "2000" ] || [ "$THR2" != "2000" ] || [ "$BAD" != "5" ] || \
    [ "$NOCOIN" != "10" ]; then
-    echo "FAIL db test: rows shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS stats=$STATS workers=$WORKERS thr=$THR/$THR2 bad_utf8=$BAD nocoin=$NOCOIN"
+    echo "FAIL db test: rows shares=$SHARES shares2=$SHARES2 blocks=$BLOCKS miners=$MINERS stats=$STATS peers=$PEERS workers=$WORKERS thr=$THR/$THR2 bad_utf8=$BAD nocoin=$NOCOIN"
     exit 1
 fi
 

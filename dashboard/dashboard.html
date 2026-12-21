@@ -10,6 +10,9 @@
     th, td { border: 1px solid #2c353f; padding: .35rem .7rem; text-align: left; }
     th { background: #1a2129; }
     code { color: #8fd4a8; }
+    footer { margin-top: 1.5rem; font-size: .9rem; }
+    #explorers span { color: #8b98a6; margin-right: .35rem; }
+    #explorers a { color: #8fd4a8; margin-right: 1rem; }
   </style>
 </head>
 <body>
@@ -22,7 +25,38 @@
     <th>Pool</th><th>Coin</th><th>Port</th><th>Miners</th><th>Accepted</th>
     <th>Rejected</th><th>Blocks</th><th>Best diff</th>
   </tr></thead><tbody></tbody></table>
+  <footer>
+    <nav id="explorers" aria-label="Block explorers"></nav>
+  </footer>
+  <script src="explorer.js"></script>
   <script>
+    function renderExplorers(pools) {
+      const nav = document.querySelector('#explorers');
+      nav.textContent = '';
+      if (typeof SpiralExplorer === 'undefined') {
+        nav.textContent = 'Explorer unavailable';
+        return;
+      }
+      const seen = new Set();
+      for (const p of pools || []) {
+        const url = SpiralExplorer.safeExplorerUrl(p.explorerUrl);
+        const coin = (p.coin && p.coin.type) || '?';
+        if (!url || seen.has(coin)) continue;
+        seen.add(coin);
+        const label = document.createElement('span');
+        label.textContent = coin + ':';
+        const a = document.createElement('a');
+        a.href = url;
+        a.textContent = 'Explorer';
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        nav.appendChild(label);
+        nav.appendChild(a);
+      }
+      if (seen.size === 0) {
+        nav.textContent = 'No explorer configured';
+      }
+    }
     async function load() {
       const tbody = document.querySelector('#pools tbody');
       const token = localStorage.getItem('apiToken') || '';
@@ -43,8 +77,10 @@
           }
           tbody.appendChild(tr);
         }
+        renderExplorers(data.pools);
       } catch (e) {
         tbody.innerHTML = '<tr><td colspan="8">API unavailable</td></tr>';
+        document.querySelector('#explorers').textContent = 'Explorer unavailable';
       }
     }
     load();

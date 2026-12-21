@@ -38,13 +38,13 @@ log injection, credenciales RPC al máximo, coinbase_text de 122 chars).
 | `config.c` (libyaml) | Implementado | Subconjunto del schema YAML de Spiral; claves desconocidas se ignoran para aceptar el config completo; anchors/aliases no soportados; extensiones `test_template`, `coinbase_script_hex`, `extranonce2_size`, `tls_verify`. El bloque `database` de Spiral se acepta tal cual: `sslMode`/`sslmode` (gana `sslMode`), `sslRootCert`, default SSL `require`, habilitación implícita con `host`+`user` (sin `enabled`), `maxConnections` hasta 1000 |
 | `log.c` | Implementado | Niveles debug/info/warn/error, texto o JSON, timestamp UTC a stderr (journald). Rotación de archivo delegada a journald/logrotate, no in-process |
 | `crypto.c` | Implementado | SHA256d con EVP, hex estricto, target compacto, merkle, header 80B, comparación target, conversión prevhash. Decodificación de direcciones: base58check con versiones por moneda (DGB incluido), bech32/bech32m y cashaddr (BCH/XEC), con vectores unitarios |
-| `rpc.c` | Implementado | JSON-RPC HTTP/HTTPS, Basic auth, timeouts, 3 reintentos de transporte. Solo `nodes[0]`: sin failover ni balanceo multi-nodo |
+| `rpc.c` | Implementado | JSON-RPC HTTP/HTTPS, Basic auth, timeouts, 3 reintentos de transporte. Multi-nodo con selección por `(priority asc, weight desc)`, failover por error de transporte y retorno al primario (ver §Aplicación de la revisión experta) |
 | `job.c` | Implementado | GBT → coinb1/coinb2/merkle/version/nbits/ntime/prevhash; reemplazo por bloque nuevo; `submitblock` con bloque completo. Sin witness commitment (monedas segwit pueden rechazar el bloque); coinbase con scriptSig altura+tag+extranonce y salida desde script/address |
-| `stratum.c` | Implementado | V1 multi-puerto y multi-moneda, json-c strict, límite 16 KiB, rate limit 100 msg/s, baneo de IP, subscribe/authorize/notify/submit/set_difficulty/configure/suggest, `d=` en password, version rolling, TLS. Stratum V2 servido en `port_v2` (Noise NX, canales standard/extended, submit; ver sección SV2). Vardiff por sesión (EMA, límites min/max, `d=` manual tiene prioridad). Sin smart multi-port (una moneda por puerto) |
+| `stratum.c` | Implementado | V1 multi-puerto y multi-moneda, json-c strict, límite 16 KiB, rate limit 100 msg/s, baneo de IP, subscribe/authorize/notify/submit/set_difficulty/configure/suggest, `d=` en password, version rolling, TLS. Stratum V2 servido en `port_v2` (Noise NX, canales standard/extended, submit; ver sección SV2). Vardiff v2 por sesión (conteo + EMA, ramp x16, límites min/max, `d=` manual tiene prioridad). Sin smart multi-port (una moneda por puerto) |
 | `sv2_encoding.c`, `sv2_noise.c`, `sv2_session.c` | Implementado | Framing binario SV2, handshake Noise NX (`#ifdef HAVE_SECP256K1`), canales standard/extended, jobs, shares con el mismo validador. Interop real con mineros SV2: **NO probada** (ver sección SV2) |
-| `share.c` | Implementado | Coinbase/merkle/header/SHA256d, target de share y de red, ntime en ventana +7200, deduplicación global del pool (ring de 4096 con extranonce1 en la clave) |
+| `share.c` | Implementado | Coinbase/merkle/header/SHA256d, target de share y de red, ntime en `[job.ntime, job.ntime+7200]` (nunca hacia atrás), deduplicación global del pool (ring de 4096 con extranonce1 en la clave) |
 | `db.c` (libpq) | Implementado | Pool simple de hasta 1000 conexiones con `sslmode`/`sslrootcert`, INSERT parametrizados en `shares_<pool>`, `blocks_<pool>`, `miners`, `poolstats` (mismo schema Go; detecta columna `coin` V1/V2). Solo escritura; sin migraciones ni batch |
-| `api.c` (libmicrohttpd) | Implementado | `/api/pools`, `/api/pools/<id>[/stats|/network|/connections|/miners|/blocks]`, `/health`, alias `/api/stats|/api/users|/api/blocks|/api/pool`, dashboard estático. Faltan endpoints admin/sentinel/multiport/portal/coins del Go |
+| `api.c` (libmicrohttpd) | Implementado | `/api/pools`, `/api/pools/<id>[/stats|/network|/connections|/miners|/blocks]`, `/health` (readiness real), `/live`, `/ready`, `/metrics` (Prometheus), alias `/api/stats|/api/users|/api/blocks|/api/pool`, dashboard estático. Faltan endpoints admin/sentinel/multiport/portal/coins del Go |
 | `zmq.c` (libzmq) | Implementado, no probado en runtime | Suscriptor `hashblock` que dispara refresh del job. Compila y se enlaza; no hubo nodo/publicador ZMQ en el entorno |
 | `tls.c` (OpenSSL) | Implementado | Listener Stratum+SSL, TLS 1.2/1.3, cert/key del config; probado con certificado autofirmado |
 | `main.c` | Implementado | `-config`, `--check-config`, `--fuzz`, `--seed`, `--version`, señales, cierre ordenado |
@@ -57,9 +57,9 @@ log injection, credenciales RPC al máximo, coinbase_text de 122 chars).
 | Config | structs completos | subconjunto interpretado; el resto se ignora | Alcance de la sesión |
 | Extranonce1 | gestión de sesión del pool Go | 4 bytes, contador global | Wire-compatible |
 | Target de share | big.Float | long double | Precisión suficiente para M1 |
-| Vardiff | automático | implementado (EMA simple, factor 0.5-2.0, límites min/max; manual `d=` desactiva el ajuste) | Simplificado vs. el Go |
+| Vardiff | automático | implementado v2: retarget por conteo además de EMA, ramp x16/x4, límites min/max, rate-limit de arranque con subida forzada; manual `d=` desactiva el ajuste | Simplificado vs. el Go (sin métricas por sesión ni historial de retargets) |
 | Multi-puerto | smart port (una moneda por conexión) | un puerto por moneda | Pendiente |
-| Failover de nodos | múltiples nodos con prioridad | `nodes[0]` | Pendiente |
+| Failover de nodos | múltiples nodos con prioridad | orden `(priority asc, weight desc)`, failover por error de transporte, retorno al primario y ZMQ de todos los nodos | Básico: sin balanceo por peso efectivo |
 | Stratum V2 | soportado | implementado: Noise NX, canales standard/extended, submit (probado C↔C, TSan/fuzz OK); interop real con mineros SV2 NO probada | Pendiente group channels, Reconnect y Job Declaration/Template Distribution |
 | Deduplicación | global | por sesión (64) | Simplificación |
 | API | suite V2 completa | subconjunto con los mismos campos | Parcial |
@@ -67,7 +67,7 @@ log injection, credenciales RPC al máximo, coinbase_text de 122 chars).
 
 ## No logrado en este entregable
 
-- Smart multi-port routing y failover de nodos.
+- Smart multi-port routing.
 - Witness commitment para monedas segwit (los bloques de monedas segwit pueden rechazarse; las shares sí se validan).
 - Interop real de Stratum V2 con mineros SV2/hardware (probado C↔C).
 - Paridad completa de endpoints API y lecturas desde DB.
@@ -77,8 +77,8 @@ log injection, credenciales RPC al máximo, coinbase_text de 122 chars).
 
 ## Siguiente milestone
 
-1. Smart multi-port y failover de nodos fieles al Go.
-2. Failover multi-nodo + ZMQ en vivo.
+1. Smart multi-port.
+2. ZMQ en vivo y balanceo multi-nodo por peso.
 3. Paridad de endpoints API y lectura desde PostgreSQL.
 4. Group channels SV2 y TLS con rotación de certificados.
 5. Witness commitment y paridad con las monedas restantes de Spiral.
@@ -204,6 +204,10 @@ actual del manager.
 | P4 vardiff simple | **HECHO** | `src/vardiff.c`: EMA de intervalos entre shares aceptadas, factor acotado 0.5-2.0, límites minDiff/maxDiff, warm-up por shares y por tiempo, retargetTime; `d=` manual (o SetCustomTarget en SV2) desactiva el ajuste. Aplicado a sesiones V1 y canales SV2 (`set_difficulty`/`SetTarget` solo al cambiar). Tests unitarios y de integración. |
 
 ## Vardiff
+
+Actualizado 2026-12-17: vardiff v2 (retarget por conteo, ramp x16/x4 y
+protección de arranque ante rate limit). El detalle y los tests están en
+§Aplicación de la revisión experta, al final del documento.
 
 Implementado en `src/vardiff.c` (función pura y testeable) y enganchado en las
 sesiones V1 (`stratum.c`) y canales SV2 (`sv2_session.c`):
@@ -614,3 +618,97 @@ loops (~24.7 EH/s eq.).
 shares aceptadas, 0 rechazadas, 0.215 cores, 6 hilos, 15.5 MB, p50 727 µs,
 p99 1.77 ms. Soak de 60 s a 20 000 shares/s (5.6 EH/s eq.): 1 199 793 shares
 aceptadas, 0 rechazadas, 0.642 cores, p99 776 µs. Reproducir con `make load`.
+
+## Aplicación de la revisión experta (POOL-EXPERT-REVIEW, 2026-12-17)
+
+Fuente: [docs/POOL-EXPERT-REVIEW.md](docs/POOL-EXPERT-REVIEW.md). Los 16
+quick wins y los proyectos críticos (PR-01..PR-05) están implementados y
+probados; PR-06..PR-10 quedaron descartados con motivo (tabla completa al
+final del review). No se implementó PPLNS/FPPS: el experto recomienda esperar
+y no hay ledger ni madurez.
+
+### Cambios de fondo
+
+- **Pipeline de bloques (QW-01, PR-01, PR-08 parcial).** El job manager
+  conserva los últimos 4 templates, así que un bloque encontrado sobre un job
+  recién reemplazado se arma contra el template con el que se validó la share
+  (`sp_job_manager_template_for`). El bloque se escribe en un spool
+  (`global.blockSpoolDir`, default `/var/lib/spiral-pool-c/pending-blocks` o
+  `/tmp/spiral-pool-c-<pool>`), se registra en DB como `pending` con reward del
+  `coinbasevalue`, y un hilo dedicado hace `submitblock` con reintento
+  exponencial 5 s..5 min. Un nodo caído ya no pierde el bloque, y
+  `submitblock` no bloquea los loops de shares. Un reconciliador cada 5 min
+  persiste `confirmed`/`orphaned` en `blocks_<pool>`; la API informa
+  confirmaciones y reward.
+- **Vardiff (QW-02, QW-03, PR-03).** Habilitado por defecto (un `enabled:
+  false` explícito sigue ganando), retarget por conteo (4x las shares
+  esperadas no esperan `retargetTime`), factor de ramp x16 (x4 en régimen) y
+  clamp `initial <= maxDiff`. Durante los primeros 120 s, exceder el rate
+  limit sube la dificultad x64 (una vez por segundo) y descarta el mensaje en
+  vez de cerrar la sesión; la gracia de 60 s acepta shares en vuelo de varios
+  retargets. `d=` manual sigue pinneando la sesión.
+- **Estadísticas (QW-04, QW-07, QW-08, QW-15, PR-05).** Ventanas exactas por
+  buckets de 1 s (el anillo de 8192 ya no trunca d15), hashrate =
+  suma(dificultad) x 2^32 / ventana (misma función para la API y `poolstats`,
+  independiente de `initial_difficulty`), `networkHashrate`/`hashrate` desde
+  `getmininginfo`, `blocksFound` desde la DB y `connectedpeers` reales en
+  `poolstats`.
+- **Observabilidad (QW-05, PR-02).** `/health` es readiness real (503 con
+  `rpc_down`/`no_job`/`job_stale`/`db_down`), `/live` es liveness y `/ready`
+  alias; `/metrics` expone shares por resultado, bloques, sesiones, workers,
+  share rate, hashrate, antigüedad del job, RPC, cola/descartes de DB, best
+  share, estado por nodo y switches. El watchdog marca `job_stale` a los
+  120 s y baja `rpc_ok` tras 3 fallos consecutivos de GBT. Se agregó
+  `sd_notify` (READY/WATCHDOG/STOPPING) para `WatchdogSec=30`.
+- **Operación (QW-06, QW-11, QW-13, QW-14).** Unit systemd con
+  `User=spiralpool` y sandbox (ProtectSystem=strict, capabilities vacías,
+  etc.), `units/spiral-pool-c.logrotate` (daily, 14, copytruncate), shares
+  aceptadas a DEBUG y `config.example.yaml` documenta api_token, TLS,
+  varDiff, rateLimit, ioThreads, maxConnectionsPerIP y fee.
+- **Protocolo (QW-09, QW-10, QW-16).** No se cuentan para el ban las shares
+  low-diff (23) ni stale (21); cada `set_difficulty` va seguido de un
+  `mining.notify` con `clean=false`; `ntime` se rechaza si es menor que
+  `job.ntime` (ventana `[job.ntime, job.ntime+7200]`), lo que evita aceptar una
+  share que el nodo rechazaría por MTP.
+- **Multi-nodo (PR-04).** Orden `(priority asc, weight desc)`, estado por
+  nodo, failover ante error de transporte con reintento en el siguiente nodo,
+  retorno al primario a los 120 s y ZMQ suscripto a todos los nodos. La API
+  expone `node_active`/`node_up`.
+
+### Tests agregados
+
+- `tests/unit.c`: vardiff ramp/forzado, hashrate por ventanas, buckets de
+  tiempo, historia de jobs + armado de bloque desde un job histórico,
+  política de ban, ntime hacia atrás y clasificación de bloques.
+- `tests/client_test.py`: `notify` después de cada `set_difficulty` y ráfaga
+  sobre el rate limit sin desconexión (con subida de dificultad).
+- `tests/rpc_mock_test.py`: bloque spooled y reenviado tras una caída de
+  `submitblock`, archivo de spool eliminado al aceptarse, `networkHashrate` y
+  `/network` hashrate.
+- `tests/failover_test.py`: nodo primario muerto, minado y job por el backup,
+  métricas de nodo.
+- `tests/notify_test.py`: READY=1 y WATCHDOG=1 llegan al `$NOTIFY_SOCKET`.
+- `tests/unit_file_test.py`: User no-root, sandbox, logrotate y claves
+  documentadas en el ejemplo.
+- `tests/db_test.c`/`db_test.sh`: `connectedpeers` y update de estado de
+  bloque.
+
+### Gates (2026-12-17)
+
+`make` sin warnings, `make test` OK, `make test-asan` OK, `make tsan` OK (0
+reports), `make fuzz` 100 000 iteraciones (0 crashes), `make diff` 40 casos
+(0 diferencias).
+
+### Pendiente (documentado)
+
+- PR-06 (retención/particionado/backup de DB): requiere acceso a la DB de
+  producción y una política operativa; no se toca desde este repo.
+- PR-07 (interop SV2 real): hace falta firmware/hardware SV2 que confíe en la
+  authority key; los tests C↔C ya existen.
+- PR-08 (sharding del set de duplicados): el envío de bloques ya salió del
+  loop; el sharding necesita medición antes de cambiar una estructura caliente.
+- PR-09 (PPLNS/FPPS): recomendación explícita del experto de esperar.
+- PR-10 (consolidar procesos): no se justifica para un operador único; un
+  standby frío cubre la disponibilidad.
+- Métricas por sesión de vardiff y ventanas 1h/6h/1d/7d desde `poolstats`:
+  quedan fuera de esta pasada (documentado en el review).

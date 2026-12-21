@@ -13,8 +13,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -22,6 +25,25 @@
 #include <openssl/crypto.h>
 
 #include "db.h"
+#include "blocksubmit.h"
+#include "timing.h"
+
+/* Zero-cost when SP_TIMING is not defined: the timestamp variable and every
+ * probe disappear in the release build. */
+#ifdef SP_TIMING
+#define TM_T0() uint64_t _tm0 = sp_tm_now_ns(); uint64_t _tmlast = _tm0
+#define TM_MARK(slot)                                                          \
+    do {                                                                       \
+        uint64_t _tnow = sp_tm_now_ns();                                       \
+        sp_tm_add((slot), _tnow - _tmlast);                                     \
+        _tmlast = _tnow;                                                       \
+    } while (0)
+#define TM_END(slot) sp_tm_add((slot), sp_tm_now_ns() - _tm0)
+#else
+#define TM_T0() ((void)0)
+#define TM_MARK(slot) ((void)0)
+#define TM_END(slot) ((void)0)
+#endif
 #include "eventloop.h"
 #include "tls.h"
 #include "vardiff.h"
@@ -75,10 +97,18 @@ struct sp_session {
     char useragent[256]; /* protected by pool->sessions_lock */
     char ip[64]; /* immutable after creation */
     double difficulty; /* protected by pool->sessions_lock */
-    double prev_difficulty; /* session thread only: value before the last change */
-    time_t difficulty_changed; /* session thread only: when it changed */
     int difficulty_overridden; /* session thread only */
     struct sp_vardiff_state vardiff; /* session thread only */
+    /* Recent difficulties, oldest first: in-flight shares keep being accepted
+       at a difficulty that was valid within SP_DIFF_GRACE_SEC, even across
+       several retargets during the ramp-up. */
+    struct {
+        double diff;
+        time_t at;
+    } diff_hist[8];
+    int diff_hist_n;
+    unsigned rate_dropped; /* messages dropped by the ramp-up rate guard */
+    time_t rate_bump_last;
     time_t connected_at; /* immutable */
     atomic_llong last_activity; /* monotonic seconds */
     atomic_ullong accepted;
@@ -92,6 +122,16 @@ struct sp_session {
     time_t line_started; /* monotonic, for slowloris protection */
     atomic_int closing;
     struct sp_share_cache share_cache; /* session thread only */
+    struct sp_dup_notify_state dup_notify; /* session thread only */
+    /* Hot-path caches, private to the thread that runs this session. */
+    struct sp_job job_cache;
+    uint64_t job_cache_seq;
+    int job_cache_valid;
+    struct sp_target target_cache;
+    double target_cache_diff;
+    int target_cache_valid;
+    int wake_fd; /* thread-owned sessions: wakes poll() for queued output */
+    int sv2;     /* Stratum V2 session: jobs are pulled by the session thread */
 
     int refs; /* protected by pool->sessions_lock */
     int unlinked; /* protected by pool->sessions_lock */
@@ -302,6 +342,27 @@ static void session_flush_tls(struct sp_session *s)
     pthread_mutex_unlock(&s->write_lock);
 }
 
+static void session_wake(struct sp_session *s)
+{
+    uint64_t one = 1;
+
+    if (s->wake_fd >= 0) {
+        /* EAGAIN just means a wakeup is already pending. */
+        ssize_t rc = write(s->wake_fd, &one, sizeof(one));
+        (void)rc;
+    }
+}
+
+static void session_wake_drain(struct sp_session *s)
+{
+    uint64_t v;
+
+    if (s->wake_fd >= 0) {
+        while (read(s->wake_fd, &v, sizeof(v)) > 0) {
+        }
+    }
+}
+
 static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
                              const char *b, size_t blen)
 {
@@ -328,6 +389,10 @@ static int session_raw_write(struct sp_session *s, const char *a, size_t alen,
         }
         if (pthread_equal(pthread_self(), s->owner)) {
             session_flush_tls(s);
+        } else {
+            /* The owner flushes at the top of its poll loop; wake it now
+             * instead of waiting up to the poll timeout. */
+            session_wake(s);
         }
         return 0;
     }
@@ -418,6 +483,7 @@ static void send_response(struct sp_session *s, json_object *id, json_object *re
     if (resp == NULL) {
         return;
     }
+    TM_T0();
     json_object_object_add(resp, "id",
                            id != NULL ? json_object_get(id) : json_object_new_null());
     json_object_object_add(resp, "result",
@@ -426,7 +492,9 @@ static void send_response(struct sp_session *s, json_object *id, json_object *re
     json_object_object_add(resp, "error",
                            error != NULL ? json_object_get(error)
                                          : json_object_new_null());
+    TM_MARK(SP_TM_RESP_BUILD);
     session_send_json(s, resp);
+    TM_MARK(SP_TM_RESP_WRITE);
     json_object_put(resp);
 }
 
@@ -453,18 +521,23 @@ static void send_result_bool(struct sp_session *s, json_object *id, int value)
     json_object_put(b);
 }
 
-static void send_notify(struct sp_session *s, const struct sp_job *j, int clean)
+/* Serialize the mining.notify line for a job (without the trailing newline).
+ * The line is identical for every subscribed session, so a broadcast builds
+ * it once and writes it to each connection. Caller frees. */
+static char *notify_line(const struct sp_job *j, int clean, size_t *len_out)
 {
     json_object *msg = json_object_new_object();
     json_object *params = json_object_new_array();
     json_object *branches = json_object_new_array();
     char hexbuf[9];
+    char *line = NULL;
 
+    *len_out = 0;
     if (msg == NULL || params == NULL || branches == NULL) {
         json_object_put(msg);
         json_object_put(params);
         json_object_put(branches);
-        return;
+        return NULL;
     }
     json_object_object_add(msg, "id", json_object_new_null());
     json_object_object_add(msg, "method", json_object_new_string("mining.notify"));
@@ -484,20 +557,122 @@ static void send_notify(struct sp_session *s, const struct sp_job *j, int clean)
     json_object_array_add(params, json_object_new_string(hexbuf));
     json_object_array_add(params, json_object_new_boolean(clean ? 1 : 0));
     json_object_object_add(msg, "params", params);
-    session_send_json(s, msg);
+    {
+        const char *str =
+            json_object_to_json_string_ext(msg, JSON_C_TO_STRING_PLAIN);
+
+        if (str != NULL && strlen(str) <= 65536) {
+            line = strdup(str);
+            if (line != NULL) {
+                *len_out = strlen(line);
+            }
+        }
+    }
     json_object_put(msg);
+    return line;
 }
 
-/* Shares found with the previous (lower) difficulty right after a change are
+static void send_notify(struct sp_session *s, const struct sp_job *j, int clean)
+{
+    size_t len = 0;
+    char *line;
+
+    TM_T0();
+    line = notify_line(j, clean, &len);
+    TM_MARK(SP_TM_NOTIFY_BUILD);
+    if (line != NULL) {
+        (void)session_raw_write(s, line, len, "\n", 1);
+        free(line);
+    }
+    TM_MARK(SP_TM_NOTIFY_WRITE);
+}
+
+/* Fingerprint of a replayed share for the bounded nudge: the same job id and
+ * nonce is the same cached share even when the firmware varies nothing else
+ * that we care about. */
+static uint64_t dup_notify_key(const char *job_id, const char *nonce)
+{
+    uint64_t h = 1469598103934665603ULL;
+
+    for (const char *p = job_id; *p != '\0'; p++) {
+        h ^= (uint8_t)*p;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xff; /* separator: ("ab","c") must differ from ("a","bc") */
+    h *= 1099511628211ULL;
+    for (const char *p = nonce; *p != '\0'; p++) {
+        h ^= (uint8_t)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+int sp_dup_notify_should_send(struct sp_dup_notify_state *st, const char *job_id,
+                             const char *nonce, time_t now)
+{
+    uint64_t key;
+
+    if (st == NULL || job_id == NULL || nonce == NULL) {
+        return 0;
+    }
+    key = dup_notify_key(job_id, nonce);
+    for (size_t i = 0; i < st->count && i < SP_DUP_NOTIFY_RING; i++) {
+        if (st->keys[i] == key) {
+            return 0;
+        }
+    }
+    /* A backwards clock jump yields a negative difference: keep suppressing
+     * rather than flooding nudges. */
+    if (st->sent && now - st->last_sent < SP_DUP_NOTIFY_COOLDOWN) {
+        return 0;
+    }
+    st->keys[st->next] = key;
+    st->next = (st->next + 1) % SP_DUP_NOTIFY_RING;
+    if (st->count < SP_DUP_NOTIFY_RING) {
+        st->count++;
+    }
+    st->last_sent = now;
+    st->sent = 1;
+    return 1;
+}
+
+/* Shares found with a previous (lower) difficulty right after a change are
    accepted during this window: miners keep hashing in-flight work. */
 #define SP_DIFF_GRACE_SEC 60
+/* Rate-limit grace: during the initial ramp-up, exceeding the message rate
+ * raises the difficulty instead of killing the session (an ASIC on a tiny
+ * starting difficulty produces millions of shares per second). */
+#define SP_RATE_GRACE_SEC 120
+#define SP_RATE_BUMP_FACTOR 64.0
 
 static void note_difficulty_change(struct sp_session *s, double old_diff, double new_diff)
 {
     if (old_diff > 0 && new_diff != old_diff) {
-        s->prev_difficulty = old_diff;
-        s->difficulty_changed = time(NULL);
+        if (s->diff_hist_n == (int)(sizeof(s->diff_hist) / sizeof(s->diff_hist[0]))) {
+            memmove(&s->diff_hist[0], &s->diff_hist[1],
+                    (sizeof(s->diff_hist) / sizeof(s->diff_hist[0]) - 1) *
+                        sizeof(s->diff_hist[0]));
+            s->diff_hist_n--;
+        }
+        s->diff_hist[s->diff_hist_n].diff = old_diff;
+        s->diff_hist[s->diff_hist_n].at = time(NULL);
+        s->diff_hist_n++;
     }
+}
+
+/* Lowest difficulty still inside the grace window (in-flight shares). */
+static double difficulty_with_grace(struct sp_session *s, double current)
+{
+    time_t now = time(NULL);
+    double best = current;
+
+    for (int i = 0; i < s->diff_hist_n; i++) {
+        if (s->diff_hist[i].diff > 0 && s->diff_hist[i].diff < best &&
+            now - s->diff_hist[i].at <= SP_DIFF_GRACE_SEC) {
+            best = s->diff_hist[i].diff;
+        }
+    }
+    return best;
 }
 
 static void send_set_difficulty(struct sp_session *s, double diff)
@@ -517,6 +692,19 @@ static void send_set_difficulty(struct sp_session *s, double diff)
     json_object_object_add(msg, "params", params);
     session_send_json(s, msg);
     json_object_put(msg);
+}
+
+/* QW-10: many firmwares only apply a new difficulty when the next job
+ * arrives. Follow every set_difficulty with the current job (clean=false, so
+ * in-flight work is not discarded). */
+static void send_difficulty_update(struct sp_session *s, double diff)
+{
+    struct sp_job j;
+
+    send_set_difficulty(s, diff);
+    if (sp_job_manager_snapshot(&s->pool->job, &j) == 0) {
+        send_notify(s, &j, 0);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -816,26 +1004,111 @@ static void handle_authorize(struct sp_session *s, json_object *id, json_object 
 
     send_result_bool(s, id, 1);
     if (overridden) {
-        send_set_difficulty(s, difficulty);
+        send_difficulty_update(s, difficulty);
+    }
+}
+
+/* Canonical classification shared by the API cache and the DB reconciler:
+ * confirmed when the node's hash at that height matches the recorded one,
+ * orphaned once the height is buried by a different block, unknown (NULL)
+ * while the node has not reached that height yet. */
+const char *sp_block_status_from_node(const char *node_hash,
+                                      const char *recorded_hash, uint64_t tip,
+                                      uint64_t height)
+{
+    if (node_hash == NULL || recorded_hash == NULL || recorded_hash[0] == '\0') {
+        return NULL;
+    }
+    if (strcasecmp(node_hash, recorded_hash) == 0) {
+        return "confirmed";
+    }
+    if (tip >= height) {
+        return "orphaned";
+    }
+    return NULL;
+}
+
+/* One-second bucket accumulation for the rolling windows (PR-05). */
+void sp_share_buckets_add(struct sp_share_bucket *buckets, size_t count,
+                          time_t now, double difficulty)
+{
+    struct sp_share_bucket *bk;
+
+    if (buckets == NULL || count == 0) {
+        return;
+    }
+    bk = &buckets[(size_t)now % count];
+    if (bk->when != now) {
+        bk->when = now;
+        bk->difficulty = 0;
+        bk->count = 0;
+    }
+    bk->difficulty += difficulty;
+    bk->count++;
+}
+
+void sp_share_buckets_sum(const struct sp_share_bucket *buckets, size_t count,
+                          time_t now, double window, double *diff_out,
+                          uint64_t *n_out)
+{
+    double diff = 0;
+    uint64_t n = 0;
+
+    if (diff_out != NULL) {
+        *diff_out = 0;
+    }
+    if (n_out != NULL) {
+        *n_out = 0;
+    }
+    if (buckets == NULL || count == 0 || window <= 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        time_t age;
+
+        if (buckets[i].when == 0) {
+            continue;
+        }
+        age = now - buckets[i].when;
+        if (age < 0 || (double)age > window) {
+            continue;
+        }
+        diff += buckets[i].difficulty;
+        n += buckets[i].count;
+    }
+    if (diff_out != NULL) {
+        *diff_out = diff;
+    }
+    if (n_out != NULL) {
+        *n_out = n;
     }
 }
 
 void sp_pool_note_share_sample(struct sp_pool *pool, const char *worker,
                                double difficulty, double actual_difficulty)
 {
+    time_t now = time(NULL);
+
     pthread_mutex_lock(&pool->stats_lock);
     {
         struct sp_share_sample *sample =
             &pool->share_samples[pool->share_sample_next];
-        sample->when = time(NULL);
+
+        sample->when = now;
         sample->difficulty = difficulty;
         sample->actual_difficulty = actual_difficulty;
-        snprintf(sample->worker, sizeof(sample->worker), "%s",
-                 worker != NULL ? worker : "");
+        if (worker != NULL) {
+            memcpy(sample->worker, worker, sizeof(sample->worker));
+            sample->worker[sizeof(sample->worker) - 1] = '\0';
+        } else {
+            sample->worker[0] = '\0';
+        }
         pool->share_sample_next = (pool->share_sample_next + 1) % SP_SHARE_SAMPLES;
         if (pool->share_sample_count < SP_SHARE_SAMPLES) {
             pool->share_sample_count++;
         }
+        sp_share_buckets_add(pool->share_buckets, SP_SHARE_WINDOW_SEC, now,
+                             difficulty);
     }
     pthread_mutex_unlock(&pool->stats_lock);
 }
@@ -843,16 +1116,18 @@ void sp_pool_note_share_sample(struct sp_pool *pool, const char *worker,
 void sp_pool_node_info(struct sp_pool *pool, struct sp_node_info *out)
 {
     struct sp_node_info cached;
+    struct sp_rpc_client rpc;
     int fresh;
 
     if (pool == NULL || out == NULL) {
         return;
     }
+    sp_pool_rpc_copy(pool, &rpc);
     pthread_mutex_lock(&pool->node_info_lock);
     cached = pool->node_info;
     fresh = cached.valid && time(NULL) - cached.fetched < 7;
     pthread_mutex_unlock(&pool->node_info_lock);
-    if (fresh || !pool->rpc_ok) {
+    if (fresh || !pool->rpc_ok || rpc.host[0] == '\0') {
         *out = cached;
         return;
     }
@@ -860,7 +1135,7 @@ void sp_pool_node_info(struct sp_pool *pool, struct sp_node_info *out)
     {
         struct sp_node_info ni = cached; /* keep the previous value on failure */
         char err[256];
-        struct json_object *res = sp_rpc_call(&pool->rpc, "getmininginfo", "[]", err,
+        struct json_object *res = sp_rpc_call(&rpc, "getmininginfo", "[]", err,
                                               sizeof(err));
         if (res != NULL) {
             struct json_object *v = NULL;
@@ -875,7 +1150,7 @@ void sp_pool_node_info(struct sp_pool *pool, struct sp_node_info *out)
             }
             json_object_put(res);
         }
-        res = sp_rpc_call(&pool->rpc, "getnetworkinfo", "[]", err, sizeof(err));
+        res = sp_rpc_call(&rpc, "getnetworkinfo", "[]", err, sizeof(err));
         if (res != NULL) {
             struct json_object *v = NULL;
             if (json_object_object_get_ex(res, "subversion", &v) &&
@@ -930,6 +1205,70 @@ void sp_pool_note_block(struct sp_pool *pool, uint64_t height, const char *hash_
     pthread_mutex_unlock(&pool->stats_lock);
 }
 
+void sp_pool_block_mark(struct sp_pool *pool, const char *hash_hex, int submitted)
+{
+    if (pool == NULL || hash_hex == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&pool->stats_lock);
+    for (size_t i = 0; i < pool->block_count && i < SP_BLOCK_HISTORY; i++) {
+        if (strcmp(pool->blocks[i].hash, hash_hex) == 0) {
+            pool->blocks[i].submitted = submitted;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pool->stats_lock);
+}
+
+/* Reward column units: the panel expects coin units. XEC has 2 decimals,
+ * every other supported coin 8. */
+static double block_reward_units(const char *symbol, uint64_t coinbase_value)
+{
+    if (symbol != NULL && strncmp(symbol, "XEC", 3) == 0) {
+        return (double)coinbase_value / 100.0;
+    }
+    return (double)coinbase_value / 1e8;
+}
+
+void sp_pool_submit_block(struct sp_pool *pool, struct sp_block_candidate *cand,
+                          const char *worker)
+{
+    if (pool == NULL || cand == NULL) {
+        if (cand != NULL) {
+            sp_block_candidate_free(cand);
+        }
+        return;
+    }
+    sp_pool_note_block(pool, cand->height, cand->hash, worker,
+                       cand->network_difficulty, 0);
+    if (pool->db != NULL) {
+        struct sp_db_block_forensics fx;
+
+        (void)sp_db_record_block(pool->db, pool->coin->pool_id, pool->coin->symbol,
+                                 cand->height, cand->network_difficulty, worker,
+                                 "pending",
+                                 block_reward_units(pool->coin->symbol,
+                                                    cand->coinbase_value),
+                                 cand->hash);
+        /* Persist the template context immediately: if the process dies
+         * before submitblock answers, the row still says which prevhash /
+         * ntime / template the block was built on. */
+        memset(&fx, 0, sizeof(fx));
+        fx.prevhash = cand->prevhash;
+        fx.ntime = cand->ntime;
+        fx.template_id = cand->template_id;
+        fx.found_at = cand->found_at;
+        (void)sp_db_update_block_forensics(pool->db, pool->coin->pool_id,
+                                           cand->hash, &fx);
+    }
+    if (pool->block_submit != NULL && !pool->test_mode) {
+        sp_blocksubmit_enqueue(pool->block_submit, cand, worker);
+    } else {
+        /* No pipeline (test mode or disabled): keep the find recorded. */
+        sp_block_candidate_free(cand);
+    }
+}
+
 static void record_block(struct sp_pool *pool, const struct sp_job *j,
                          const struct sp_share_result *r, int submitted,
                          const char *worker)
@@ -945,7 +1284,7 @@ static void record_block(struct sp_pool *pool, const struct sp_job *j,
 
 static void handle_submit(struct sp_session *s, json_object *id, json_object *params)
 {
-    struct sp_job j;
+    struct sp_job *jp = &s->job_cache;
     struct sp_share_result r;
     struct sp_target share_target;
     const char *worker;
@@ -965,15 +1304,13 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
     int subscribed;
     int rc;
 
+    TM_T0();
     pthread_mutex_lock(&s->pool->sessions_lock);
-    snprintf(my_worker, sizeof(my_worker), "%s", s->worker);
-    snprintf(my_useragent, sizeof(my_useragent), "%s", s->useragent);
+    memcpy(my_worker, s->worker, sizeof(my_worker));
+    my_worker[sizeof(my_worker) - 1] = '\0';
+    memcpy(my_useragent, s->useragent, sizeof(my_useragent));
+    my_useragent[sizeof(my_useragent) - 1] = '\0';
     my_difficulty = s->difficulty;
-    if (s->prev_difficulty > 0 && s->prev_difficulty < my_difficulty &&
-        s->difficulty_changed > 0 &&
-        time(NULL) - s->difficulty_changed <= SP_DIFF_GRACE_SEC) {
-        my_difficulty = s->prev_difficulty; /* grace: in-flight shares */
-    }
     my_en2_size = s->en2_size;
     memcpy(my_en1, s->en1, sizeof(my_en1));
     my_version_rolling = s->version_rolling;
@@ -981,6 +1318,10 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
     authorized = atomic_load(&s->authorized);
     subscribed = atomic_load(&s->subscribed);
     pthread_mutex_unlock(&s->pool->sessions_lock);
+    TM_MARK(SP_TM_SHARE_LOCK);
+    /* In-flight shares may still carry a difficulty from before a recent
+     * retarget; accept the lowest one still inside the grace window. */
+    my_difficulty = difficulty_with_grace(s, my_difficulty);
 
     if (!subscribed || !authorized) {
         send_error(s, id, 24, "Unauthorized worker");
@@ -1019,22 +1360,31 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
         send_error(s, id, 24, "Unauthorized worker");
         return;
     }
-    if (sp_job_manager_snapshot(&s->pool->job, &j) != 0) {
+    if (sp_job_manager_snapshot_cached(&s->pool->job, &s->job_cache,
+                                       &s->job_cache_seq, &s->job_cache_valid) != 0) {
         send_error(s, id, 21, "Job not found");
         sp_pool_stat_inc(s->pool, 2);
         return;
     }
-    if (sp_difficulty_to_target(my_difficulty, &share_target) != 0) {
-        send_error(s, id, 20, "Invalid difficulty");
-        return;
+    TM_MARK(SP_TM_SHARE_JOB);
+    if (!s->target_cache_valid || s->target_cache_diff != my_difficulty) {
+        if (sp_difficulty_to_target(my_difficulty, &s->target_cache) != 0) {
+            send_error(s, id, 20, "Invalid difficulty");
+            return;
+        }
+        s->target_cache_diff = my_difficulty;
+        s->target_cache_valid = 1;
     }
-    rc = sp_share_validate_cached(&j, &share_target, my_en1, sizeof(my_en1),
+    share_target = s->target_cache;
+    TM_MARK(SP_TM_SHARE_TARGET);
+    rc = sp_share_validate_cached(jp, &share_target, my_en1, sizeof(my_en1),
                                   job_id, en2, ntime, nonce, vbits, my_en2_size,
                                   my_version_rolling && s->pool->coin->version_rolling,
                                   (my_version_rolling && s->pool->coin->version_rolling)
                                       ? my_mask
                                       : 0,
                                   &s->share_cache, &r);
+    TM_MARK(SP_TM_SHARE_VALIDATE);
     if (rc != 0) {
         __atomic_add_fetch(&s->rejected, 1, __ATOMIC_RELAXED);
         SP_LOGW(s->pool->log,
@@ -1047,7 +1397,9 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
         } else {
             sp_pool_stat_inc(s->pool, 4);
         }
-        s->invalid_count++;
+        if (sp_share_error_counts_for_ban(rc)) {
+            s->invalid_count++;
+        }
         if (s->pool->coin->banning_enabled &&
             s->invalid_count >= s->pool->coin->invalid_shares_threshold) {
             pool_ban(s->pool, s->ip, s->pool->coin->ban_duration_s);
@@ -1076,23 +1428,35 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
                on error stop resubmitting, but never credit them twice. */
             send_result_bool(s, id, 1);
             /* Mitigation for stuck firmware that keeps replaying one cached
-               share: follow the ack with fresh work (clean job). */
+               share: follow the ack with fresh work (clean job), but bounded.
+               Repeating it on every duplicate is self-defeating: a clean
+               restart of the same job makes a deterministic ASIC scan
+               re-find the same share at the same nonce forever. Send at most
+               one nudge per share fingerprint and per cooldown, and shift
+               ntime when the job is the same so the scan space changes. */
             {
                 struct sp_job cur;
-                if (sp_job_manager_snapshot(&s->pool->job, &cur) == 0) {
+                if (sp_job_manager_snapshot(&s->pool->job, &cur) == 0 &&
+                    sp_dup_notify_should_send(&s->dup_notify, job_id, nonce,
+                                              time(NULL))) {
+                    if (strcmp(cur.id, job_id) == 0 && cur.ntime < UINT32_MAX) {
+                        cur.ntime++;
+                    }
                     send_notify(s, &cur, 1);
                 }
             }
             return;
         }
     }
+    TM_MARK(SP_TM_SHARE_DUP);
 
     __atomic_add_fetch(&s->accepted, 1, __ATOMIC_RELAXED);
     send_result_bool(s, id, 1);
+    TM_MARK(SP_TM_SHARE_ACK);
     sp_pool_stat_inc(s->pool, 0);
-    SP_LOGI(s->pool->log,
+    SP_LOGD(s->pool->log,
             "share accepted coin=%s worker=%s height=%llu job=%s diff=%.9g actual=%.9g",
-            s->pool->coin->symbol, my_worker, (unsigned long long)j.height, j.id,
+            s->pool->coin->symbol, my_worker, (unsigned long long)jp->height, jp->id,
             my_difficulty, r.actual_difficulty);
     sp_pool_note_best(s->pool, r.actual_difficulty, r.hash);
     sp_pool_note_share_sample(s->pool, my_worker, my_difficulty,
@@ -1104,12 +1468,13 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
             note_difficulty_change(s, s->difficulty, vr.new_diff);
             s->difficulty = vr.new_diff;
             pthread_mutex_unlock(&s->pool->sessions_lock);
-            send_set_difficulty(s, vr.new_diff);
+            send_difficulty_update(s, vr.new_diff);
             SP_LOGI(s->pool->log,
                     "vardiff session=%llu old=%.9g new=%.9g interval=%.2fs",
                     (unsigned long long)s->id, vr.old_diff, vr.new_diff, vr.interval);
         }
     }
+    TM_MARK(SP_TM_SHARE_STATS);
 
     {
         char hash_hex[65];
@@ -1118,60 +1483,40 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
         sp_hex_encode(t.be, SP_SHA256_LEN, hash_hex);
         if (s->pool->db != NULL) {
             sp_db_record_share(s->pool->db, s->pool->coin->pool_id,
-                               s->pool->coin->symbol, j.height, my_difficulty,
-                               r.actual_difficulty, j.network_difficulty, my_worker,
+                               s->pool->coin->symbol, jp->height, my_difficulty,
+                               r.actual_difficulty, jp->network_difficulty, my_worker,
                                my_worker, my_useragent, s->ip, "stratum", hash_hex);
         }
         if (r.is_block) {
-            int submit_rc = SP_SUBMIT_ERROR;
-            const char *status = "pending";
-            if (s->pool->rpc_ok && !s->pool->test_mode) {
-                char err[256];
-                submit_rc = sp_job_submit_block(&s->pool->job, &j, &s->pool->rpc,
-                                                my_en1, sizeof(my_en1), r.en2,
-                                                r.en2_len, r.ntime, r.nonce,
-                                                r.version, err, sizeof(err));
-                if (submit_rc == SP_SUBMIT_OK) {
-                    SP_LOGI(s->pool->log,
-                            "block submitted coin=%s height=%llu worker=%s",
-                            s->pool->coin->symbol, (unsigned long long)j.height,
-                            my_worker);
-                } else if (submit_rc == SP_SUBMIT_DUPLICATE) {
-                    SP_LOGI(s->pool->log,
-                            "block already known coin=%s height=%llu worker=%s",
-                            s->pool->coin->symbol, (unsigned long long)j.height,
-                            my_worker);
-                } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
-                    SP_LOGW(s->pool->log,
-                            "block orphaned coin=%s height=%llu hash=%s worker=%s: %s",
-                            s->pool->coin->symbol, (unsigned long long)j.height,
-                            hash_hex, my_worker, err);
-                } else {
-                    SP_LOGW(s->pool->log, "block submit failed coin=%s: %s",
-                            s->pool->coin->symbol, err);
+            struct sp_block_candidate cand;
+            char berr[256];
+
+            if (sp_job_build_block(&s->pool->job, jp, my_en1, sizeof(my_en1),
+                                   r.en2, r.en2_len, r.ntime, r.nonce, r.version,
+                                   &cand, berr, sizeof(berr)) == 0) {
+                SP_LOGI(s->pool->log,
+                        "block found coin=%s height=%llu hash=%s worker=%s: queued",
+                        s->pool->coin->symbol, (unsigned long long)cand.height,
+                        cand.hash, my_worker);
+                sp_pool_submit_block(s->pool, &cand, my_worker);
+            } else {
+                /* Even when the template is gone, keep the find visible. */
+                SP_LOGE(s->pool->log,
+                        "block found but not assemblable coin=%s height=%llu worker=%s: %s",
+                        s->pool->coin->symbol, (unsigned long long)jp->height,
+                        my_worker, berr);
+                record_block(s->pool, jp, &r, 0, my_worker);
+                if (s->pool->db != NULL) {
+                    sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
+                                       s->pool->coin->symbol, jp->height,
+                                       jp->network_difficulty, my_worker, "failed",
+                                       0.0, hash_hex);
                 }
-            }
-            if (submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE) {
-                status = "submitted";
-            } else if (submit_rc == SP_SUBMIT_INCONCLUSIVE) {
-                status = "orphaned";
-            }
-            record_block(s->pool, &j, &r,
-                         submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE,
-                         my_worker);
-            SP_LOGI(s->pool->log,
-                    "block found coin=%s height=%llu hash=%s submitted=%d status=%s worker=%s",
-                    s->pool->coin->symbol, (unsigned long long)j.height, hash_hex,
-                    submit_rc == SP_SUBMIT_OK || submit_rc == SP_SUBMIT_DUPLICATE,
-                    status, my_worker);
-            if (s->pool->db != NULL) {
-                sp_db_record_block(s->pool->db, s->pool->coin->pool_id,
-                                   s->pool->coin->symbol, j.height,
-                                   j.network_difficulty, my_worker, status, 0.0,
-                                   hash_hex);
             }
         }
     }
+    TM_MARK(SP_TM_SHARE_DB);
+    TM_END(SP_TM_SHARE_TOTAL);
 }
 
 static void handle_configure(struct sp_session *s, json_object *id, json_object *params)
@@ -1296,7 +1641,7 @@ static void handle_suggest_difficulty(struct sp_session *s, json_object *id,
                 s->difficulty = d;
                 s->difficulty_overridden = 1;
                 pthread_mutex_unlock(&s->pool->sessions_lock);
-                send_set_difficulty(s, d);
+                send_difficulty_update(s, d);
             }
         }
     }
@@ -1379,6 +1724,35 @@ static void session_handle_line(struct sp_session *s, const char *line, size_t l
             s->rate_count = 0;
         }
         if (++s->rate_count > (unsigned)limit) {
+            /* QW-03: during the ramp-up, a fast miner must not be
+             * disconnected. Bump the difficulty (at most once per second) and
+             * drop the excess message; the miner keeps the connection and
+             * converges in seconds instead of dying at the first burst. */
+            int ramp = !s->difficulty_overridden &&
+                       s->pool->coin->vardiff_enabled &&
+                       now - s->connected_at <= SP_RATE_GRACE_SEC;
+            if (ramp) {
+                if (now != s->rate_bump_last) {
+                    struct sp_vardiff_result vr;
+
+                    s->rate_bump_last = now;
+                    if (sp_vardiff_force(&s->vardiff, now, SP_RATE_BUMP_FACTOR,
+                                         &vr) == 1 &&
+                        vr.changed) {
+                        pthread_mutex_lock(&s->pool->sessions_lock);
+                        note_difficulty_change(s, s->difficulty, vr.new_diff);
+                        s->difficulty = vr.new_diff;
+                        pthread_mutex_unlock(&s->pool->sessions_lock);
+                        send_difficulty_update(s, vr.new_diff);
+                        SP_LOGW(s->pool->log,
+                                "rate limit ramp-up coin=%s session=%llu: difficulty %.9g -> %.9g",
+                                s->pool->coin->symbol, (unsigned long long)s->id,
+                                vr.old_diff, vr.new_diff);
+                    }
+                }
+                s->rate_dropped++;
+                return;
+            }
             send_error(s, NULL, 20, "Rate limit exceeded");
             atomic_store(&s->closing, 1);
             return;
@@ -1473,6 +1847,9 @@ static void session_free(struct sp_session *s)
     if (s->fd >= 0) {
         close(s->fd);
     }
+    if (s->wake_fd >= 0) {
+        close(s->wake_fd);
+    }
     free(s->out);
     pthread_mutex_destroy(&s->write_lock);
     free(s);
@@ -1494,7 +1871,7 @@ static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s);
  * (the fd is closed). in_loop sessions are owned by an epoll loop; the rest
  * run on their own thread. */
 static struct sp_session *session_new(struct sp_pool *pool, int fd, int tls,
-                                      int in_loop)
+                                      int in_loop, int sv2)
 {
     struct sp_session *s;
     char ip[64];
@@ -1516,6 +1893,14 @@ static struct sp_session *session_new(struct sp_pool *pool, int fd, int tls,
     s->tls = tls;
     s->pool = pool;
     s->in_loop = in_loop;
+    s->sv2 = sv2;
+    s->wake_fd = -1;
+    if (!in_loop) {
+        /* Thread-owned sessions poll with a timeout: a wakeup fd turns a
+         * queued mining.notify (or any cross-thread write) into an immediate
+         * wakeup instead of waiting for the next poll timeout. */
+        s->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    }
     s->connected_at = time(NULL);
     s->difficulty = pool->coin->initial_difficulty;
     s->version_mask = pool->coin->version_mask;
@@ -1532,7 +1917,10 @@ static struct sp_session *session_new(struct sp_pool *pool, int fd, int tls,
     if (pthread_mutex_init(&s->write_lock, NULL) != 0) {
         /* write_lock was never initialized: do not run session_free
          * (it would destroy an uninitialized mutex). No TLS session
-         * exists yet either. */
+         * exists yet either, but the wake eventfd was already created. */
+        if (s->wake_fd >= 0) {
+            close(s->wake_fd);
+        }
         close(fd);
         free(s);
         return NULL;
@@ -1675,7 +2063,7 @@ static void loop_accept(struct sp_v1_loop *L)
             }
             break;
         }
-        s = session_new(L->pool, fd, 0, 1);
+        s = session_new(L->pool, fd, 0, 1, 0);
         if (s == NULL) {
             continue;
         }
@@ -1835,17 +2223,25 @@ static void *session_thread(void *arg)
 
     while (tls_ok && !atomic_load(&s->closing) &&
            !__atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
-        struct pollfd pfd = {.fd = s->fd, .events = POLLIN};
+        struct pollfd pfd[2] = {
+            {.fd = s->fd, .events = POLLIN},
+            {.fd = s->wake_fd, .events = POLLIN},
+        };
+        nfds_t nfds = s->wake_fd >= 0 ? 2 : 1;
         ssize_t n;
 
         /* Flush output queued by other threads (job broadcaster) and poll with
-         * a short timeout so a queued mining.notify is not delayed: without a
-         * per-session wakeup fd the 250 ms tick is the latency bound. */
+         * a timeout only as a safety net: a queued mining.notify writes the
+         * wake fd, so it is flushed immediately. */
         if (s->tls) {
             session_flush_tls(s);
         }
-        if (poll(&pfd, 1, s->tls ? 250 : 5000) < 0 && errno != EINTR) {
+        if (poll(pfd, nfds, s->tls ? 1000 : 5000) < 0 && errno != EINTR) {
             break;
+        }
+        if (nfds == 2 && (pfd[1].revents & POLLIN) != 0) {
+            session_wake_drain(s);
+            continue; /* flush at the top of the loop */
         }
         if (atomic_load(&s->closing) ||
             __atomic_load_n(&pool->shutdown, __ATOMIC_RELAXED)) {
@@ -1864,7 +2260,7 @@ static void *session_thread(void *arg)
                 break;
             }
         }
-        if ((pfd.revents & POLLIN) == 0 &&
+        if ((pfd[0].revents & POLLIN) == 0 &&
             !(s->tls && s->tls_session != NULL &&
               sp_tls_pending(s->tls_session) > 0)) {
             continue;
@@ -1963,7 +2359,7 @@ static void *sv2_session_thread(void *arg)
 {
     struct sp_session *s = arg;
 
-    (void)sp_sv2_session_run(s->fd, s->pool);
+    (void)sp_sv2_session_run(s->fd, s->pool, s->wake_fd);
     session_unlink_and_release(s->pool, s);
     return NULL;
 }
@@ -2005,7 +2401,7 @@ static void *listen_thread(void *arg)
                 }
                 break;
             }
-            s = session_new(pool, fd, tls, 0);
+            s = session_new(pool, fd, tls, 0, kind == SP_LISTEN_SV2);
             if (s == NULL) {
                 continue;
             }
@@ -2076,6 +2472,181 @@ static int pool_try_add_session(struct sp_pool *pool, struct sp_session *s)
     return rc;
 }
 
+/* Preferred order: lowest priority number first, then highest weight, then
+ * configuration order. The first entry is the primary node. */
+static void pool_nodes_init(struct sp_pool *pool)
+{
+    struct sp_node *nodes = pool->coin->nodes;
+
+    pool->node_count = 0;
+    pool->active_node = -1;
+    for (size_t i = 0; i < pool->coin->node_count; i++) {
+        char err[256];
+
+        if (sp_rpc_init(&pool->rpc_nodes[i], &nodes[i], pool->log, err,
+                        sizeof(err)) != 0) {
+            SP_LOGW(pool->log, "node %s unusable: %s", nodes[i].id, err);
+            continue;
+        }
+        pool->node_order[pool->node_count++] = (int)i;
+    }
+    for (size_t i = 1; i < pool->node_count; i++) {
+        int key = pool->node_order[i];
+        size_t k = i;
+
+        while (k > 0) {
+            int prev = pool->node_order[k - 1];
+            struct sp_node *a = &nodes[prev];
+            struct sp_node *b = &nodes[key];
+            int before = a->priority < b->priority ||
+                         (a->priority == b->priority && a->weight > b->weight) ||
+                         (a->priority == b->priority && a->weight == b->weight &&
+                          prev < key);
+            if (before) {
+                break;
+            }
+            pool->node_order[k] = prev;
+            k--;
+        }
+        pool->node_order[k] = key;
+    }
+    if (pool->node_count > 0) {
+        pool->active_node = pool->node_order[0];
+        pool->rpc = pool->rpc_nodes[pool->active_node];
+        SP_LOGI(pool->log, "node order coin=%s primary=%s nodes=%zu",
+                pool->coin->symbol, nodes[pool->active_node].id, pool->node_count);
+    }
+}
+
+void sp_pool_rpc_copy(struct sp_pool *pool, struct sp_rpc_client *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (pool == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&pool->rpc_lock);
+    if (pool->active_node >= 0 && (size_t)pool->active_node < SP_MAX_NODES) {
+        *out = pool->rpc_nodes[pool->active_node];
+    } else {
+        *out = pool->rpc;
+    }
+    pthread_mutex_unlock(&pool->rpc_lock);
+}
+
+static int node_backoff(const struct sp_node_state *st)
+{
+    int backoff = 30;
+
+    for (int i = 1; i < st->failures && backoff < 600; i++) {
+        backoff *= 2;
+    }
+    return backoff > 600 ? 600 : backoff;
+}
+
+/* Record a transport failure for node_index (or the active node when < 0) and
+ * rotate to the next healthy node. Returns 1 when the active node changed. */
+int sp_pool_node_failed(struct sp_pool *pool, int node_index, const char *reason)
+{
+    int switched = 0;
+    int old = -1;
+    int next = -1;
+    time_t now;
+
+    if (pool == NULL) {
+        return 0;
+    }
+    now = time(NULL);
+    pthread_mutex_lock(&pool->rpc_lock);
+    if (node_index < 0) {
+        node_index = pool->active_node;
+    }
+    if (node_index >= 0 && (size_t)node_index < SP_MAX_NODES) {
+        struct sp_node_state *st = &pool->node_state[node_index];
+
+        st->failures++;
+        st->last_error = now;
+    }
+    if (node_index == pool->active_node && pool->node_count > 1) {
+        size_t pos = 0;
+
+        old = pool->active_node;
+        for (size_t i = 0; i < pool->node_count; i++) {
+            if (pool->node_order[i] == node_index) {
+                pos = i;
+                break;
+            }
+        }
+        for (size_t k = 1; k < pool->node_count; k++) {
+            int cand = pool->node_order[(pos + k) % pool->node_count];
+            struct sp_node_state *cs = &pool->node_state[cand];
+
+            if (cs->failures == 0 || now - cs->last_error >= node_backoff(cs)) {
+                next = cand;
+                break;
+            }
+        }
+        if (next < 0) {
+            next = pool->node_order[(pos + 1) % pool->node_count];
+        }
+        if (next != pool->active_node) {
+            pool->active_node = next;
+            pool->rpc = pool->rpc_nodes[next];
+            pool->node_switches++;
+            switched = 1;
+        }
+    }
+    pthread_mutex_unlock(&pool->rpc_lock);
+    if (switched) {
+        SP_LOGW(pool->log, "node failover coin=%s: %s -> %s (%s)",
+                pool->coin->symbol, pool->coin->nodes[old].id,
+                pool->coin->nodes[next].id, reason != NULL ? reason : "error");
+    }
+    return switched;
+}
+
+void sp_pool_node_ok(struct sp_pool *pool, int node_index)
+{
+    if (pool == NULL || node_index < 0 || (size_t)node_index >= SP_MAX_NODES) {
+        return;
+    }
+    pthread_mutex_lock(&pool->rpc_lock);
+    pool->node_state[node_index].failures = 0;
+    pool->node_state[node_index].last_ok = time(NULL);
+    pthread_mutex_unlock(&pool->rpc_lock);
+}
+
+/* Return to the primary node once it has been down long enough that a retry
+ * is worthwhile. A failed retry simply fails over again on the next refresh. */
+void sp_pool_node_rebalance(struct sp_pool *pool)
+{
+    int primary;
+    int active;
+    time_t last_error;
+    time_t now;
+
+    if (pool == NULL || pool->node_count < 2) {
+        return;
+    }
+    now = time(NULL);
+    pthread_mutex_lock(&pool->rpc_lock);
+    primary = pool->node_order[0];
+    active = pool->active_node;
+    last_error = pool->node_state[primary].last_error;
+    if (active != primary && (last_error == 0 || now - last_error >= 120)) {
+        pool->active_node = primary;
+        pool->rpc = pool->rpc_nodes[primary];
+        pool->node_switches++;
+        pthread_mutex_unlock(&pool->rpc_lock);
+        SP_LOGI(pool->log, "node rebalance coin=%s: retrying primary %s",
+                pool->coin->symbol, pool->coin->nodes[primary].id);
+        return;
+    }
+    pthread_mutex_unlock(&pool->rpc_lock);
+}
+
 int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *coin,
                  struct sp_logger *log, struct sp_db *db, char *err, size_t errcap)
 {
@@ -2108,25 +2679,35 @@ int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *co
     if (pthread_mutex_init(&pool->node_info_lock, NULL) != 0) {
         goto fail_dups;
     }
+    if (pthread_mutex_init(&pool->rpc_lock, NULL) != 0) {
+        goto fail_node_info;
+    }
+    if (pthread_mutex_init(&pool->block_cache_lock, NULL) != 0) {
+        goto fail_rpc_lock;
+    }
     sp_dup_init(&pool->dups);
     if (sp_job_manager_init(&pool->job, coin, log) != 0) {
         snprintf(err, errcap, "job manager init failed");
-        goto fail_node_info;
+        goto fail_block_cache;
     }
     if (coin->test_template.enabled) {
         pool->test_mode = 1;
         if (sp_job_manager_load_static(&pool->job) != 0) {
             snprintf(err, errcap, "invalid test template");
             sp_job_manager_destroy(&pool->job);
-            goto fail_node_info; /* node_info_lock was already initialized */
+            goto fail_block_cache; /* earlier locks are still initialized */
         }
     } else if (coin->node_count == 0) {
         SP_LOGW(log, "no nodes configured for %s; running without RPC", coin->symbol);
-    } else if (sp_rpc_init(&pool->rpc, &coin->nodes[0], log, err, errcap) == 0) {
-        pool->rpc_ok = 1;
-        {
+    } else {
+        struct sp_rpc_client local;
+
+        pool_nodes_init(pool);
+        sp_pool_rpc_copy(pool, &local);
+        if (pool->node_count > 0) {
+            pool->rpc_ok = 1;
             struct json_object *info =
-                sp_rpc_call(&pool->rpc, "getblockchaininfo", "[]", err, errcap);
+                sp_rpc_call(&local, "getblockchaininfo", "[]", err, errcap);
             if (info != NULL) {
                 struct json_object *blocks = NULL;
                 struct json_object *chain = NULL;
@@ -2139,13 +2720,14 @@ int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *co
             } else {
                 SP_LOGW(log, "getblockchaininfo failed coin=%s: %s", coin->symbol, err);
             }
+            if (sp_job_manager_refresh(&pool->job, &local, err, errcap) != 0) {
+                SP_LOGW(log, "initial getblocktemplate failed for %s: %s", coin->symbol,
+                        err);
+                /* Keep running: API still useful, stratum waits for a job. */
+            }
+        } else {
+            SP_LOGW(log, "no usable node for %s; running without RPC", coin->symbol);
         }
-        if (sp_job_manager_refresh(&pool->job, &pool->rpc, err, errcap) != 0) {
-            SP_LOGW(log, "initial getblocktemplate failed for %s: %s", coin->symbol, err);
-            /* Keep running: API still useful, stratum waits for a job. */
-        }
-    } else {
-        SP_LOGW(log, "RPC init failed for %s: %s", coin->symbol, err);
     }
     if (coin->stratum_v2_port != 0) {
         if (sp_sv2_keys_load(cfg->global.stratum_v2_key_dir, &pool->sv2_keys, log,
@@ -2157,6 +2739,10 @@ int sp_pool_init(struct sp_pool *pool, struct sp_config *cfg, struct sp_coin *co
     }
     return 0;
 
+fail_block_cache:
+    pthread_mutex_destroy(&pool->block_cache_lock);
+fail_rpc_lock:
+    pthread_mutex_destroy(&pool->rpc_lock);
 fail_node_info:
     pthread_mutex_destroy(&pool->node_info_lock);
 fail_dups:
@@ -2258,6 +2844,30 @@ fail_current:
 
 int sp_pool_start(struct sp_pool *pool, char *err, size_t errcap)
 {
+    {
+        const char *spool = pool->cfg->global.block_spool_dir;
+        char auto_dir[SP_MAX_PATH];
+        char berr[256];
+
+        if (spool[0] == '\0') {
+            struct stat st;
+
+            if (stat("/var/lib/spiral-pool-c", &st) == 0 &&
+                access("/var/lib/spiral-pool-c", W_OK) == 0) {
+                snprintf(auto_dir, sizeof(auto_dir),
+                         "/var/lib/spiral-pool-c/pending-blocks");
+            } else {
+                snprintf(auto_dir, sizeof(auto_dir), "/tmp/spiral-pool-c-%s",
+                         pool->coin->pool_id);
+            }
+            spool = auto_dir;
+        }
+        if (sp_blocksubmit_start(&pool->block_submit, pool, spool, berr,
+                                 sizeof(berr)) != 0) {
+            SP_LOGW(pool->log, "block submission pipeline disabled: %s", berr);
+            pool->block_submit = NULL;
+        }
+    }
     if (pool->coin->stratum_port != 0) {
         if (v1_loops_start(pool, pool->coin->stratum_port, err, errcap) != 0) {
             return -1;
@@ -2364,6 +2974,10 @@ int sp_pool_stop(struct sp_pool *pool)
     if (!drained) {
         SP_LOGE(pool->log, "shutdown: %zu session(s) still live after 120s", live);
     }
+    if (pool->block_submit != NULL) {
+        sp_blocksubmit_stop(pool->block_submit);
+        pool->block_submit = NULL;
+    }
     return drained;
 }
 
@@ -2394,10 +3008,16 @@ void sp_pool_destroy(struct sp_pool *pool)
         pool->tls_ctx = NULL;
     }
     OPENSSL_cleanse(pool->rpc.password, sizeof(pool->rpc.password));
+    for (size_t i = 0; i < SP_MAX_NODES; i++) {
+        OPENSSL_cleanse(pool->rpc_nodes[i].password,
+                        sizeof(pool->rpc_nodes[i].password));
+    }
     sp_sv2_keys_wipe(&pool->sv2_keys);
     sp_job_manager_destroy(&pool->job);
     free(pool->v1_loops);
     pool->v1_loops = NULL;
+    pthread_mutex_destroy(&pool->block_cache_lock);
+    pthread_mutex_destroy(&pool->rpc_lock);
     pthread_mutex_destroy(&pool->dups_lock);
     pthread_mutex_destroy(&pool->node_info_lock);
     pthread_cond_destroy(&pool->shutdown_cond);
@@ -2408,8 +3028,9 @@ void sp_pool_destroy(struct sp_pool *pool)
 
 int sp_pool_refresh_job(struct sp_pool *pool)
 {
-    char err[256];
-    int rc;
+    char err[256] = "";
+    int rc = -1;
+    int attempts;
 
     if (pool == NULL) {
         return -1;
@@ -2418,19 +3039,47 @@ int sp_pool_refresh_job(struct sp_pool *pool)
         sp_pool_broadcast_job(pool, 1);
         return 0;
     }
-    if (!pool->rpc_ok) {
-        return -1;
+    /* One retry on another node after a transport failure. */
+    attempts = pool->node_count > 1 ? 2 : 1;
+    for (int i = 0; i < attempts; i++) {
+        struct sp_rpc_client rpc;
+        int active;
+
+        sp_pool_rpc_copy(pool, &rpc);
+        if (rpc.host[0] == '\0') {
+            snprintf(err, sizeof(err), "no RPC node configured");
+            break;
+        }
+        pthread_mutex_lock(&pool->rpc_lock);
+        active = pool->active_node;
+        pthread_mutex_unlock(&pool->rpc_lock);
+        rc = sp_job_manager_refresh(&pool->job, &rpc, err, sizeof(err));
+        if (rc >= 0) {
+            sp_pool_node_ok(pool, active);
+            __atomic_store_n(&pool->gbt_failures, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&pool->job_stale, 0, __ATOMIC_RELAXED);
+            pool->rpc_ok = 1;
+            /* Only a changed job invalidates the miners' in-flight work. The
+             * periodic rebroadcast of an unchanged template must not send
+             * clean_jobs=true: miners would drop work they are still hashing
+             * on every interval. */
+            sp_pool_broadcast_job(pool, rc == 0);
+            return 0;
+        }
+        __atomic_add_fetch(&pool->gbt_failures, 1, __ATOMIC_RELAXED);
+        SP_LOGW(pool->log, "job refresh failed coin=%s node=%s: %s",
+                pool->coin->symbol,
+                active >= 0 ? pool->coin->nodes[active].id : "?", err);
+        sp_pool_node_failed(pool, active, err);
     }
-    rc = sp_job_manager_refresh(&pool->job, &pool->rpc, err, sizeof(err));
-    if (rc < 0) {
-        SP_LOGW(pool->log, "job refresh failed coin=%s: %s", pool->coin->symbol, err);
-        return -1;
+    if (__atomic_load_n(&pool->gbt_failures, __ATOMIC_RELAXED) >= 3 &&
+        pool->rpc_ok) {
+        pool->rpc_ok = 0;
+        SP_LOGE(pool->log,
+                "watchdog: %s has no usable node after repeated GBT failures",
+                pool->coin->symbol);
     }
-    /* Only a changed job invalidates the miners' in-flight work. The periodic
-     * rebroadcast of an unchanged template must not send clean_jobs=true:
-     * miners would drop work they are still hashing on every interval. */
-    sp_pool_broadcast_job(pool, rc == 0);
-    return 0;
+    return -1;
 }
 
 void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
@@ -2439,10 +3088,16 @@ void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
     struct sp_session **snap = NULL;
     size_t n = 0;
     size_t cap;
+    size_t line_len = 0;
+    char *line;
 
     if (pool == NULL || sp_job_manager_snapshot(&pool->job, &j) != 0) {
         return;
     }
+    TM_T0();
+    /* One serialization for every session: the notify line only depends on
+     * the job, and a block notify must reach all miners fast. */
+    line = notify_line(&j, clean, &line_len);
     pthread_mutex_lock(&pool->sessions_lock);
     cap = pool->session_count;
     if (cap > 0) {
@@ -2450,10 +3105,23 @@ void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
     }
     if (cap > 0 && snap == NULL) {
         pthread_mutex_unlock(&pool->sessions_lock);
+        free(line);
         return;
     }
     for (struct sp_session *s = pool->sessions; s != NULL && n < cap; s = s->next) {
-        if (!atomic_load(&s->subscribed) || atomic_load(&s->closing)) {
+        if (atomic_load(&s->closing)) {
+            continue;
+        }
+        if (s->sv2) {
+            /* SV2 sessions pull jobs in their own thread: wake the poll now
+             * instead of letting it wait for the 1 s timeout. */
+            if (s->wake_fd >= 0) {
+                s->refs++;
+                snap[n++] = s;
+            }
+            continue;
+        }
+        if (!atomic_load(&s->subscribed)) {
             continue;
         }
         if (s->tls && !atomic_load_explicit(&s->tls_ready, memory_order_acquire)) {
@@ -2465,10 +3133,16 @@ void sp_pool_broadcast_job(struct sp_pool *pool, int clean)
     pthread_mutex_unlock(&pool->sessions_lock);
 
     for (size_t i = 0; i < n; i++) {
-        send_notify(snap[i], &j, clean);
+        if (snap[i]->sv2) {
+            session_wake(snap[i]);
+        } else if (line != NULL) {
+            (void)session_raw_write(snap[i], line, line_len, "\n", 1);
+        }
         session_put_ref(pool, snap[i]);
     }
+    free(line);
     free(snap);
+    TM_MARK(SP_TM_BROADCAST);
 }
 
 void sp_pool_stats_get(struct sp_pool *pool, struct sp_pool_stats *out)
@@ -2492,23 +3166,21 @@ void sp_pool_stats_get(struct sp_pool *pool, struct sp_pool_stats *out)
     out->started = pool->started;
     {
         time_t now = time(NULL);
+        /* Exact windows from the one-second buckets (no ring truncation). */
+        sp_share_buckets_sum(pool->share_buckets, SP_SHARE_WINDOW_SEC, now, 60,
+                             &out->d1, &out->n1);
+        sp_share_buckets_sum(pool->share_buckets, SP_SHARE_WINDOW_SEC, now, 300,
+                             &out->d5, &out->n5);
+        sp_share_buckets_sum(pool->share_buckets, SP_SHARE_WINDOW_SEC, now, 900,
+                             &out->d15, &out->n15);
+        /* Best/last values still come from the sample ring. */
         for (size_t i = 0; i < pool->share_sample_count; i++) {
             const struct sp_share_sample *smp = &pool->share_samples[i];
             time_t age = now - smp->when;
             if (age < 0) {
                 age = 0;
             }
-            if (age <= 60) {
-                out->d1 += smp->difficulty;
-                out->n1++;
-            }
-            if (age <= 300) {
-                out->d5 += smp->difficulty;
-                out->n5++;
-            }
             if (age <= 900) {
-                out->d15 += smp->difficulty;
-                out->n15++;
                 if (smp->actual_difficulty > out->best_share) {
                     out->best_share = smp->actual_difficulty;
                 }
@@ -2524,11 +3196,59 @@ void sp_pool_stats_get(struct sp_pool *pool, struct sp_pool_stats *out)
     pthread_mutex_unlock(&pool->stats_lock);
     pthread_mutex_lock(&pool->sessions_lock);
     out->connections = pool->session_count;
+    for (struct sp_session *s = pool->sessions; s != NULL; s = s->next) {
+        if (atomic_load(&s->authorized)) {
+            out->workers++;
+        }
+    }
     pthread_mutex_unlock(&pool->sessions_lock);
     if (sp_job_manager_snapshot(&pool->job, &j) == 0) {
         out->height = j.height;
         out->network_difficulty = j.network_difficulty;
         snprintf(out->last_job_id, sizeof(out->last_job_id), "%s", j.id);
+    }
+}
+
+double sp_hashrate_from_window(double difficulty_sum, double window_seconds)
+{
+    if (!(window_seconds > 0) || !(difficulty_sum > 0)) {
+        return 0;
+    }
+    return difficulty_sum * 4294967296.0 / window_seconds;
+}
+
+void sp_pool_stats_hashrate(const struct sp_pool_stats *st, double *hashrate,
+                            double *sps)
+{
+    double hr = 0;
+    double rate = 0;
+
+    if (st == NULL) {
+        if (hashrate != NULL) {
+            *hashrate = 0;
+        }
+        if (sps != NULL) {
+            *sps = 0;
+        }
+        return;
+    }
+    /* Prefer the shortest non-empty window: it reacts fastest and every
+     * share is weighted by the difficulty it was validated at. */
+    if (st->n1 > 0) {
+        hr = sp_hashrate_from_window(st->d1, 60);
+        rate = (double)st->n1 / 60.0;
+    } else if (st->n5 > 0) {
+        hr = sp_hashrate_from_window(st->d5, 300);
+        rate = (double)st->n5 / 300.0;
+    } else if (st->n15 > 0) {
+        hr = sp_hashrate_from_window(st->d15, 900);
+        rate = (double)st->n15 / 900.0;
+    }
+    if (hashrate != NULL) {
+        *hashrate = hr;
+    }
+    if (sps != NULL) {
+        *sps = rate;
     }
 }
 

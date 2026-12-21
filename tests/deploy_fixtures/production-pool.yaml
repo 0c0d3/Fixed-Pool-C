@@ -1,0 +1,41 @@
+# Test fixture only: not a real config. The passwords are sentinels used by
+# tests/production_test.sh to prove the deployment scripts never print them.
+version: 1
+
+global:
+  log_level: info
+  api_enabled: true
+  api_port: 18092
+  api_bind_address: 127.0.0.1
+
+database:
+  enabled: true
+  host: 127.0.0.1
+  port: 5432
+  user: spuser
+  password: "DB_SECRET_SENTINEL"
+  database: spiral_test
+  sslMode: disable
+
+coins:
+  - symbol: DGB
+    pool_id: dgb_test
+    enabled: true
+    address: "DTestWalletAddress"
+    coinbase_text: "Test Pool"
+    stratum:
+      port: 13334
+      extranonce2_size: 8
+      difficulty:
+        initial: 5000
+      connection:
+        maxConnections: 8
+      job_rebroadcast: 30s
+    nodes:
+      - id: primary
+        host: 127.0.0.1
+        port: 14022
+        user: rpcuser
+        password: "SUPER_SECRET_POOL_PASSWORD"
+        priority: 0
+        weight: 1

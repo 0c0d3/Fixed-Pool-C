@@ -571,6 +571,12 @@ void sp_job_manager_destroy(struct sp_job_manager *jm)
     if (jm == NULL) {
         return;
     }
+    for (size_t i = 0; i < SP_JOB_HISTORY; i++) {
+        if (jm->history[i].gbt != NULL) {
+            json_object_put(jm->history[i].gbt);
+            jm->history[i].gbt = NULL;
+        }
+    }
     if (jm->gbt != NULL) {
         json_object_put(jm->gbt);
         jm->gbt = NULL;
@@ -653,6 +659,33 @@ int sp_job_manager_snapshot(struct sp_job_manager *jm, struct sp_job *out)
     if (jm->has_job) {
         *out = jm->current;
         rc = 0;
+    }
+    pthread_rwlock_unlock(&jm->lock);
+    return rc;
+}
+
+int sp_job_manager_snapshot_cached(struct sp_job_manager *jm, struct sp_job *cache,
+                                   uint64_t *cache_seq, int *cache_valid)
+{
+    int rc = -1;
+
+    if (jm == NULL || cache == NULL || cache_seq == NULL || cache_valid == NULL) {
+        return -1;
+    }
+    pthread_rwlock_rdlock(&jm->lock);
+    if (jm->has_job) {
+        if (*cache_valid && *cache_seq == jm->current.seq) {
+            /* `created` is advanced in place when the template is unchanged
+             * (poll timer), without a seq bump: refresh it so a hit stays
+             * byte-identical to a fresh snapshot. */
+            cache->created = jm->current.created;
+            rc = 0; /* same job: no 9.6 KiB copy */
+        } else {
+            *cache = jm->current;
+            *cache_seq = jm->current.seq;
+            *cache_valid = 1;
+            rc = 0;
+        }
     }
     pthread_rwlock_unlock(&jm->lock);
     return rc;
@@ -841,6 +874,7 @@ static int build_gbt_job(struct sp_job_manager *jm, json_object *res, struct sp_
     j->nbits = nbits;
     j->ntime = ntime;
     j->height = height;
+    j->coinbase_value = value;
     j->created = time(NULL);
     j->seq = ++jm->seq;
     snprintf(j->id, sizeof(j->id), "%016" PRIx64, j->seq);
@@ -1181,6 +1215,21 @@ int sp_job_manager_refresh(struct sp_job_manager *jm, struct sp_rpc_client *rpc,
         unchanged = 1;
     }
     if (!unchanged) {
+        if (jm->has_job) {
+            /* Keep the replaced job and its template: a share validated
+             * against it can still be a valid block after this refresh. */
+            struct sp_job_history_entry *h = &jm->history[jm->history_next];
+
+            if (h->gbt != NULL) {
+                json_object_put(h->gbt);
+            }
+            h->job = jm->current;
+            h->gbt = jm->gbt != NULL ? json_object_get(jm->gbt) : NULL;
+            jm->history_next = (jm->history_next + 1) % SP_JOB_HISTORY;
+            if (jm->history_count < SP_JOB_HISTORY) {
+                jm->history_count++;
+            }
+        }
         if (jm->gbt != NULL) {
             json_object_put(jm->gbt);
         }
@@ -1221,10 +1270,106 @@ int sp_submitblock_result(const char *node_result)
     return SP_SUBMIT_ERROR;
 }
 
-int sp_job_submit_block(struct sp_job_manager *jm, const struct sp_job *validated,
-                        struct sp_rpc_client *rpc, const uint8_t *en1, size_t en1_len,
-                        const uint8_t *en2, size_t en2_len, uint32_t ntime,
-                        uint32_t nonce, uint32_t version, char *err, size_t errcap)
+int sp_job_manager_template_for(struct sp_job_manager *jm,
+                                const struct sp_job *validated, struct sp_job *j,
+                                struct json_object **gbt)
+{
+    if (jm == NULL || validated == NULL || j == NULL || gbt == NULL) {
+        return -1;
+    }
+    *gbt = NULL;
+    pthread_rwlock_rdlock(&jm->lock);
+    if (jm->has_job && jm->gbt != NULL && jm->current.seq == validated->seq &&
+        strcmp(jm->current.id, validated->id) == 0) {
+        *j = jm->current;
+        *gbt = json_object_get(jm->gbt);
+        pthread_rwlock_unlock(&jm->lock);
+        return 0;
+    }
+    for (size_t i = 0; i < jm->history_count; i++) {
+        struct sp_job_history_entry *h = &jm->history[i];
+
+        if (h->gbt != NULL && h->job.seq == validated->seq &&
+            strcmp(h->job.id, validated->id) == 0) {
+            *j = h->job;
+            *gbt = json_object_get(h->gbt);
+            pthread_rwlock_unlock(&jm->lock);
+            return 0;
+        }
+    }
+    pthread_rwlock_unlock(&jm->lock);
+    return -1;
+}
+
+void sp_block_candidate_free(struct sp_block_candidate *c)
+{
+    if (c != NULL) {
+        free(c->block_hex);
+        c->block_hex = NULL;
+    }
+}
+
+int sp_submit_block_hex(struct sp_rpc_client *rpc, const char *block_hex,
+                        char *node_result, size_t node_result_cap,
+                        char *err, size_t errcap)
+{
+    char *params;
+    size_t hex_len;
+    json_object *res;
+    int rc = SP_SUBMIT_ERROR;
+
+    if (node_result != NULL && node_result_cap > 0) {
+        node_result[0] = '\0';
+    }
+    if (rpc == NULL || block_hex == NULL) {
+        snprintf(err, errcap, "invalid submitblock arguments");
+        return SP_SUBMIT_ERROR;
+    }
+    hex_len = strlen(block_hex);
+    params = malloc(hex_len + 8);
+    if (params == NULL) {
+        snprintf(err, errcap, "out of memory");
+        return SP_SUBMIT_ERROR;
+    }
+    snprintf(params, hex_len + 8, "[\"%s\"]", block_hex);
+    res = sp_rpc_call(rpc, "submitblock", params, err, errcap);
+    free(params);
+    if (res == NULL) {
+        /* result:null means the node accepted the block; a transport or
+         * JSON-RPC error leaves err set. */
+        if (err[0] != '\0') {
+            return SP_SUBMIT_ERROR;
+        }
+        return SP_SUBMIT_OK;
+    }
+    if (json_object_is_type(res, json_type_string)) {
+        const char *raw = json_object_get_string(res);
+
+        if (node_result != NULL && node_result_cap > 0) {
+            snprintf(node_result, node_result_cap, "%s", raw);
+        }
+        rc = sp_submitblock_result(raw);
+        if (rc == SP_SUBMIT_INCONCLUSIVE) {
+            snprintf(err, errcap,
+                     "submitblock inconclusive (valid block, not best chain)");
+        } else if (rc == SP_SUBMIT_DUPLICATE) {
+            snprintf(err, errcap, "submitblock duplicate (block already known)");
+        } else {
+            snprintf(err, errcap, "submitblock rejected: %s", raw);
+            rc = SP_SUBMIT_ERROR;
+        }
+        json_object_put(res);
+        return rc;
+    }
+    json_object_put(res);
+    return SP_SUBMIT_OK;
+}
+
+int sp_job_build_block(struct sp_job_manager *jm, const struct sp_job *validated,
+                       const uint8_t *en1, size_t en1_len, const uint8_t *en2,
+                       size_t en2_len, uint32_t ntime, uint32_t nonce,
+                       uint32_t version, struct sp_block_candidate *out,
+                       char *err, size_t errcap)
 {
     struct sp_job j;
     json_object *gbt = NULL;
@@ -1239,26 +1384,20 @@ int sp_job_submit_block(struct sp_job_manager *jm, const struct sp_job *validate
     char *block_hex = NULL;
     size_t block_cap;
     size_t block_len = 0;
-    size_t hex_len;
-    char *params = NULL;
     json_object *txs = NULL;
     size_t tx_count = 0;
-    json_object *res = NULL;
+    uint8_t header_hash[SP_SHA256_LEN];
+    struct sp_target header_target;
     int rc = -1;
 
-    if (jm == NULL || rpc == NULL || validated == NULL) {
+    if (jm == NULL || validated == NULL || out == NULL) {
         return -1;
     }
-    pthread_rwlock_rdlock(&jm->lock);
-    if (!jm->has_job || jm->gbt == NULL || jm->current.seq != validated->seq ||
-        strcmp(jm->current.id, validated->id) != 0) {
-        pthread_rwlock_unlock(&jm->lock);
-        snprintf(err, errcap, "stale job (no longer current)");
+    memset(out, 0, sizeof(*out));
+    if (sp_job_manager_template_for(jm, validated, &j, &gbt) != 0 || gbt == NULL) {
+        snprintf(err, errcap, "stale job (template no longer available)");
         return -1;
     }
-    j = *validated;
-    gbt = json_object_get(jm->gbt);
-    pthread_rwlock_unlock(&jm->lock);
 
     if (sp_build_coinbase(j.coinb1, j.coinb1_len, en1, en1_len, en2, en2_len,
                           j.coinb2, j.coinb2_len, coinbase, sizeof(coinbase),
@@ -1320,47 +1459,44 @@ int sp_job_submit_block(struct sp_job_manager *jm, const struct sp_job *validate
         block_len += n;
     }
     sp_hex_encode(block, block_len, block_hex);
-    hex_len = block_len * 2;
-    params = malloc(hex_len + 8);
-    if (params == NULL) {
-        snprintf(err, errcap, "out of memory");
+    if (sp_hash_header(header, header_hash) != 0) {
+        snprintf(err, errcap, "header hash failed");
         goto done;
     }
-    snprintf(params, hex_len + 8, "[\"%s\"]", block_hex);
-
-    res = sp_rpc_call(rpc, "submitblock", params, err, errcap);
-    if (res == NULL) {
-        /* result:null means the node accepted the block; a transport or
-         * JSON-RPC error leaves err set. */
-        if (err[0] != '\0') {
-            goto done;
-        }
-        rc = SP_SUBMIT_OK;
-        goto done;
-    }
-    if (json_object_is_type(res, json_type_string)) {
-        const char *node_result = json_object_get_string(res);
-        rc = sp_submitblock_result(node_result);
-        if (rc == SP_SUBMIT_INCONCLUSIVE) {
-            snprintf(err, errcap,
-                     "submitblock inconclusive (valid block, not best chain)");
-        } else if (rc == SP_SUBMIT_DUPLICATE) {
-            snprintf(err, errcap, "submitblock duplicate (block already known)");
-        } else {
-            snprintf(err, errcap, "submitblock rejected: %s", node_result);
-            rc = SP_SUBMIT_ERROR;
-        }
-        goto done;
-    }
-    rc = SP_SUBMIT_OK;
+    sp_hash_to_target(header_hash, &header_target);
+    out->height = j.height;
+    out->network_difficulty = j.network_difficulty;
+    out->coinbase_value = j.coinbase_value;
+    sp_hex_encode(header_target.be, SP_SHA256_LEN, out->hash);
+    snprintf(out->prevhash, sizeof(out->prevhash), "%s", j.prevhash_hex);
+    out->ntime = ntime;
+    snprintf(out->template_id, sizeof(out->template_id), "%s", j.id);
+    out->found_at = (int64_t)time(NULL);
+    out->block_hex = block_hex;
+    block_hex = NULL;
+    rc = 0;
 
 done:
-    if (res != NULL) {
-        json_object_put(res);
-    }
-    free(params);
     free(block_hex);
     free(block);
     json_object_put(gbt);
+    return rc;
+}
+
+int sp_job_submit_block(struct sp_job_manager *jm, const struct sp_job *validated,
+                        struct sp_rpc_client *rpc, const uint8_t *en1, size_t en1_len,
+                        const uint8_t *en2, size_t en2_len, uint32_t ntime,
+                        uint32_t nonce, uint32_t version, char *err, size_t errcap)
+{
+    struct sp_block_candidate cand;
+    int rc;
+
+    rc = sp_job_build_block(jm, validated, en1, en1_len, en2, en2_len, ntime, nonce,
+                            version, &cand, err, errcap);
+    if (rc != 0) {
+        return SP_SUBMIT_ERROR;
+    }
+    rc = sp_submit_block_hex(rpc, cand.block_hex, NULL, 0, err, errcap);
+    sp_block_candidate_free(&cand);
     return rc;
 }

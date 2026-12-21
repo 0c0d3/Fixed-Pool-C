@@ -101,6 +101,25 @@ class Client:
             self.sock.settimeout(old)
         return msgs
 
+    def drain_for(self, seconds):
+        """Read for a fixed wall-clock interval (periodic notifies would keep
+        an idle-timeout drain alive forever)."""
+        end = time.time() + seconds
+        msgs = []
+        old = self.sock.gettimeout()
+        self.sock.settimeout(0.2)
+        try:
+            while time.time() < end:
+                try:
+                    msgs.append(self.read_line())
+                except (socket.timeout, TimeoutError):
+                    continue
+                except (EOFError, OSError):
+                    break
+        finally:
+            self.sock.settimeout(old)
+        return msgs
+
     def read_until(self, pred, timeout=5):
         end = time.time() + timeout
         while time.time() < end:
@@ -160,6 +179,7 @@ def submit_shares(c, en1, notify, count, pause=0.25):
     diffs = []
     nonce_start = 0
     rid = 100
+    expect_notify = False
     for _ in range(count):
         nonce = mine(en1, prevh, ntime, 0, net_target, True, nonce_start)
         nonce_start = nonce + 1
@@ -170,6 +190,11 @@ def submit_shares(c, en1, notify, count, pause=0.25):
             m = c.read_line()
             if m.get("method") == "mining.set_difficulty":
                 diffs.append(m["params"][0])
+                expect_notify = True
+            elif expect_notify:
+                check(m.get("method") == "mining.notify",
+                      "mining.notify follows every set_difficulty (clean=false)")
+                expect_notify = False
             elif m.get("id") == rid:
                 if m.get("result") is not True:
                     raise RuntimeError(f"share rejected: {m}")
@@ -178,6 +203,11 @@ def submit_shares(c, en1, notify, count, pause=0.25):
     for m in c.drain(1.0):
         if m.get("method") == "mining.set_difficulty":
             diffs.append(m["params"][0])
+            expect_notify = True
+        elif expect_notify:
+            check(m.get("method") == "mining.notify",
+                  "mining.notify follows every set_difficulty (clean=false)")
+            expect_notify = False
     return diffs
 
 
@@ -200,6 +230,31 @@ def vardiff_phase(port):
         changed = [d for d in all_diffs if d != manual]
         check(not changed, f"vardiff never changes the manual d= difficulty "
                            f"(got {changed})")
+    finally:
+        c.close()
+
+
+def rate_limit_phase(port):
+    """QW-03: a burst above rateLimit during the ramp-up must raise the
+    difficulty instead of killing the session."""
+    c, en1, notify, diffs = open_session(port, "x")
+    base = diffs[-1] if diffs else 0
+    try:
+        for i in range(400):
+            c.send({"id": 1000 + i, "method": "mining.ping", "params": []})
+        msgs = c.drain_for(3.0)
+        raised = [m["params"][0] for m in msgs
+                  if m.get("method") == "mining.set_difficulty"]
+        check(bool(raised) and raised[-1] > base,
+              f"rate-limit ramp-up raises difficulty instead of closing "
+              f"(base={base}, new={raised[-1] if raised else None})")
+        alive = False
+        try:
+            r = c.request("mining.ping", [])
+            alive = r.get("result") == "pong"
+        except (EOFError, OSError, TimeoutError):
+            alive = False
+        check(alive, "session survives a >rateLimit burst during ramp-up")
     finally:
         c.close()
 
@@ -359,6 +414,29 @@ def main():
         check(res.get("result") is True and res.get("error") is None,
               "duplicate share acknowledged without crediting")
 
+        # The ack must not restart the same search space: a clean job that is
+        # identical to the running one makes a deterministic ASIC scan
+        # re-find the same share at the same nonce forever (production XEC
+        # duplicate loop). At most one nudge is allowed, and it must change
+        # the search space (new job id or ntime).
+        trailing = c.drain_for(0.5)
+        clean = [m for m in trailing
+                 if m.get("method") == "mining.notify" and m["params"][8]]
+        check(len(clean) <= 1, f"at most one clean job after a duplicate ack "
+                               f"(got {len(clean)})")
+        for m in clean:
+            n = m["params"]
+            check(n[0] != job_id or int(n[7], 16) != ntime_val,
+                  "duplicate nudge changes the search space (job id or ntime)")
+        # Replaying the same cached share must not produce more clean jobs.
+        for _ in range(3):
+            res = c.request("mining.submit", sub_params)
+            check(res.get("result") is True, "repeated duplicate still acked")
+            trailing = c.drain_for(0.3)
+            clean = [m for m in trailing
+                     if m.get("method") == "mining.notify" and m["params"][8]]
+            check(not clean, "repeated duplicate does not restart work")
+
         bad_nonce = mine(EN1, prevh, ntime_val, share_target, net_target, False)
         res = c.request("mining.submit",
                         ["test.rig", job_id, EN2, ntime, f"{bad_nonce:08x}"])
@@ -432,6 +510,7 @@ def main():
         check(proc.poll() is None, "server survives broadcast/unlink stress")
 
         vardiff_phase(port)
+        rate_limit_phase(port)
     finally:
         proc.terminate()
         try:

@@ -88,6 +88,11 @@ int sp_share_merkle_root(const struct sp_job *job, const uint8_t *en1,
 /* Difficulty -> 256-bit target: target = maxTarget / difficulty. */
 int sp_difficulty_to_target(double difficulty, struct sp_target *out);
 
+/* Whether a rejected share with this Stratum code should count towards the
+ * IP ban. Low-difficulty (23) and stale/job-not-found (21) shares are honest
+ * miner behaviour around a retarget or a job switch, not abuse. */
+int sp_share_error_counts_for_ban(int rc);
+
 /* Record an accepted share; returns 1 if it was already seen (duplicate).
  * The _ex variant prefixes extra bytes (e.g. extranonce1) to the key; the
  * caller must serialise access to the set (pool-level dedup is shared). */

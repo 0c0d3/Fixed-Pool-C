@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,6 +193,7 @@ int main(int argc, char **argv)
     const char *identity = "worker.rig";
     int extended = 0;
     int nx3 = 0;
+    int idle_seconds = 0;
     struct client c;
     int rc = 1;
     uint32_t channel_id = 0;
@@ -226,6 +228,8 @@ int main(int argc, char **argv)
             nx3 = 2;
         } else if (strcmp(argv[i], "--url") == 0 && i + 1 < argc) {
             url = argv[++i];
+        } else if (strcmp(argv[i], "--idle") == 0 && i + 1 < argc) {
+            idle_seconds = atoi(argv[++i]);
         }
     }
     if (url != NULL) {
@@ -406,6 +410,60 @@ int main(int argc, char **argv)
             fprintf(stderr, "sv2 client: channel/job setup incomplete\n");
             goto done;
         }
+    }
+
+    /* Idle mode for latency tests: keep the session open and timestamp every
+     * new job received, so an external harness can measure wake-to-delivery
+     * on an otherwise idle connection. */
+    if (idle_seconds > 0) {
+        struct timespec ts;
+        double deadline;
+
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        deadline = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9 +
+                   (double)idle_seconds;
+        printf("sv2 client: idle ready\n");
+        fflush(stdout);
+        for (;;) {
+            struct pollfd pfd = {.fd = c.fd, .events = POLLIN};
+            uint8_t type;
+            uint8_t *pl;
+            size_t plen;
+            double now;
+            int pr;
+
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            now = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+            if (now >= deadline) {
+                break;
+            }
+            pr = poll(&pfd, 1, 200);
+            if (pr < 0 && errno != EINTR) {
+                break;
+            }
+            if (pr <= 0) {
+                continue;
+            }
+            if (recv_msg(&c, &type, &pl, &plen) != 0) {
+                break;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            now = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+            if (type == SP_SV2_MSG_NEW_MINING_JOB) {
+                struct sp_sv2_new_job nj;
+                if (sp_sv2_decode_new_job(pl, plen, &nj) == 0) {
+                    printf("sv2 client: job %u at %.6f\n", nj.job_id, now);
+                    fflush(stdout);
+                }
+            } else if (type == SP_SV2_MSG_NEW_EXTENDED_MINING_JOB) {
+                struct sp_sv2_new_extended_job ej;
+                if (sp_sv2_decode_new_extended_job(pl, plen, &ej) == 0) {
+                    printf("sv2 client: job %u at %.6f\n", ej.job_id, now);
+                    fflush(stdout);
+                }
+            }
+        }
+        goto done;
     }
 
     /* Build merkle root and mine */

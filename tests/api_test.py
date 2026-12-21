@@ -153,10 +153,28 @@ def main():
         check(wait_api(api_port, proc), "API listens on configured IPv4 address")
         status, body, headers = get(f"http://127.0.0.1:{api_port}/api/pools")
         check(status == 200, "GET /api/pools without token -> 200")
+        try:
+            pools = json.loads(body).get("pools") or [{}]
+            check(pools[0].get("explorerUrl") == "https://explorer.e.cash/",
+                  "/api/pools exposes the default XEC explorer URL")
+        except ValueError:
+            check(False, "/api/pools returns JSON")
         check("Access-Control-Allow-Origin" not in headers,
               "no CORS header by default")
         status, _, _ = get(f"http://127.0.0.1:{api_port}/health")
         check(status == 200, "GET /health public")
+        status, _, _ = get(f"http://127.0.0.1:{api_port}/live")
+        check(status == 200, "GET /live public")
+        status, _, _ = get(f"http://127.0.0.1:{api_port}/ready")
+        check(status == 200, "GET /ready public")
+        status, body, _ = get(f"http://127.0.0.1:{api_port}/metrics")
+        text = body.decode("utf-8", "replace")
+        check(status == 200 and "sp_shares_total{" in text and
+              "sp_job_age_seconds{" in text and "sp_rpc_up{" in text,
+              "GET /metrics exposes Prometheus metrics")
+        lines_ok = all(" " in line for line in text.splitlines()
+                       if line and not line.startswith("#"))
+        check(lines_ok, "/metrics lines are name/labels/value")
         status, body, _ = get(f"http://127.0.0.1:{api_port}/dashboard.html")
         check(status == 200 and b"ok" in body, "dashboard file served")
         if have_symlink:

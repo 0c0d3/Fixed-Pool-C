@@ -196,7 +196,9 @@ int sp_target_meets(const uint8_t hash[SP_SHA256_LEN], const struct sp_target *t
 double sp_target_difficulty(const struct sp_target *t)
 {
     long double value = 0.0L;
-    long double max_target = 65535.0L * powl(2.0L, 208.0L);
+    /* 65535 * 2^208, exact: see sp_difficulty_to_target. Avoids a powl()
+     * call on every share. */
+    const long double max_target = 0xffffp208L;
 
     if (t == NULL) {
         return 0.0;

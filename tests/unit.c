@@ -1,18 +1,30 @@
+#include <dirent.h>
 #include <fcntl.h>
 #include <json-c/json.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+#include <zmq.h>
 
 #include "config.h"
 #include "crypto.h"
+#include "explorer.h"
 #include "job.h"
 #include "log.h"
 #include "share.h"
+#include "stratum.h"
 #include "sv2.h"
 #include "sv2_noise.h"
 #include "vardiff.h"
+#include "zmq_sub.h"
 
 static int failures;
 
@@ -320,17 +332,17 @@ static void test_vardiff(void)
     CHECK(v.last_diff == 1.0);
     CHECK(r.changed == 0);
 
-    /* fast shares: rise after the warm-up, then clamp at maxDiff */
+    /* fast shares: rise after the count-based early retarget, then clamp */
     sp_vardiff_init(&v, 1, 0.001, 100.0, 10, 5, 1.0);
     CHECK(sp_vardiff_on_share(&v, t0, 0, &r) == 0);
     CHECK(sp_vardiff_on_share(&v, t0 + 1, 0, &r) == 0);
     CHECK(sp_vardiff_on_share(&v, t0 + 2, 0, &r) == 0);
-    CHECK(sp_vardiff_on_share(&v, t0 + 3, 0, &r) == 0); /* warm-up not reached */
-    CHECK(v.last_diff == 1.0);
-    CHECK(sp_vardiff_on_share(&v, t0 + 10, 0, &r) == 1);
+    /* 4 shares in 3 s: 4x the expected count for retargetTime 5 / target 10,
+     * so the retarget happens immediately instead of waiting 5 s. */
+    CHECK(sp_vardiff_on_share(&v, t0 + 3, 0, &r) == 1);
     CHECK(r.changed == 1 && r.new_diff > 1.0);
-    CHECK(sp_vardiff_on_share(&v, t0 + 11, 0, &r) == 0); /* retarget gate */
-    for (int i = 12; i < 300; i++) {
+    CHECK(sp_vardiff_on_share(&v, t0 + 4, 0, &r) == 0); /* window reset */
+    for (int i = 5; i < 300; i++) {
         (void)sp_vardiff_on_share(&v, t0 + i, 0, &r);
     }
     CHECK(v.last_diff == 100.0);
@@ -349,6 +361,135 @@ static void test_vardiff(void)
     }
     CHECK(v.last_diff == 4.0);
     CHECK(r.changed == 0);
+}
+
+static void test_vardiff_ramp(void)
+{
+    struct sp_vardiff_state v;
+    struct sp_vardiff_result r;
+    const time_t t0 = 5000;
+    double first;
+
+    /* ASIC on a tiny starting difficulty: hundreds of shares in one second.
+     * The ramp cap (x16) plus count-based retarget must move it by orders of
+     * magnitude without waiting retargetTime. */
+    sp_vardiff_init(&v, 1, 0.001, 1e9, 10, 60, 0.001);
+    first = v.last_diff;
+    for (int i = 0; i < 400; i++) {
+        (void)sp_vardiff_on_share(&v, t0, 0, &r);
+    }
+    CHECK(v.last_diff > first * 100.0);
+    CHECK(v.last_diff <= 1e9);
+
+    /* Forced bump used by the rate-limit guard. */
+    sp_vardiff_init(&v, 1, 0.001, 1e9, 10, 60, 0.001);
+    CHECK(sp_vardiff_force(&v, t0, 64.0, &r) == 1);
+    CHECK(r.changed == 1);
+    CHECK(fabs(r.new_diff - 0.064) < 1e-12);
+    CHECK(fabs(v.last_diff - 0.064) < 1e-12);
+    /* Manual difficulty: no vardiff activity at all. */
+    CHECK(sp_vardiff_on_share(&v, t0, 1, &r) == 0);
+}
+
+static void test_hashrate_window(void)
+{
+    struct sp_pool_stats st;
+    double hr = 0;
+    double sps = 0;
+
+    /* Two workers at diff 512 and 4096: the estimate is the weighted sum and
+     * does not depend on the configured initial difficulty. */
+    memset(&st, 0, sizeof(st));
+    st.d1 = 512.0 + 4096.0;
+    st.n1 = 2;
+    sp_pool_stats_hashrate(&st, &hr, &sps);
+    CHECK(fabs(hr - (512.0 + 4096.0) * 4294967296.0 / 60.0) < 1.0);
+    CHECK(fabs(sps - 2.0 / 60.0) < 1e-12);
+
+    /* Empty 1m window: fall back to 5m, then 15m. */
+    memset(&st, 0, sizeof(st));
+    st.d5 = 1024.0;
+    st.n5 = 1;
+    sp_pool_stats_hashrate(&st, &hr, &sps);
+    CHECK(fabs(hr - 1024.0 * 4294967296.0 / 300.0) < 1.0);
+    CHECK(fabs(sps - 1.0 / 300.0) < 1e-12);
+    memset(&st, 0, sizeof(st));
+    st.d15 = 2048.0;
+    st.n15 = 2;
+    sp_pool_stats_hashrate(&st, &hr, &sps);
+    CHECK(fabs(hr - 2048.0 * 4294967296.0 / 900.0) < 1.0);
+    memset(&st, 0, sizeof(st));
+    sp_pool_stats_hashrate(&st, &hr, &sps);
+    CHECK(hr == 0 && sps == 0);
+    CHECK(sp_hashrate_from_window(0, 60) == 0);
+    CHECK(sp_hashrate_from_window(1, 0) == 0);
+}
+
+static void test_job_history(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    struct sp_job_manager jm;
+    struct sp_job old;
+    struct sp_job got;
+    struct sp_job unknown;
+    struct json_object *gbt = NULL;
+    struct sp_block_candidate cand;
+    char err[256] = "";
+    uint8_t en1[4] = {0xde, 0xad, 0xbe, 0xef};
+    uint8_t en2[8] = {0};
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    sp_config_test_defaults(cfg);
+    CHECK(sp_job_manager_init(&jm, &cfg->coins[0], NULL) == 0);
+    CHECK(sp_job_manager_load_static(&jm) == 0);
+    CHECK(sp_job_manager_snapshot(&jm, &old) == 0);
+
+    /* Simulate a refresh that replaced the job: the old template moves to
+     * the history ring (same bookkeeping sp_job_manager_refresh does). */
+    pthread_rwlock_wrlock(&jm.lock);
+    if (jm.gbt != NULL) {
+        json_object_put(jm.gbt);
+    }
+    jm.gbt = json_object_new_object();
+    json_object_object_add(jm.gbt, "transactions", json_object_new_array());
+    {
+        struct sp_job_history_entry *h = &jm.history[jm.history_next];
+
+        h->job = jm.current;
+        h->gbt = json_object_get(jm.gbt);
+        jm.history_next = (jm.history_next + 1) % SP_JOB_HISTORY;
+        jm.history_count = 1;
+    }
+    jm.current.seq++;
+    snprintf(jm.current.id, sizeof(jm.current.id), "new-job");
+    pthread_rwlock_unlock(&jm.lock);
+
+    /* The validated job is no longer current but is still resolvable. */
+    CHECK(sp_job_manager_template_for(&jm, &old, &got, &gbt) == 0);
+    CHECK(gbt != NULL);
+    CHECK(strcmp(got.id, old.id) == 0);
+    if (gbt != NULL) {
+        json_object_put(gbt);
+    }
+
+    /* And the block can still be assembled from it. */
+    CHECK(sp_job_build_block(&jm, &old, en1, sizeof(en1), en2, sizeof(en2),
+                             old.ntime, 0, old.version, &cand, err,
+                             sizeof(err)) == 0);
+    CHECK(cand.block_hex != NULL);
+    CHECK(cand.height == old.height);
+    CHECK(strlen(cand.hash) == 64);
+    sp_block_candidate_free(&cand);
+
+    /* A job neither current nor in history is refused. */
+    unknown = old;
+    unknown.seq += 1000;
+    CHECK(sp_job_manager_template_for(&jm, &unknown, &got, &gbt) != 0);
+    sp_job_manager_destroy(&jm);
+    free(cfg);
 }
 
 static void test_coinbase_witness(void)
@@ -612,7 +753,7 @@ static const char *CONFIG_OK =
     "    pool_id: xec_test\n"
     "    enabled: true\n"
     "    coinbase_text: \"Spiral Pool\"\n"
-    "    fee_address: \"D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z\"\n"
+    "    fee_address: \"ecash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhd4\"\n"
     "    fee_percent: 1.0\n"
     "    stratum:\n"
     "      port: 3333\n"
@@ -653,10 +794,30 @@ static void test_config(void)
     CHECK(cfg->coins[0].test_template.merkle_count == 1);
     CHECK(cfg->coins[0].fee_percent == 1.0);
     CHECK(strcmp(cfg->coins[0].fee_address,
-                 "D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z") == 0);
+                 "ecash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhd4") == 0);
     CHECK(cfg->global.log_level == SP_LOG_DEBUG);
     CHECK(cfg->db.async == 1); /* C extension default: async writer on */
+    CHECK(cfg->coins[0].vardiff_enabled == 1); /* vardiff on by default (QW-02) */
     unlink(path);
+
+    {
+        /* An explicit varDiff.enabled:false still wins over the default. */
+        char variant[8192];
+        const char *anchor = "        allowMinerOverride: true\n";
+        const char *pos = strstr(CONFIG_OK, anchor);
+        int n;
+
+        CHECK(pos != NULL);
+        n = snprintf(variant, sizeof(variant),
+                     "%.*s%s%s%s", (int)(pos - CONFIG_OK), CONFIG_OK, anchor,
+                     "        varDiff:\n          enabled: false\n",
+                     pos + strlen(anchor));
+        CHECK(n > 0 && (size_t)n < sizeof(variant));
+        CHECK(write_temp(variant, path, sizeof(path)) == 0);
+        CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+        CHECK(cfg->coins[0].vardiff_enabled == 0);
+        unlink(path);
+    }
 
     {
         char bad[8192];
@@ -691,7 +852,7 @@ static void test_config(void)
     {
         /* ...and a fee needs an address. */
         char bad[8192];
-        const char *old = "fee_address: \"D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z\"";
+        const char *old = "fee_address: \"ecash:qqqqzqsrqszsvpcgpy9qkrqdpc83qygjzvp7gjyhd4\"";
         const char *neu = "fee_address: \"\"";
         const char *pos = strstr(CONFIG_OK, old);
         int n;
@@ -828,6 +989,119 @@ static void test_config_ports(void)
     CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
     cfg->coins[0].extranonce2_size = 8;
     CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+
+    /* ZMQ is per node: enabled without an endpoint (silently ignored before)
+     * and endpoints libzmq cannot use are configuration errors. */
+    cfg->coins[0].node_count = 1;
+    snprintf(cfg->coins[0].nodes[0].id, sizeof(cfg->coins[0].nodes[0].id), "n0");
+    snprintf(cfg->coins[0].nodes[0].host, sizeof(cfg->coins[0].nodes[0].host),
+             "127.0.0.1");
+    cfg->coins[0].nodes[0].port = 18443;
+    cfg->coins[0].nodes[0].zmq_enabled = 1;
+    cfg->coins[0].nodes[0].zmq_endpoint[0] = '\0';
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
+    snprintf(cfg->coins[0].nodes[0].zmq_endpoint,
+             sizeof(cfg->coins[0].nodes[0].zmq_endpoint), "udp://127.0.0.1:28332");
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) != 0);
+    snprintf(cfg->coins[0].nodes[0].zmq_endpoint,
+             sizeof(cfg->coins[0].nodes[0].zmq_endpoint), "tcp://127.0.0.1:28332");
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+    /* Disabled ZMQ needs no endpoint. */
+    cfg->coins[0].nodes[0].zmq_enabled = 0;
+    cfg->coins[0].nodes[0].zmq_endpoint[0] = '\0';
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+    free(cfg);
+}
+
+static void test_explorer_config(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    char path[128];
+    char err[512];
+    static const struct {
+        const char *symbol;
+        const char *url;
+    } defaults[] = {
+        {"DGB", "https://dgb.tokenview.io/"},
+        {"BTC", "https://btc.tokenview.io/"},
+        {"BCH", "https://bch.tokenview.io/"},
+        {"XEC", "https://explorer.e.cash/"},
+    };
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    /* The pure helpers. */
+    CHECK(strcasecmp(sp_explorer_default_url("dgb"),
+                     "https://dgb.tokenview.io/") == 0);
+    CHECK(sp_explorer_default_url("LTC") == NULL);
+    CHECK(sp_explorer_default_url(NULL) == NULL);
+    CHECK(sp_explorer_url_valid("https://dgb.tokenview.io/"));
+    CHECK(sp_explorer_url_valid("http://example.org/x?a=1"));
+    CHECK(!sp_explorer_url_valid(NULL));
+    CHECK(!sp_explorer_url_valid(""));
+    CHECK(!sp_explorer_url_valid("javascript:alert(1)"));
+    CHECK(!sp_explorer_url_valid("data:text/html,<script>x</script>"));
+    CHECK(!sp_explorer_url_valid("ftp://example.org/"));
+    CHECK(!sp_explorer_url_valid("http://"));
+    CHECK(!sp_explorer_url_valid("//example.org/"));
+    CHECK(!sp_explorer_url_valid("https://exa mple.org/"));
+    CHECK(!sp_explorer_url_valid("https://example.org/\"onmouseover=x"));
+
+    /* Default mapping per coin when the config has no web section. */
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+        sp_config_test_defaults(cfg);
+        cfg->coins[0].stratum_port = 3333;
+        snprintf(cfg->coins[0].symbol, sizeof(cfg->coins[0].symbol), "%s",
+                 defaults[i].symbol);
+        cfg->coins[0].explorer_url[0] = '\0';
+        CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+        CHECK(strcmp(cfg->coins[0].explorer_url, defaults[i].url) == 0);
+    }
+    /* A coin without a default gets no link, not a broken one. */
+    sp_config_test_defaults(cfg);
+    cfg->coins[0].stratum_port = 3333;
+    snprintf(cfg->coins[0].symbol, sizeof(cfg->coins[0].symbol), "LTC");
+    cfg->coins[0].explorer_url[0] = '\0';
+    CHECK(sp_config_validate(cfg, err, sizeof(err)) == 0);
+    CHECK(cfg->coins[0].explorer_url[0] == '\0');
+
+    /* Override through the YAML web section. */
+    {
+        static const char *anchor = "    coinbase_text: \"Spiral Pool\"\n";
+        const char *pos = strstr(CONFIG_OK, anchor);
+        char variant[8192];
+        int n;
+
+        CHECK(pos != NULL);
+        n = snprintf(variant, sizeof(variant),
+                     "%.*s%s%s%s", (int)(pos - CONFIG_OK), CONFIG_OK, anchor,
+                     "    web:\n      explorer_url: \"https://example.org/explorer\"\n",
+                     pos + strlen(anchor));
+        CHECK(n > 0 && (size_t)n < sizeof(variant));
+        CHECK(write_temp(variant, path, sizeof(path)) == 0);
+        CHECK(sp_config_load(cfg, path, err, sizeof(err)) == 0);
+        CHECK(strcmp(cfg->coins[0].explorer_url, "https://example.org/explorer") == 0);
+        unlink(path);
+    }
+    /* javascript: and other non-http(s) schemes are rejected at load. */
+    {
+        static const char *anchor = "    coinbase_text: \"Spiral Pool\"\n";
+        const char *pos = strstr(CONFIG_OK, anchor);
+        char variant[8192];
+        int n;
+
+        CHECK(pos != NULL);
+        n = snprintf(variant, sizeof(variant),
+                     "%.*s%s%s%s", (int)(pos - CONFIG_OK), CONFIG_OK, anchor,
+                     "    web:\n      explorer_url: \"javascript:alert(1)\"\n",
+                     pos + strlen(anchor));
+        CHECK(n > 0 && (size_t)n < sizeof(variant));
+        CHECK(write_temp(variant, path, sizeof(path)) == 0);
+        CHECK(sp_config_load(cfg, path, err, sizeof(err)) != 0);
+        unlink(path);
+    }
     free(cfg);
 }
 
@@ -876,23 +1150,29 @@ static void test_share_validation(void)
         struct sp_target easy;
         char t[9];
 
-        /* Same window as the Go reference: +/- 7200 s around the job time,
+        /* Same window as the Go reference: [job.ntime, job.ntime + 7200],
          * and reject timestamps near the uint32 wrap. An easy target keeps
-         * this about ntime, not about mining luck. */
+         * this about ntime, not about mining luck. Rolling ntime backwards
+         * is rejected: the block could fall under the node MTP and be
+         * refused by submitblock after the share was accepted. */
         CHECK(sp_difficulty_to_target(1e-12, &easy) == 0);
         j2.ntime = 0x65b00000u;
-        snprintf(t, sizeof(t), "%08x", j2.ntime - 7200u);
+        snprintf(t, sizeof(t), "%08x", j2.ntime);
         CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
                                 4, j2.id, "0011223344556677", t, "00000000",
                                 NULL, 8, 0, 0, &r) == 0);
+        snprintf(t, sizeof(t), "%08x", j2.ntime - 1u);
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", t, "00000000",
+                                NULL, 8, 0, 0, &r) == 20);
+        snprintf(t, sizeof(t), "%08x", j2.ntime - 7200u);
+        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
+                                4, j2.id, "0011223344556677", t, "00000000",
+                                NULL, 8, 0, 0, &r) == 20);
         snprintf(t, sizeof(t), "%08x", j2.ntime + 7200u);
         CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
                                 4, j2.id, "0011223344556677", t, "00000000",
                                 NULL, 8, 0, 0, &r) == 0);
-        snprintf(t, sizeof(t), "%08x", j2.ntime - 7201u);
-        CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
-                                4, j2.id, "0011223344556677", t, "00000000",
-                                NULL, 8, 0, 0, &r) == 20);
         snprintf(t, sizeof(t), "%08x", j2.ntime + 7201u);
         CHECK(sp_share_validate(&j2, &easy, (const uint8_t *)"\xde\xad\xbe\xef",
                                 4, j2.id, "0011223344556677", t, "00000000",
@@ -1008,6 +1288,13 @@ static void test_share_validation(void)
         CHECK(strstr(err, "stale") != NULL);
     }
 
+    /* Ban policy: low-diff (23) and stale/job-not-found (21) shares are honest
+     * miner behaviour around a retarget or a job switch, not abuse. */
+    CHECK(sp_share_error_counts_for_ban(20) == 1);
+    CHECK(sp_share_error_counts_for_ban(21) == 0);
+    CHECK(sp_share_error_counts_for_ban(22) == 1);
+    CHECK(sp_share_error_counts_for_ban(23) == 0);
+
     sp_job_manager_destroy(&jm);
     free(cfg);
 }
@@ -1071,10 +1358,274 @@ static void test_submitblock_result(void)
     CHECK(sp_submitblock_result("rejected") == SP_SUBMIT_ERROR);
 }
 
+struct zmq_counter {
+    _Atomic int blocks;
+};
+
+static void zmq_count_cb(void *arg)
+{
+    struct zmq_counter *c = arg;
+
+    atomic_fetch_add_explicit(&c->blocks, 1, memory_order_relaxed);
+}
+
+/* End-to-end hashblock subscription against a local PUB socket: multipart
+ * parsing, slow-joiner retransmission, malformed message draining and a clean
+ * cross-thread stop. */
+static void test_zmq_sub(void)
+{
+    void *ctx = zmq_ctx_new();
+    void *pub = NULL;
+    char endpoint[128];
+    size_t len = sizeof(endpoint);
+    struct sp_zmq_sub sub;
+    struct sp_logger log;
+    struct zmq_counter counter;
+
+    atomic_init(&counter.blocks, 0);
+    CHECK(ctx != NULL);
+    if (ctx == NULL) {
+        return;
+    }
+    pub = zmq_socket(ctx, ZMQ_PUB);
+    CHECK(pub != NULL);
+    if (pub == NULL) {
+        zmq_ctx_term(ctx);
+        return;
+    }
+    CHECK(zmq_bind(pub, "tcp://127.0.0.1:*") == 0);
+    CHECK(zmq_getsockopt(pub, ZMQ_LAST_ENDPOINT, endpoint, &len) == 0);
+    CHECK(sp_logger_init(&log, SP_LOG_WARN, 0) == 0);
+    CHECK(sp_zmq_start(&sub, endpoint, zmq_count_cb, &counter, &log) == 0);
+    /* PUB drops messages until the subscription reaches it (slow joiner), so
+     * retransmit a well-formed [hashblock][32-byte hash][sequence] message. */
+    for (int i = 0; i < 250 && atomic_load(&counter.blocks) == 0; i++) {
+        uint8_t body[32] = {0};
+        uint32_t seq = (uint32_t)i;
+
+        (void)zmq_send(pub, "hashblock", 9, ZMQ_SNDMORE);
+        (void)zmq_send(pub, body, sizeof(body), ZMQ_SNDMORE);
+        (void)zmq_send(pub, &seq, sizeof(seq), 0);
+        usleep(20000);
+    }
+    CHECK(atomic_load(&counter.blocks) > 0);
+
+    /* A truncated hashblock message must be drained and not delivered. Wait
+     * for the counter to be stable first: well-formed messages sent by the
+     * loop above can still be queued in the SUB socket. */
+    {
+        int before;
+        int last = -1;
+        int stable_ms = 0;
+
+        while (stable_ms < 300) {
+            int now = atomic_load(&counter.blocks);
+
+            if (now == last) {
+                stable_ms += 20;
+            } else {
+                stable_ms = 0;
+                last = now;
+            }
+            usleep(20000);
+        }
+        before = atomic_load(&counter.blocks);
+        (void)zmq_send(pub, "hashblock", 9, ZMQ_SNDMORE);
+        (void)zmq_send(pub, "short", 5, 0);
+        usleep(150000);
+        CHECK(atomic_load(&counter.blocks) == before);
+    }
+
+    /* Stop must join the callback thread: after this the counter can no
+     * longer change and the stack objects are safe to leave. */
+    sp_zmq_stop(&sub);
+    {
+        int after_stop = atomic_load(&counter.blocks);
+
+        usleep(50000);
+        CHECK(atomic_load(&counter.blocks) == after_stop);
+    }
+    zmq_close(pub);
+    zmq_ctx_term(ctx);
+    sp_logger_destroy(&log);
+}
+
+struct wait_probe {
+    int fd;
+    int wake_fd;
+    int timeout_ms;
+    _Atomic int result;
+};
+
+static void *wait_probe_thread(void *arg)
+{
+    struct wait_probe *p = arg;
+
+    atomic_store(&p->result,
+                 sp_sv2_wait_input(p->fd, p->wake_fd, p->timeout_ms));
+    return NULL;
+}
+
+static int count_open_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    int n = 0;
+
+    if (d == NULL) {
+        return -1;
+    }
+    while (readdir(d) != NULL) {
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+static double monotonic_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+/* The SV2 session wait is woken by an eventfd instead of the 1 s poll
+ * timeout; this checks the wake latency, the sticky/drained counter and the
+ * fd lifetime (no leak, close only after join). */
+static void test_sv2_wakeup(void)
+{
+    int sv[2];
+    int wake;
+    struct wait_probe p;
+    pthread_t tid;
+    uint64_t one = 1;
+    double t0;
+    double elapsed;
+    int fds_before = count_open_fds();
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(wake >= 0);
+    memset(&p, 0, sizeof(p));
+    p.fd = sv[0];
+    p.wake_fd = wake;
+    p.timeout_ms = 5000;
+    atomic_init(&p.result, -2);
+    CHECK(pthread_create(&tid, NULL, wait_probe_thread, &p) == 0);
+    usleep(50000); /* let the thread enter poll() */
+    t0 = monotonic_ms();
+    CHECK(write(wake, &one, sizeof(one)) == (ssize_t)sizeof(one));
+    pthread_join(tid, NULL);
+    elapsed = monotonic_ms() - t0;
+    CHECK(atomic_load(&p.result) == 2);
+    CHECK(elapsed < 100.0); /* was up to 1000 ms before the wakeup fd */
+    printf("sv2 wakeup latency: %.3f ms\n", elapsed);
+
+    /* The counter was drained: a second wait times out. */
+    CHECK(sp_sv2_wait_input(sv[0], wake, 20) == 0);
+    /* Socket input still wins. */
+    CHECK(write(sv[1], "x", 1) == 1);
+    CHECK(sp_sv2_wait_input(sv[0], wake, 1000) == 1);
+    {
+        char c;
+        CHECK(read(sv[0], &c, 1) == 1);
+    }
+    /* wake_fd < 0: socket-only fallback. */
+    CHECK(sp_sv2_wait_input(sv[0], -1, 20) == 0);
+
+    close(sv[0]);
+    close(sv[1]);
+    close(wake);
+    CHECK(count_open_fds() == fds_before);
+}
+
+/* Seq-keyed snapshot cache used on the per-share hot path: no-job, fill,
+ * hit (including the in-place `created` advance) and replacement miss. */
+static void test_snapshot_cached(void)
+{
+    struct sp_config *cfg = calloc(1, sizeof(*cfg));
+    struct sp_job_manager jm;
+    struct sp_job cache;
+    uint64_t seq = 0;
+    int valid = 0;
+
+    CHECK(cfg != NULL);
+    if (cfg == NULL) {
+        return;
+    }
+    sp_config_test_defaults(cfg);
+    memset(&cache, 0, sizeof(cache));
+    CHECK(sp_job_manager_init(&jm, &cfg->coins[0], NULL) == 0);
+    CHECK(sp_job_manager_snapshot_cached(&jm, &cache, &seq, &valid) != 0);
+    CHECK(sp_job_manager_load_static(&jm) == 0);
+
+    CHECK(sp_job_manager_snapshot_cached(&jm, &cache, &seq, &valid) == 0);
+    CHECK(valid == 1);
+    CHECK(seq == jm.current.seq);
+    CHECK(cache.height == jm.current.height);
+
+    /* The unchanged-template refresh advances created without a seq bump;
+     * a cache hit must still return the fresh value (D1). */
+    pthread_rwlock_wrlock(&jm.lock);
+    jm.current.created += 10;
+    pthread_rwlock_unlock(&jm.lock);
+    CHECK(sp_job_manager_snapshot_cached(&jm, &cache, &seq, &valid) == 0);
+    CHECK(cache.created == jm.current.created);
+
+    /* A real replacement bumps seq: the cache is refilled. */
+    pthread_rwlock_wrlock(&jm.lock);
+    jm.current.seq++;
+    jm.current.height += 1;
+    pthread_rwlock_unlock(&jm.lock);
+    CHECK(sp_job_manager_snapshot_cached(&jm, &cache, &seq, &valid) == 0);
+    CHECK(seq == jm.current.seq);
+    CHECK(cache.height == jm.current.height);
+
+    sp_job_manager_destroy(&jm);
+    free(cfg);
+}
+
+/* Bounded fresh-work nudge after a duplicate share: a fixed cached share is
+ * nudged once, repeats are not, and a different share waits for the
+ * cooldown instead of stacking clean jobs. */
+static void test_dup_notify_policy(void)
+{
+    struct sp_dup_notify_state st;
+    char nonce[16];
+
+    memset(&st, 0, sizeof(st));
+
+    /* First replay of a cached share gets one nudge. */
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000001", 1000) == 1);
+    /* The same share never nudges again. */
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000001", 1000) == 0);
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000001", 5000) == 0);
+    /* A different share inside the cooldown is suppressed... */
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000002", 1030) == 0);
+    /* ...and not recorded: it gets its nudge after the cooldown. */
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000002", 1060) == 1);
+    /* A different job is a different fingerprint. */
+    CHECK(sp_dup_notify_should_send(&st, "job-b", "00000002", 1120) == 1);
+    CHECK(sp_dup_notify_should_send(&st, "job-b", "00000002", 1180) == 0);
+    /* The ring only remembers the last SP_DUP_NOTIFY_RING fingerprints; an
+     * evicted one may nudge again, but the cooldown still spaces it out. */
+    for (int i = 0; i < SP_DUP_NOTIFY_RING; i++) {
+        snprintf(nonce, sizeof(nonce), "%08x", 0x100 + i);
+        CHECK(sp_dup_notify_should_send(&st, "job-c", nonce,
+                                        1180 + 60 * (i + 1)) == 1);
+    }
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000001", 3000) == 1);
+    /* A backwards clock jump suppresses instead of flooding. */
+    CHECK(sp_dup_notify_should_send(&st, "job-d", "00000009", 1000) == 0);
+    /* NULL inputs are rejected. */
+    CHECK(sp_dup_notify_should_send(NULL, "job-a", "00000001", 3000) == 0);
+    CHECK(sp_dup_notify_should_send(&st, NULL, "00000001", 3000) == 0);
+    CHECK(sp_dup_notify_should_send(&st, "job-a", NULL, 3000) == 0);
+}
+
 int main(void)
 {
-    test_sha256d();
-    test_hex();
+    test_sha256d();    test_hex();
     test_target();
     test_difficulty_target();
     test_coinbase_merkle_header();
@@ -1084,6 +1635,9 @@ int main(void)
     test_address_scripts();
     test_coinbase_witness();
     test_vardiff();
+    test_vardiff_ramp();
+    test_hashrate_window();
+    test_job_history();
     test_ellswift();
     test_authority_token();
     test_sv2_encoding();
@@ -1092,9 +1646,14 @@ int main(void)
     test_config();
     test_config_db_compat();
     test_config_ports();
+    test_explorer_config();
     test_share_validation();
     test_version_rolling();
     test_submitblock_result();
+    test_zmq_sub();
+    test_sv2_wakeup();
+    test_snapshot_cached();
+    test_dup_notify_policy();
 
     if (failures != 0) {
         fprintf(stderr, "unit tests: %d failure(s)\n", failures);

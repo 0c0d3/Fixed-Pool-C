@@ -15,9 +15,19 @@ global:
   api_enabled: true
   api_port: 8090
   api_bind_address: 127.0.0.1
+  # Bearer token for the /api/* endpoints (X-API-Key or Authorization: Bearer).
+  # Empty disables auth; set it whenever the API is reachable from another host
+  # and keep the bind on loopback behind a TLS reverse proxy.
+  api_token: ""
+  # CORS origin for the dashboard; empty sends no CORS header.
+  api_cors_origin: ""
   dashboard_dir: dashboard
   # Stratum V2 Noise keys (authority.key/static.key). Created 0600 if missing.
   stratum_v2_key_dir: config/sv2-keys
+  # Directory for found blocks waiting to be submitted (retry after a node
+  # outage, replayed on restart). Empty = /var/lib/spiral-pool-c/pending-blocks
+  # when writable, else /tmp/spiral-pool-c-<pool_id>.
+  blockSpoolDir: ""
 
 database:
   enabled: false
@@ -45,20 +55,27 @@ coins:
     stratum:
       port: 3333
       port_v2: 6333        # Stratum V2 (Noise NX) - optional
-      port_tls: 0
+      port_tls: 0          # Stratum over TLS; requires tls.cert_file/key_file
+      tls:
+        cert_file: ""      # e.g. /etc/spiral-pool-c/tls/cert.pem
+        key_file: ""       # e.g. /etc/spiral-pool-c/tls/key.pem (0600)
+        min_version: "1.2" # 1.2 | 1.3
       extranonce2_size: 8
       difficulty:
-        initial: 0.001
-        allowMinerOverride: true
-        varDiff:
+        initial: 0.001     # starting difficulty: size it for the weakest miner
+        allowMinerOverride: true  # mining.suggest_difficulty / d= in password
+        varDiff:           # enabled by default; manual difficulty pins it off
           enabled: true
-          minDiff: 0.0001
+          minDiff: 0.0001  # retarget floor (never below the network target)
           maxDiff: 1000000
-          targetTime: 10
-          retargetTime: 60
+          targetTime: 10   # desired seconds between shares
+          retargetTime: 60 # max seconds between retargets
       connection:
         maxConnections: 1000
+        maxConnectionsPerIP: 32
         timeout: 600s
+        rateLimit: 100     # inbound messages/s per session
+      ioThreads: 1         # epoll loops for plain V1 (SO_REUSEPORT)
       banning:
         enabled: true
         banDuration: 600s
@@ -67,6 +84,10 @@ coins:
         enabled: true
         mask: 536862720
       job_rebroadcast: 30s
+    # Optional pool fee: a separate coinbase output for fee_percent of the
+    # reward left after mandatory outputs. fee_address may equal address.
+    fee_address: ""
+    fee_percent: 0
     nodes:
       - id: primary
         host: 127.0.0.1
@@ -84,6 +105,13 @@ coins:
     enabled: false
     address: "DCHANGE_ME"
     coinbase_text: "Spiral Pool"
+    # Dashboard explorer link (nav/footer). Optional: when unset the coin
+    # default is used (DGB dgb.tokenview.io, BTC btc.tokenview.io, BCH
+    # bch.tokenview.io, XEC explorer.e.cash). Only absolute http(s) URLs are
+    # accepted; anything else is a config error and no link is ever rendered
+    # for it.
+    web:
+      explorer_url: "https://dgb.tokenview.io/"
     stratum:
       port: 3334
       difficulty:
@@ -98,3 +126,9 @@ coins:
         port: 14022
         user: rpcuser
         password: "CHANGE_ME"
+        zmq:
+          # Instant block notification: the node publishes hashblock on this
+          # endpoint and the pool refreshes the job immediately instead of
+          # waiting for job_rebroadcast. Requires zmqpubhashblock on the node.
+          enabled: true
+          endpoint: "tcp://127.0.0.1:28332"
