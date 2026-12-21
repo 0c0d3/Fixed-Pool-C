@@ -414,6 +414,29 @@ def main():
         check(res.get("result") is True and res.get("error") is None,
               "duplicate share acknowledged without crediting")
 
+        # The ack must not restart the same search space: a clean job that is
+        # identical to the running one makes a deterministic ASIC scan
+        # re-find the same share at the same nonce forever (production XEC
+        # duplicate loop). At most one nudge is allowed, and it must change
+        # the search space (new job id or ntime).
+        trailing = c.drain_for(0.5)
+        clean = [m for m in trailing
+                 if m.get("method") == "mining.notify" and m["params"][8]]
+        check(len(clean) <= 1, f"at most one clean job after a duplicate ack "
+                               f"(got {len(clean)})")
+        for m in clean:
+            n = m["params"]
+            check(n[0] != job_id or int(n[7], 16) != ntime_val,
+                  "duplicate nudge changes the search space (job id or ntime)")
+        # Replaying the same cached share must not produce more clean jobs.
+        for _ in range(3):
+            res = c.request("mining.submit", sub_params)
+            check(res.get("result") is True, "repeated duplicate still acked")
+            trailing = c.drain_for(0.3)
+            clean = [m for m in trailing
+                     if m.get("method") == "mining.notify" and m["params"][8]]
+            check(not clean, "repeated duplicate does not restart work")
+
         bad_nonce = mine(EN1, prevh, ntime_val, share_target, net_target, False)
         res = c.request("mining.submit",
                         ["test.rig", job_id, EN2, ntime, f"{bad_nonce:08x}"])

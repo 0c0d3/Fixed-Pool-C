@@ -1585,6 +1585,44 @@ static void test_snapshot_cached(void)
     free(cfg);
 }
 
+/* Bounded fresh-work nudge after a duplicate share: a fixed cached share is
+ * nudged once, repeats are not, and a different share waits for the
+ * cooldown instead of stacking clean jobs. */
+static void test_dup_notify_policy(void)
+{
+    struct sp_dup_notify_state st;
+    char nonce[16];
+
+    memset(&st, 0, sizeof(st));
+
+    /* First replay of a cached share gets one nudge. */
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000001", 1000) == 1);
+    /* The same share never nudges again. */
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000001", 1000) == 0);
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000001", 5000) == 0);
+    /* A different share inside the cooldown is suppressed... */
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000002", 1030) == 0);
+    /* ...and not recorded: it gets its nudge after the cooldown. */
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000002", 1060) == 1);
+    /* A different job is a different fingerprint. */
+    CHECK(sp_dup_notify_should_send(&st, "job-b", "00000002", 1120) == 1);
+    CHECK(sp_dup_notify_should_send(&st, "job-b", "00000002", 1180) == 0);
+    /* The ring only remembers the last SP_DUP_NOTIFY_RING fingerprints; an
+     * evicted one may nudge again, but the cooldown still spaces it out. */
+    for (int i = 0; i < SP_DUP_NOTIFY_RING; i++) {
+        snprintf(nonce, sizeof(nonce), "%08x", 0x100 + i);
+        CHECK(sp_dup_notify_should_send(&st, "job-c", nonce,
+                                        1180 + 60 * (i + 1)) == 1);
+    }
+    CHECK(sp_dup_notify_should_send(&st, "job-a", "00000001", 3000) == 1);
+    /* A backwards clock jump suppresses instead of flooding. */
+    CHECK(sp_dup_notify_should_send(&st, "job-d", "00000009", 1000) == 0);
+    /* NULL inputs are rejected. */
+    CHECK(sp_dup_notify_should_send(NULL, "job-a", "00000001", 3000) == 0);
+    CHECK(sp_dup_notify_should_send(&st, NULL, "00000001", 3000) == 0);
+    CHECK(sp_dup_notify_should_send(&st, "job-a", NULL, 3000) == 0);
+}
+
 int main(void)
 {
     test_sha256d();    test_hex();
@@ -1615,6 +1653,7 @@ int main(void)
     test_zmq_sub();
     test_sv2_wakeup();
     test_snapshot_cached();
+    test_dup_notify_policy();
 
     if (failures != 0) {
         fprintf(stderr, "unit tests: %d failure(s)\n", failures);

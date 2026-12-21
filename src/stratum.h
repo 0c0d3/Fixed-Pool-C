@@ -111,6 +111,21 @@ struct sp_share_bucket {
 
 #define SP_SHARE_WINDOW_SEC 900
 
+/* Bounded "fresh work" nudge sent after a duplicate share ack. Repeating a
+ * clean job for the same search space makes a deterministic ASIC scan
+ * re-find the same share forever, so a nudge is sent at most once per
+ * (job id, nonce) fingerprint and at most once per cooldown. */
+#define SP_DUP_NOTIFY_RING 16
+#define SP_DUP_NOTIFY_COOLDOWN 60
+
+struct sp_dup_notify_state {
+    uint64_t keys[SP_DUP_NOTIFY_RING];
+    size_t next;
+    size_t count;
+    time_t last_sent;
+    int sent;
+};
+
 /* Cached node classification of a block row (QW-12): the API used to call
  * getblockhash once per pending row and per request. */
 struct sp_block_class {
@@ -232,6 +247,12 @@ double sp_hashrate_from_window(double difficulty_sum, double window_seconds);
  * then 15m when the shorter window is empty). */
 void sp_pool_stats_hashrate(const struct sp_pool_stats *st, double *hashrate,
                             double *sps);
+
+/* Decide whether a duplicate share should be followed by one clean job.
+ * Records the fingerprint when it returns 1; a suppressed fingerprint is not
+ * recorded, so it can still be nudged after the cooldown. Also unit tested. */
+int sp_dup_notify_should_send(struct sp_dup_notify_state *st, const char *job_id,
+                             const char *nonce, time_t now);
 
 /* One-second bucket helpers for the rolling windows (also unit tested). */
 void sp_share_buckets_add(struct sp_share_bucket *buckets, size_t count,

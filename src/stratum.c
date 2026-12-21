@@ -122,6 +122,7 @@ struct sp_session {
     time_t line_started; /* monotonic, for slowloris protection */
     atomic_int closing;
     struct sp_share_cache share_cache; /* session thread only */
+    struct sp_dup_notify_state dup_notify; /* session thread only */
     /* Hot-path caches, private to the thread that runs this session. */
     struct sp_job job_cache;
     uint64_t job_cache_seq;
@@ -584,6 +585,55 @@ static void send_notify(struct sp_session *s, const struct sp_job *j, int clean)
         free(line);
     }
     TM_MARK(SP_TM_NOTIFY_WRITE);
+}
+
+/* Fingerprint of a replayed share for the bounded nudge: the same job id and
+ * nonce is the same cached share even when the firmware varies nothing else
+ * that we care about. */
+static uint64_t dup_notify_key(const char *job_id, const char *nonce)
+{
+    uint64_t h = 1469598103934665603ULL;
+
+    for (const char *p = job_id; *p != '\0'; p++) {
+        h ^= (uint8_t)*p;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xff; /* separator: ("ab","c") must differ from ("a","bc") */
+    h *= 1099511628211ULL;
+    for (const char *p = nonce; *p != '\0'; p++) {
+        h ^= (uint8_t)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+int sp_dup_notify_should_send(struct sp_dup_notify_state *st, const char *job_id,
+                             const char *nonce, time_t now)
+{
+    uint64_t key;
+
+    if (st == NULL || job_id == NULL || nonce == NULL) {
+        return 0;
+    }
+    key = dup_notify_key(job_id, nonce);
+    for (size_t i = 0; i < st->count && i < SP_DUP_NOTIFY_RING; i++) {
+        if (st->keys[i] == key) {
+            return 0;
+        }
+    }
+    /* A backwards clock jump yields a negative difference: keep suppressing
+     * rather than flooding nudges. */
+    if (st->sent && now - st->last_sent < SP_DUP_NOTIFY_COOLDOWN) {
+        return 0;
+    }
+    st->keys[st->next] = key;
+    st->next = (st->next + 1) % SP_DUP_NOTIFY_RING;
+    if (st->count < SP_DUP_NOTIFY_RING) {
+        st->count++;
+    }
+    st->last_sent = now;
+    st->sent = 1;
+    return 1;
 }
 
 /* Shares found with a previous (lower) difficulty right after a change are
@@ -1378,10 +1428,20 @@ static void handle_submit(struct sp_session *s, json_object *id, json_object *pa
                on error stop resubmitting, but never credit them twice. */
             send_result_bool(s, id, 1);
             /* Mitigation for stuck firmware that keeps replaying one cached
-               share: follow the ack with fresh work (clean job). */
+               share: follow the ack with fresh work (clean job), but bounded.
+               Repeating it on every duplicate is self-defeating: a clean
+               restart of the same job makes a deterministic ASIC scan
+               re-find the same share at the same nonce forever. Send at most
+               one nudge per share fingerprint and per cooldown, and shift
+               ntime when the job is the same so the scan space changes. */
             {
                 struct sp_job cur;
-                if (sp_job_manager_snapshot(&s->pool->job, &cur) == 0) {
+                if (sp_job_manager_snapshot(&s->pool->job, &cur) == 0 &&
+                    sp_dup_notify_should_send(&s->dup_notify, job_id, nonce,
+                                              time(NULL))) {
+                    if (strcmp(cur.id, job_id) == 0 && cur.ntime < UINT32_MAX) {
+                        cur.ntime++;
+                    }
                     send_notify(s, &cur, 1);
                 }
             }
