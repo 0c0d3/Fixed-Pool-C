@@ -11,6 +11,7 @@
 #include <openssl/crypto.h>
 #include <json-c/json.h>
 #include <microhttpd.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -247,6 +248,126 @@ static double window_hashrate(double diff_sum, double window_seconds)
     return diff_sum * 4294967296.0 / window_seconds;
 }
 
+/* The long windows (1h/6h/1d/7d) are not kept in memory: they are summed
+ * from the accepted-share history in shares_<pool> so the dashboard keeps
+ * showing the real record when the last few minutes carry no unique share
+ * (a reconnecting or replaying miner), instead of copying the 15m estimate
+ * into every window and painting the whole panel zero. */
+#define SP_LONGHR_N 4
+#define SP_LONGHR_TTL 60
+#define SP_LONGHR_SLOTS 8
+static const double sp_longhr_windows[SP_LONGHR_N] = {3600.0, 21600.0, 86400.0,
+                                                     604800.0};
+
+struct sp_longhr_entry {
+    const struct sp_pool *pool;
+    time_t refreshed; /* last refresh attempt, 0 = never */
+    int have;         /* sums hold a successful query */
+    int refreshing;   /* a query is in flight */
+    double sum[SP_LONGHR_N];
+    double available;
+};
+static pthread_mutex_t sp_longhr_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct sp_longhr_entry sp_longhr_tab[SP_LONGHR_SLOTS];
+
+double sp_longhr_hashrate(double diff_sum, double window_s, double available_s)
+{
+    double denom;
+
+    if (!(diff_sum > 0.0) || !(window_s > 0.0) || !(available_s > 0.0)) {
+        return 0.0;
+    }
+    denom = window_s < available_s ? window_s : available_s;
+    return diff_sum * 4294967296.0 / denom;
+}
+
+/* Refresh the long-window sums at most every SP_LONGHR_TTL seconds. The
+ * query runs outside the lock: the API has SP_API_THREADS workers and a slow
+ * database must not stall the other requests. A caller that arrives while a
+ * refresh is in flight (or inside a failure back-off) gets the last good
+ * sums when there are any, and -1 otherwise so the panel falls back to the
+ * 15m estimate. A failed refresh is retried no sooner than the TTL. */
+static int sp_longhr_get(struct sp_pool *pool, double *sums, double *available)
+{
+    struct sp_longhr_entry *e = NULL;
+    struct sp_longhr_entry *slot = NULL;
+    time_t now = time(NULL);
+    int rc;
+
+    if (pool == NULL || pool->db == NULL || pool->coin == NULL) {
+        return -1;
+    }
+    pthread_mutex_lock(&sp_longhr_mu);
+    for (size_t i = 0; i < SP_LONGHR_SLOTS; i++) {
+        struct sp_longhr_entry *c = &sp_longhr_tab[i];
+
+        if (c->pool == pool) {
+            e = c;
+            break;
+        }
+        if (c->pool == NULL && slot == NULL) {
+            slot = c;
+        }
+    }
+    if (e == NULL) {
+        e = slot;
+    }
+    if (e == NULL) {
+        /* No cache slot (pathological): query inline, uncached. */
+        pthread_mutex_unlock(&sp_longhr_mu);
+        return sp_db_shares_diff_windows(pool->db, pool->coin->pool_id,
+                                         sp_longhr_windows, SP_LONGHR_N, sums,
+                                         available);
+    }
+    if (e->pool == NULL) {
+        e->pool = pool;
+        e->refreshed = 0;
+        e->have = 0;
+        e->refreshing = 0;
+        memset(e->sum, 0, sizeof(e->sum));
+        e->available = 0;
+    }
+    if (e->refreshing) {
+        rc = (e->have != 0) ? 0 : -1;
+        if (rc == 0) {
+            memcpy(sums, e->sum, sizeof(e->sum));
+            *available = e->available;
+        }
+        pthread_mutex_unlock(&sp_longhr_mu);
+        return rc;
+    }
+    if (e->refreshed != 0 && now - e->refreshed < SP_LONGHR_TTL) {
+        rc = (e->have != 0) ? 0 : -1;
+        if (rc == 0) {
+            memcpy(sums, e->sum, sizeof(e->sum));
+            *available = e->available;
+        }
+        pthread_mutex_unlock(&sp_longhr_mu);
+        return rc;
+    }
+    e->refreshing = 1;
+    pthread_mutex_unlock(&sp_longhr_mu);
+
+    rc = sp_db_shares_diff_windows(pool->db, pool->coin->pool_id,
+                                   sp_longhr_windows, SP_LONGHR_N, sums,
+                                   available);
+
+    pthread_mutex_lock(&sp_longhr_mu);
+    e->refreshing = 0;
+    e->refreshed = now; /* success or failure: back off for the TTL */
+    if (rc == 0) {
+        e->have = 1;
+        memcpy(e->sum, sums, sizeof(e->sum));
+        e->available = *available;
+    } else if (e->have != 0) {
+        memcpy(sums, e->sum, sizeof(e->sum));
+        *available = e->available;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&sp_longhr_mu);
+    return rc;
+}
+
 static void block_entry(json_object *arr, uint64_t height, const char *hash,
                         const char *miner, int64_t when, const char *status,
                         int64_t confirmations, double reward)
@@ -443,7 +564,7 @@ static json_object *panel_pool_json(struct sp_pool *pool)
     json_object *blocks;
     time_t now = time(NULL);
     double uptime;
-    double hr1m, hr5m, hr15m, long_hr;
+    double hr1m, hr5m, hr15m, hr1h, hr6h, hr1d, hr7d;
     double sps1, sps5, sps15;
     double best;
     double pooldiff;
@@ -474,8 +595,23 @@ static json_object *panel_pool_json(struct sp_pool *pool)
     hr1m = window_hashrate(st.d1, 60);
     hr5m = window_hashrate(st.d5, 300);
     hr15m = window_hashrate(st.d15, 900);
-    /* No 1h/6h/1d/7d windows are kept in memory; reuse the 15m estimate. */
-    long_hr = hr15m;
+    /* 1h/6h/1d/7d are summed from the accepted-share history so they keep
+     * reflecting the record even when the last minutes carry no unique
+     * share. Without share history (or while the database is unavailable)
+     * keep the old 15m-based estimate. */
+    {
+        double lsum[SP_LONGHR_N];
+        double lavail = 0.0;
+
+        if (sp_longhr_get(pool, lsum, &lavail) == 0 && lavail > 0.0) {
+            hr1h = sp_longhr_hashrate(lsum[0], sp_longhr_windows[0], lavail);
+            hr6h = sp_longhr_hashrate(lsum[1], sp_longhr_windows[1], lavail);
+            hr1d = sp_longhr_hashrate(lsum[2], sp_longhr_windows[2], lavail);
+            hr7d = sp_longhr_hashrate(lsum[3], sp_longhr_windows[3], lavail);
+        } else {
+            hr1h = hr6h = hr1d = hr7d = hr15m;
+        }
+    }
     sps1 = (double)st.n1 / 60.0;
     sps5 = (double)st.n5 / 300.0;
     sps15 = (double)st.n15 / 900.0;
@@ -548,10 +684,10 @@ static json_object *panel_pool_json(struct sp_pool *pool)
     json_object_object_add(o, "hashrate1m", json_object_new_double(hr1m));
     json_object_object_add(o, "hashrate5m", json_object_new_double(hr5m));
     json_object_object_add(o, "hashrate15m", json_object_new_double(hr15m));
-    json_object_object_add(o, "hashrate1hr", json_object_new_double(long_hr));
-    json_object_object_add(o, "hashrate6hr", json_object_new_double(long_hr));
-    json_object_object_add(o, "hashrate1d", json_object_new_double(long_hr));
-    json_object_object_add(o, "hashrate7d", json_object_new_double(long_hr));
+    json_object_object_add(o, "hashrate1hr", json_object_new_double(hr1h));
+    json_object_object_add(o, "hashrate6hr", json_object_new_double(hr6h));
+    json_object_object_add(o, "hashrate1d", json_object_new_double(hr1d));
+    json_object_object_add(o, "hashrate7d", json_object_new_double(hr7d));
     json_object_object_add(o, "accepted", json_object_new_int64((int64_t)st.accepted));
     json_object_object_add(o, "rejected", json_object_new_int64((int64_t)st.rejected));
     json_object_object_add(o, "bestshare", json_object_new_double(best));

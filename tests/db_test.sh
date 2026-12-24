@@ -72,6 +72,9 @@ CREATE TABLE shares_xec_test (
 CREATE TABLE shares_xec2_test (LIKE shares_xec_test INCLUDING ALL);
 CREATE TABLE shares_xec_thr_test (LIKE shares_xec_test INCLUDING ALL);
 CREATE TABLE shares_xec2_thr_test (LIKE shares_xec2_test INCLUDING ALL);
+-- Own table for the long-window hashrate test: the exact row counts that
+-- this harness asserts for shares_*_test must not move.
+CREATE TABLE shares_xechr_test (LIKE shares_xec_test INCLUDING ALL);
 CREATE TABLE blocks_xec_test (
     id                          BIGSERIAL PRIMARY KEY,
     poolid                      VARCHAR(64) NOT NULL,

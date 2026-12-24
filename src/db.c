@@ -1380,6 +1380,75 @@ int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
     return rows;
 }
 
+int sp_db_shares_diff_windows(struct sp_db *db, const char *pool_id,
+                              const double *window_s, size_t n,
+                              double *sums_out, double *available_out)
+{
+    PGconn *conn;
+    PGresult *res = NULL;
+    char table[80];
+    char sql[1280];
+    size_t pos;
+    size_t i;
+
+    if (available_out != NULL) {
+        *available_out = 0;
+    }
+    if (db == NULL || pool_id == NULL || !valid_identifier(pool_id) ||
+        window_s == NULL || sums_out == NULL || n == 0 || n > 8) {
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        /* The window is our own number, formatted in (never user input). */
+        if (!(window_s[i] > 0.0) || window_s[i] > 315360000.0) {
+            return -1;
+        }
+    }
+    snprintf(table, sizeof(table), "shares_%s", pool_id);
+    conn = db_acquire(db);
+    if (conn == NULL) {
+        return -1;
+    }
+    /* `created` is TIMESTAMP filled by NOW(), i.e. wall-clock time in the
+     * session zone (see sp_db_recent_blocks): compare in that same zone so
+     * the windows line up with how the rows were written. */
+    pos = (size_t)snprintf(sql, sizeof(sql),
+                           "SELECT COALESCE(EXTRACT(EPOCH FROM "
+                           "((now() AT TIME ZONE current_setting('TimeZone'))"
+                           " - MIN(created))),0)::double precision");
+    for (i = 0; i < n && pos < sizeof(sql); i++) {
+        pos += (size_t)snprintf(sql + pos, sizeof(sql) - pos,
+                                ", COALESCE(SUM(CASE WHEN created >= "
+                                "((now() AT TIME ZONE current_setting('TimeZone'))"
+                                " - (interval '1 second' * %.0f)) "
+                                "THEN difficulty ELSE 0 END),0)::double precision",
+                                window_s[i]);
+    }
+    pos += (size_t)snprintf(sql + pos, sizeof(sql) - pos, " FROM %s", table);
+    if (pos >= sizeof(sql)) {
+        db_release(db, conn);
+        return -1;
+    }
+    res = PQexecParams(conn, sql, 0, NULL, NULL, NULL, NULL, 0);
+    if (res == NULL || PQresultStatus(res) != PGRES_TUPLES_OK ||
+        PQntuples(res) != 1) {
+        if (res != NULL) {
+            PQclear(res);
+        }
+        db_release(db, conn);
+        return -1;
+    }
+    if (available_out != NULL) {
+        *available_out = strtod(PQgetvalue(res, 0, 0), NULL);
+    }
+    for (i = 0; i < n; i++) {
+        sums_out[i] = strtod(PQgetvalue(res, 0, (int)i + 1), NULL);
+    }
+    PQclear(res);
+    db_release(db, conn);
+    return 0;
+}
+
 int sp_db_update_block_status(struct sp_db *db, const char *pool_id,
                               const char *hash, const char *status)
 {

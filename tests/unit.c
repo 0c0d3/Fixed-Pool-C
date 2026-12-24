@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <zmq.h>
 
+#include "api.h"
 #include "config.h"
 #include "crypto.h"
 #include "explorer.h"
@@ -1623,6 +1624,31 @@ static void test_dup_notify_policy(void)
     CHECK(sp_dup_notify_should_send(&st, "job-a", NULL, 3000) == 0);
 }
 
+/* Long-window hashrate: accepted-share sum over a window -> H/s, with the
+ * denominator clamped to the age of the oldest recorded share (a history
+ * younger than the window must not divide by the full window). */
+static void test_longhr_hashrate(void)
+{
+    double unit = 4294967296.0;
+
+    /* History older than the window: the window itself is the denominator. */
+    CHECK(fabs(sp_longhr_hashrate(3.0, 3600.0, 604800.0) -
+               3.0 * unit / 3600.0) < 1e-6);
+    /* History younger than the window: clamp to what exists. */
+    CHECK(fabs(sp_longhr_hashrate(3.0, 604800.0, 3600.0) -
+               3.0 * unit / 3600.0) < 1e-6);
+    /* History exactly as long as the window. */
+    CHECK(fabs(sp_longhr_hashrate(1.0, 86400.0, 86400.0) - unit / 86400.0) <
+           1e-6);
+    /* Guards: nothing to average over stays zero. */
+    CHECK(sp_longhr_hashrate(0.0, 3600.0, 604800.0) == 0.0);
+    CHECK(sp_longhr_hashrate(-1.0, 3600.0, 604800.0) == 0.0);
+    CHECK(sp_longhr_hashrate(1.0, 0.0, 604800.0) == 0.0);
+    CHECK(sp_longhr_hashrate(1.0, -3600.0, 604800.0) == 0.0);
+    CHECK(sp_longhr_hashrate(1.0, 3600.0, 0.0) == 0.0);
+    CHECK(sp_longhr_hashrate(1.0, 3600.0, -1.0) == 0.0);
+}
+
 int main(void)
 {
     test_sha256d();    test_hex();
@@ -1654,6 +1680,7 @@ int main(void)
     test_sv2_wakeup();
     test_snapshot_cached();
     test_dup_notify_policy();
+    test_longhr_hashrate();
 
     if (failures != 0) {
         fprintf(stderr, "unit tests: %d failure(s)\n", failures);

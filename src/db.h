@@ -69,6 +69,16 @@ struct sp_db_block {
 int sp_db_recent_blocks(struct sp_db *db, const char *pool_id, int limit,
                         struct sp_db_block *out, size_t cap, uint64_t *total_out);
 
+/* Sum of accepted-share difficulty over trailing windows, straight from the
+ * shares_<pool_id> history. sums_out[i] covers the last window_s[i] seconds;
+ * *available_out receives the age in seconds of the oldest recorded share
+ * (0 when the table has no rows) so callers can clamp a window that is
+ * younger than the history it would divide by. Returns 0 on success, -1 on
+ * error (no handle, invalid pool_id, query failure such as a missing table). */
+int sp_db_shares_diff_windows(struct sp_db *db, const char *pool_id,
+                              const double *window_s, size_t n,
+                              double *sums_out, double *available_out);
+
 int sp_db_record_poolstats(struct sp_db *db, const char *pool_id,
                            int connected_miners, int connected_peers,
                            double pool_hashrate, double shares_per_second,

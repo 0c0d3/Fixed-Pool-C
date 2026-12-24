@@ -198,6 +198,27 @@ def main():
         slow.join(timeout=30)
         check(slow_result.get("result", (0, 0))[1] != 0,
               "/api/stats eventually completes")
+
+        # Without a database the long windows must fall back to the 15m
+        # estimate: present in the payload, equal, and never a crash.
+        try:
+            with urllib.request.urlopen(base + "/api/stats", timeout=10) as r:
+                pool_obj = json.loads(r.read().decode()).get("pool", {})
+            fetched = True
+        except (OSError, ValueError) as exc:
+            pool_obj = {}
+            fetched = False
+            check(False, f"/api/stats readable for the fallback check ({exc})")
+        if fetched:
+            check(all(k in pool_obj for k in
+                      ("hashrate1hr", "hashrate6hr", "hashrate1d",
+                       "hashrate7d")),
+                  "long hashrate windows are present in /api/stats")
+            check(all(pool_obj.get(k) == pool_obj.get("hashrate15m")
+                      for k in ("hashrate1hr", "hashrate6hr", "hashrate1d",
+                                "hashrate7d")),
+                  "long windows fall back to the 15m estimate without a "
+                  "database")
     finally:
         node.stop.set()
         proc.terminate()

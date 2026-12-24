@@ -465,6 +465,87 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Long-window hashrate: each window must sum exactly its trailing
+     * interval of accepted-share difficulty, and the reported history age
+     * must let the caller clamp a window younger than the data. Uses its
+     * own table so the exact row counts asserted by db_test.sh do not
+     * move. */
+    {
+        const double windows[4] = {3600.0, 21600.0, 86400.0, 604800.0};
+        double sums[4];
+        double available = -1.0;
+        PGconn *hc;
+        PGresult *hr;
+        char portstr[8];
+
+        snprintf(portstr, sizeof(portstr), "%u", (unsigned)cfg.port);
+        hc = PQsetdbLogin(cfg.host, portstr, NULL, NULL, cfg.database, cfg.user,
+                          "");
+        if (hc == NULL || PQstatus(hc) != CONNECTION_OK) {
+            fprintf(stderr, "db_test: cannot open long-window connection\n");
+            rc |= 1;
+            if (hc != NULL) {
+                PQfinish(hc);
+            }
+        } else {
+            hr = PQexec(hc, "DELETE FROM shares_xechr_test");
+            if (hr == NULL || PQresultStatus(hr) != PGRES_COMMAND_OK) {
+                fprintf(stderr, "db_test: cannot clear shares_xechr_test\n");
+                rc |= 1;
+            }
+            PQclear(hr);
+            hr = PQexec(hc,
+                        "INSERT INTO shares_xechr_test "
+                        "(poolid, blockheight, difficulty, networkdifficulty, "
+                        "miner, created) VALUES "
+                        "('xechr_test', 1, 10, 1, 't', now()), "
+                        "('xechr_test', 1, 4, 1, 't', now() - interval '2 hours'), "
+                        "('xechr_test', 1, 100, 1, 't', "
+                        "now() - interval '3 days')");
+            if (hr == NULL || PQresultStatus(hr) != PGRES_COMMAND_OK) {
+                fprintf(stderr, "db_test: cannot seed shares_xechr_test: %s\n",
+                        hr != NULL ? PQresultErrorMessage(hr) : "no result");
+                rc |= 1;
+            }
+            PQclear(hr);
+            PQfinish(hc);
+
+            /* 1h: only the fresh share; 6h/1d: plus the 2h-old one; 7d:
+             * everything. available is the age of the 3-day-old row. */
+            if (sp_db_shares_diff_windows(db, "xechr_test", windows, 4, sums,
+                                          &available) != 0) {
+                fprintf(stderr, "db_test: long-window query failed\n");
+                rc |= 1;
+            } else if (sums[0] < 9.999999 || sums[0] > 10.000001 ||
+                       sums[1] < 13.999999 || sums[1] > 14.000001 ||
+                       sums[2] < 13.999999 || sums[2] > 14.000001 ||
+                       sums[3] < 113.999999 || sums[3] > 114.000001 ||
+                       available < 259190.0 || available > 259210.0) {
+                fprintf(stderr,
+                        "db_test: long-window sums mismatch "
+                        "(1h=%g 6h=%g 1d=%g 7d=%g available=%g)\n",
+                        sums[0], sums[1], sums[2], sums[3], available);
+                rc |= 1;
+            }
+            /* Error paths: missing table, invalid identifier, no handle,
+             * zero windows. */
+            if (sp_db_shares_diff_windows(db, "xec_absent_test", windows, 4,
+                                          sums, &available) != -1) {
+                fprintf(stderr, "db_test: missing shares table not handled\n");
+                rc |= 1;
+            }
+            if (sp_db_shares_diff_windows(db, "bad-pool", windows, 4, sums,
+                                          &available) != -1 ||
+                sp_db_shares_diff_windows(NULL, "xechr_test", windows, 4, sums,
+                                          &available) != -1 ||
+                sp_db_shares_diff_windows(db, "xechr_test", windows, 0, sums,
+                                          &available) != -1) {
+                fprintf(stderr, "db_test: long-window arguments not validated\n");
+                rc |= 1;
+            }
+        }
+    }
+
     sp_db_close(db);
     sp_logger_destroy(&log);
     if (rc != 0) {
